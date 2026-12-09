@@ -77,6 +77,9 @@ jaiv                  live panel (activity in the last 30 minutes, or with a liv
 jaiv -m 120           same, over the last 120 minutes
 jaiv --una            one snapshot, no interaction (add -g families, -z compact, -a accounts, -M map, -L lanes)
 jaiv --sin-uso        do not run /usage; show only the saved reading if it is recent
+jaiv --json           this machine's sessions as JSON (version 1, see "Remote machines"); never runs /usage
+jaiv responder <id> <text>   what the r key does on a worker, without asking (used over ssh)
+jaiv detener <id>     what the x key does on a worker, without asking (used over ssh)
 jaiv arbol [-w] [h]   orchestrator → workers → subagents tree for the last h hours (default 24)
 jaiv doctor           what jAIv detects on this machine; offers to save a config.toml
 jaiv hook             for a Claude Code hook (Notification, Stop): appends the event it gets on stdin (see below)
@@ -131,6 +134,49 @@ CLAUDE_CONFIG_DIR="$HOME/.claude-work" exec claude "$@"
 waiting (`cola N`, and a line in the accounts view). It looks for a `hooks/mem-gate.sh` script inside an account's
 config folder and counts the output of `pgrep -f "mem-gate.sh hook"`; use `cola` under `[memoria]` to count something
 else. Without such a hook the piece is simply not shown.
+
+## Remote machines
+
+jAIv can show, and answer or stop, the sessions of other machines over ssh. Install jAIv on each one (it must be in the
+non-interactive `PATH` of the ssh user) and add one block per machine:
+
+```toml
+[[maquina]]
+nombre = "server"          # prefix shown on its cards, "server: ..." (default: the host part of ssh)
+ssh = "user@host.example"  # required; use a key or agent: ssh runs with BatchMode, it never asks for a password
+cada_s = 30                # seconds between readings (default 30); after a failure the wait doubles, up to 5 minutes
+```
+
+Every `cada_s` seconds, in the background, jAIv runs `ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=auto
+-o ControlPath=<state>/ssh-%C -o ControlPersist=60 <ssh> jaiv --json` (15 s total timeout) and merges the sessions into
+the panel: local ones first, then each machine in its own block, in the order of the config and of each session's
+start. Nothing is reordered when a state changes. If a machine does not answer, a gray line says
+`máquina X: sin conexión (reason)` and its cards keep the last reading. `r` and `x` on a remote worker run
+`jaiv responder <id> <text>` and `jaiv detener <id>` there, over the same ssh. `jaiv doctor` lists the machines and
+tests each one. A wrong type in a `[[maquina]]` block ignores only that machine, with the reason in `jaiv doctor` and in the
+panel's message line. The remote user needs a POSIX shell (sh, bash, zsh): the command and your reply text travel quoted
+through it. Inside an ssh session (`SSH_CONNECTION` or `SSH_TTY` set) alerts go to your terminal as an OSC 9
+notification (plus a bell when the alert has a sound and `[avisos] sonido` is on) instead of
+`terminal-notifier`/`osascript`.
+
+### `jaiv --json`
+
+One JSON object, schema version 1 (a reader must reject any other `version`):
+
+| Key | Type | Meaning |
+|---|---|---|
+| `version` | int | always `1` |
+| `ts` | number | epoch seconds of the snapshot |
+| `cuentas` | list | `{nombre, uso}`; `uso` is `null` or `{ts, limites: [{nombre, pct, reinicia}], extra}` (only a saved, recent reading) |
+| `sesiones` | list | one object per session or subagent seen in the window (see below) |
+
+Each session: `id`, `nombre` (title), `cwd`, `rama`, `cuenta`, `tipo`, `estado`, `grupo` (0 needs you, 1 working,
+2 waits for input, 3 finished, 4 idle), `alarmas` (list), `padre` (id or `null`), `familia` (root id or `null`),
+`worker` (bool), `corriendo` (bool, a worker with a live process), `pregunta` (full pending question or `null`),
+`final`, `accion`, `actividad` (epoch of the last write), `inicio` (epoch or `null`), `modelo`, `ctx` (tokens),
+`costo` (API price or `null`), `prs` (list of PR numbers), `modo`. Keys may be added in version 1; none are removed.
+
+With the machines feature, `ssh` is the second thing that leaves your machine.
 
 With Python older than 3.11 there is no `tomllib`: use `~/.config/jaiv/config.json` with the same keys.
 
@@ -221,7 +267,7 @@ How a session is assigned to an account, in order: the `session-owner` line in i
 
 ## Privacy
 
-jAIv only reads local files and does not open any network connection.
+jAIv only reads local files and opens no network connection of its own. The only exception is the ssh you configure under `[[maquina]]` (see "Remote machines"); without it nothing is contacted.
 
 - It reads each account's `projects/*/*.jsonl` transcripts (and their subagents), `sessions/*.json`, and
   `runs/` if you have a launcher. It lists processes with `ps` to know which sessions are alive and how much memory
@@ -269,7 +315,7 @@ jAIv only reads local files and does not open any network connection.
 ## Tests and demo
 
 ```sh
-python3 -m unittest discover -s tests          # 416 tests, about 10 seconds
+python3 -m unittest discover -s tests          # hundreds of tests, about 30 seconds
 python3 tools/demo.py                          # the panel on synthetic data, in a throwaway HOME
 python3 tools/demo.py --screenshots            # regenerate docs/screenshots (SVG, and PNG if Chrome is installed)
 ```

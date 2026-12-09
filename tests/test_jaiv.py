@@ -1870,11 +1870,22 @@ class NotificacionLlevaAlAgente(Base):
         self._saltar, self._which, self._run, self._popen = m.SALTAR, m.shutil.which, m.subprocess.run, m.subprocess.Popen
         m.SALTAR = self.tmp / "estado con espacio" / "jaiv-saltar"
         self.terminal("Apple_Terminal")
+        self.en_ssh()  # que correr los tests por ssh no cambie el camino que se prueba
 
     def terminal(self, programa):
         antes = os.environ.get("TERM_PROGRAM")
         self.addCleanup(lambda: os.environ.pop("TERM_PROGRAM", None) if antes is None else os.environ.update(TERM_PROGRAM=antes))
         os.environ["TERM_PROGRAM"] = programa
+
+    def en_ssh(self, **variables):
+        """Las variables de una sesión ssh: solo las que pases (ninguna = fuera de ssh)."""
+        antes = {k: os.environ.pop(k, None) for k in ("SSH_CONNECTION", "SSH_TTY")}
+
+        def restaurar():
+            for k, v in antes.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.addCleanup(restaurar)
+        os.environ.update(variables)
 
     def tearDown(self):
         m.SALTAR, m.shutil.which, m.subprocess.run, m.subprocess.Popen = self._saltar, self._which, self._run, self._popen
@@ -1966,6 +1977,43 @@ class NotificacionLlevaAlAgente(Base):
             a = self.llamada(*args, instalado=instalado)
             self.assertEqual(a[0], "osascript")
             self.assertIn('with title "jAIv"', " ".join(a))
+
+    def test_en_una_sesion_ssh_avisa_con_campana_y_osc_9_sin_terminal_notifier(self):
+        for variable in ("SSH_TTY", "SSH_CONNECTION"):
+            with self.subTest(variable):
+                self.en_ssh(**{variable: "x"})
+                salida = io.StringIO()
+                with mock.patch.object(m.sys, "stdout", salida):
+                    llamadas = self.llamada("maker: bloqueado", True, SID_A)
+                self.assertEqual(llamadas, [])  # ni terminal-notifier ni osascript
+                self.assertEqual(salida.getvalue(), "\a\033]9;maker: bloqueado\a")  # con sonido: campana y OSC 9
+
+    def test_en_ssh_sin_sonido_solo_va_el_osc_9(self):
+        self.en_ssh(SSH_TTY="x")
+        salida = io.StringIO()
+        with mock.patch.object(m.sys, "stdout", salida):
+            self.llamada("maker: colgado", False, SID_A)
+        self.assertEqual(salida.getvalue(), "\033]9;maker: colgado\a")
+
+    def test_en_ssh_el_sonido_de_la_config_apaga_la_campana_de_los_avisos_del_panel(self):
+        self.en_ssh(SSH_TTY="x")
+        for config, campana in (("", 1), ("[avisos]\nsonido = false\n", 0)):
+            with self.subTest(config=config):
+                m.CONFIG.write_text(config)
+                p = self.panel()
+                p.avisados = set()
+                p.uso.datos = {"principal": {"ts": 0, "limites": [("semana", 100, "")], "extra": ""}}  # un aviso con sonido
+                salida = io.StringIO()
+                with mock.patch.object(m.sys, "stdout", salida):
+                    p.avisar()
+                self.assertEqual((salida.getvalue().count("\033]9;"), salida.getvalue().count("\a") - 1), (1, campana))
+
+    def test_en_ssh_un_mensaje_con_caracteres_de_control_no_cierra_el_osc_antes_de_tiempo(self):
+        self.en_ssh(SSH_TTY="x")
+        salida = io.StringIO()
+        with mock.patch.object(m.sys, "stdout", salida):
+            self.llamada("hola\x1b]0;x\x07\nfin", False, SID_A)
+        self.assertEqual((salida.getvalue().count("\x1b"), salida.getvalue().count("\a")), (1, 1))  # sin sonido: solo el cierre del OSC
 
     def panel(self):
         self.sesion(SID_A, [{"type": "ai-title", "aiTitle": "Agente A"}, user("x")])
@@ -3543,6 +3591,43 @@ class CuentasYConfig(Maquina):
         self.config("[[cuenta]\nroto")
         self.assertIn("config", m.Panel(30).aviso)
 
+    def test_maquinas_de_la_config_con_sus_valores_por_defecto(self):
+        self.assertEqual(m.setup()["maquinas"], [])
+        self.config('[[maquina]]\nssh = "user@srv.example"\n[[maquina]]\nnombre = "nas"\nssh = "root@nas.example"\ncada_s = 10\n'
+                    '[[maquina]]\nssh = "solo-host"\ncada_s = 0.5\n')
+        conf = m.setup()
+        self.assertEqual(conf["error"], "")
+        self.assertEqual(conf["maquinas"], [{"nombre": "srv.example", "ssh": "user@srv.example", "cada_s": 30},
+                                            {"nombre": "nas", "ssh": "root@nas.example", "cada_s": 10},
+                                            {"nombre": "solo-host", "ssh": "solo-host", "cada_s": 0.5}])
+
+    def test_maquina_con_el_tipo_equivocado_se_ignora_sola_y_la_config_sigue(self):
+        cuenta = '[[cuenta]]\nconfig_dir = "~/.claude"\nalias = "mia"\n'
+        buena = '[[maquina]]\nnombre = "ok"\nssh = "user@ok.example"\n'
+        base = '[[maquina]]\nssh = "user@srv.example"\n'
+        casos = {"ssh número": '[[maquina]]\nssh = 5\n', "sin ssh": '[[maquina]]\nnombre = "x"\n', "ssh vacío": '[[maquina]]\nssh = " "\n',
+                 "nombre número": base + "nombre = 7\n", "cada_s texto": base + 'cada_s = "30"\n', "cada_s cero": base + "cada_s = 0\n",
+                 "cada_s negativo": base + "cada_s = -5\n", "cada_s booleano": base + "cada_s = true\n"}
+        for caso, texto_ in casos.items():
+            with self.subTest(caso):
+                self.config(cuenta + buena + texto_)
+                conf = m.setup()
+                self.assertEqual(conf["error"], "")
+                self.assertEqual([c_["nombre"] for c_ in conf["cuentas"]], ["mia"])  # la cuenta sigue activa
+                self.assertEqual([x["nombre"] for x in conf["maquinas"]], ["ok"])  # la buena también
+                (aviso,) = conf["avisos"]
+                self.assertIn("[[maquina]]", aviso)
+                self.assertIn("ignoro", aviso)
+                self.assertIn("[[maquina]]", m.Panel(30).aviso)
+        self.config(cuenta + buena + base + 'nombre = "ok"\n')  # repetido: se queda la primera
+        conf = m.setup()
+        self.assertEqual(([x["ssh"] for x in conf["maquinas"]], len(conf["avisos"])), (["user@ok.example"], 1))
+        for texto_ in ("maquina = 5\n", 'maquina = ["srv"]\n', '[maquina]\nssh = "user@x"\n'):  # no es una lista de tablas
+            self.config(texto_ + cuenta)
+            conf = m.setup()
+            self.assertEqual((conf["error"], conf["maquinas"], len(conf["avisos"])), ("", [], 1), texto_)
+            self.assertEqual([c_["nombre"] for c_ in conf["cuentas"]], ["mia"])
+
 
 class ProcesoFalso:
     """/usage de mentira: anota el ejecutable y devuelve la salida pedida."""
@@ -5050,6 +5135,629 @@ class TeNecesitaPorEvento(Base):
         (m.ESTADO / "eventos.jsonl").write_text(ruido * (3 * m.EVENTOS_LEE_B // len(ruido)))
         self.anotar(RAIZ, time.time())
         self.assertTrue(self.item()[1]["est"].startswith("te necesita"))
+
+
+R1, R2, R3 = (f"{x * 8}-0000-0000-0000-000000000000" for x in "cde")
+PREGUNTA = {"questions": [{"question": "¿Sigo?", "options": [{"label": "Sí"}]}]}
+
+
+class MaquinasPorSsh(Maquina):
+    """Otras máquinas de mentira: cada host tiene su HOME en disco y un `ssh` en el PATH que ejecuta el comando remoto aquí,
+    con ese HOME y como lo haría sshd (sh -c). El `jaiv` remoto es el mismo script (JAIV_SCRIPT). Anota cómo lo llaman."""
+    HOST = "user@srv.example"
+
+    def setUp(self):
+        super().setUp()
+        self.rbin, self.modos, self.homes, self.log = (self.tmp / n for n in ("rbin", "modos", "remotos", "ssh.log"))
+        for d in (self.rbin, self.modos, self.homes):
+            d.mkdir()
+        self.programa("ssh", f"""printf '%s\\n' "$@" >> "{self.log}"; echo -- >> "{self.log}"
+if [ /dev/fd/0 -ef /dev/null ]; then echo devnull >> "{self.tmp}/stdin.log"; else echo otro >> "{self.tmp}/stdin.log"; fi
+while [ "$1" = "-o" ]; do shift 2; done
+host="$1"; shift
+case "$(cat "{self.modos}/$host" 2>/dev/null)" in
+  falla) echo "ssh: connect to host $host port 22: Connection refused" >&2; exit 255;;
+  cuelga) echo $$ > "{self.modos}/pid"; exec sleep 30;;
+  salida) cat "{self.modos}/salida"; exit 0;;
+  esc) printf 'boom\\033]0;x\\007 fin\\n' >&2; exit 255;;
+esac
+HOME="{self.homes}/$host" ARBOL_PROJECTS="{self.homes}/$host/.claude/projects" ARBOL_RUNS="{self.homes}/$host/.claude/runs" PATH="{self.rbin}:$PATH" exec /bin/sh -c "$*" """)
+        for nombre, cuerpo in (("jaiv", f'exec "{sys.executable}" -I "{SCRIPT}" "$@"'),
+                               ("delegate", f'echo $$ >> "{self.tmp}/delegate.calls"; printf \'%s\\n\' "$@" > "{self.tmp}/delegate.args"; echo "$CLAUDE_CODE_SESSION_ID" > "{self.tmp}/delegate.padre"; [ -f "{self.tmp}/delegate.duerme" ] && exec sleep 20')):
+            (self.rbin / nombre).write_text("#!/bin/sh\n" + cuerpo + "\n")
+            (self.rbin / nombre).chmod(0o755)
+        self.addCleanup(setattr, m, "MAQUINA_MAX_S", m.MAQUINA_MAX_S)
+        m.MAQUINA_MAX_S = 60  # holgado: con la suite en paralelo un python remoto puede tardar; los tests de cuelgue fijan el suyo
+
+    # ── el otro lado ──
+    def remoto(self, host=HOST):
+        d = self.homes / host / ".claude"
+        (d / "projects/-r-repo").mkdir(parents=True, exist_ok=True)
+        (d / "runs").mkdir(exist_ok=True)
+        return d
+
+    def sesion_en(self, sid, entradas, host=HOST, edad_s=0):
+        f = self.remoto(host) / "projects/-r-repo" / f"{sid}.jsonl"
+        f.write_text("".join(json.dumps(e) + "\n" for e in entradas))
+        if edad_s:
+            os.utime(f, (time.time() - edad_s,) * 2)
+
+    def worker_en(self, sid, host=HOST, estado="pregunta", carpeta="/r/b"):
+        self.sesion_en(sid, [{"type": "ai-title", "aiTitle": "Worker remoto"}, user("tarea", entry="sdk-cli"),
+                             tool("so", "StructuredOutput", {}, entry="sdk-cli")], host, 10)
+        (self.remoto(host) / "runs" / f"{sid}.jsonl").write_text(json.dumps(
+            {"structured_output": {"estado": estado, "respuesta": "¿A o B?"}}) + "\n")
+        with (self.remoto(host) / "runs/padres.tsv").open("a") as f:
+            f.write(f"2026-12-08T10:00:00Z\t{RAIZ}\t{sid}\timplementar\t{carpeta}\n")
+
+    def modo(self, modo, host=HOST):
+        (self.modos / host).write_text(modo)
+
+    def cli(self, *args, host=HOST):
+        """El jaiv de esa máquina, como proceso de verdad."""
+        env = {**os.environ, "HOME": str(self.homes / host), "PATH": f"{self.rbin}:{os.environ['PATH']}",
+               "ARBOL_PROJECTS": str(self.remoto(host) / "projects"), "ARBOL_RUNS": str(self.remoto(host) / "runs")}  # que no entren tus sesiones reales
+        return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env, timeout=60)
+
+    def claude_corriendo(self, sid):
+        """Un proceso de verdad que ps ve como el claude de esa sesión; solo espera que le cierren la entrada."""
+        p = subprocess.Popen(["claude", "-c", "read x", "tarea", "--resume", sid, "--model", "x"], executable="/bin/sh",
+                             stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (p.stdin.close(), p.wait(timeout=10)))
+        for _ in range(100):
+            if m.pids_worker(sid):
+                return p
+            time.sleep(0.05)
+        self.fail("ps no ve el proceso")
+
+    # ── este lado ──
+    def maquinas(self, *lista, cada_s=30):
+        self.config("".join(f'[[maquina]]\nnombre = "{n}"\nssh = "{h}"\ncada_s = {cada_s}\n' for n, h in lista))
+
+    def panel(self, *lista, cada_s=30):
+        self.maquinas(*(lista or (("srv", self.HOST),)), cada_s=cada_s)
+        p = m.Panel(30)
+        self.addCleanup(p.maquinas.cerrar)
+        return self.leer(p)
+
+    def leer(self, p):
+        p.maquinas.esperar()
+        p.recolectar()
+        return p
+
+    def pantalla(self, p, W=170, H=50):
+        return sin_color("\n".join(p.pantalla(W, H)))
+
+    def invocaciones(self):
+        try:
+            texto_ = self.log.read_text()
+        except FileNotFoundError:
+            return []
+        return [bloque.splitlines() for bloque in texto_.split("--\n") if bloque.strip()]
+
+    def acciones(self):
+        """Los comandos remotos de las invocaciones que no son la lectura periódica."""
+        return [a[-1] for a in self.invocaciones() if a[-1] != "jaiv --json"]
+
+    def doctor(self):
+        salida = io.StringIO()
+        with mock.patch.object(m.sys, "stdout", salida), mock.patch.object(m.sys, "stdin", types.SimpleNamespace(isatty=lambda: False)):
+            m.doctor()
+        return sin_color(salida.getvalue())
+
+    # ── jaiv --json ──
+    def test_json_trae_version_sesiones_familia_pregunta_y_uso_sin_lanzar_usage(self):
+        for cuenta in ("claude", "claudedelegate"):
+            self.programa(cuenta, f'echo "$@" >> "{self.tmp}/claude.log"')
+        self.sesion(RAIZ, [{"type": "ai-title", "aiTitle": "Orquestador"}, user("x"), tool("q1", "AskUserQuestion", PREGUNTA)])
+        self.sesion(HIJO, [{"type": "ai-title", "aiTitle": "Worker uno"}, user("tarea", entry="sdk-cli"),
+                           tool("so", "StructuredOutput", {}, entry="sdk-cli")], edad_s=10)
+        (self.runs / f"{HIJO}.jsonl").write_text(json.dumps({"structured_output": {"estado": "pregunta", "respuesta": "¿A o B?"}}) + "\n")
+        (self.runs / "padres.tsv").write_text(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO}\timplementar\t/r/b\n")
+        estado = self.home / ".local/state/jaiv"
+        estado.mkdir(parents=True)
+        lectura = {"ts": time.time(), "limites": [["semana", 40, "Dec 12"]], "extra": ""}
+        (estado / "uso.json").write_text(json.dumps({str(self.p_dir.resolve()): lectura}))
+        r = subprocess.run([sys.executable, "-I", SCRIPT, "--json"], capture_output=True, text=True, env={**os.environ, "HOME": str(self.home)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)  # nada más que el JSON en la salida
+        self.assertEqual(d["version"], 1)
+        self.assertIsInstance(d["ts"], float)
+        por_id = {s["id"]: s for s in d["sesiones"]}
+        orq, hijo = por_id[RAIZ], por_id[HIJO]
+        self.assertEqual((orq["nombre"], orq["cwd"], orq["estado"], orq["grupo"], orq["worker"], orq["padre"]),
+                         ("Orquestador", "/r/repo", "te pregunta", 0, False, None))
+        self.assertIn("¿Sigo?", orq["pregunta"])
+        self.assertEqual((hijo["padre"], hijo["worker"], hijo["corriendo"], hijo["estado"], hijo["pregunta"]),
+                         (RAIZ, True, False, "pregunta", "¿A o B?"))
+        self.assertEqual((orq["familia"], hijo["familia"]), (RAIZ, RAIZ))
+        cuentas = {x["nombre"]: x["uso"] for x in d["cuentas"]}
+        self.assertEqual(cuentas["principal"], {"ts": lectura["ts"], "limites": [{"nombre": "semana", "pct": 40, "reinicia": "Dec 12"}], "extra": ""})
+        self.assertIsNone(cuentas["delegate"])
+        llamadas = (self.tmp / "claude.log").read_text() if (self.tmp / "claude.log").exists() else ""
+        self.assertNotIn("/usage", llamadas)
+
+    # ── máquinas en el panel ──
+    def test_la_maquina_configurada_aparece_fusionada_con_su_marca_y_se_lee_con_el_ssh_pedido(self):
+        m.ESTADO = self.tmp / "estado con espacio"  # con espacios, ControlPath necesita comillas o ssh aborta
+        self.sesion(RAIZ, [{"type": "ai-title", "aiTitle": "Trabajo local"}, user("x")])
+        self.sesion_en(R1, [{"type": "ai-title", "aiTitle": "Tarea remota"}, user("x"), tool("q1", "AskUserQuestion", PREGUNTA)])
+        p = self.panel()
+        its = {it["sid"]: it for it in p.items}
+        self.assertEqual((its[RAIZ].get("maquina"), its[R1]["maquina"], its[R1]["est"]), (None, "srv", "te pregunta"))
+        txt = self.pantalla(p)
+        self.assertIn("srv: Tarea remota", txt)
+        self.assertIn("Trabajo local", txt)
+        self.assertNotIn("srv: Trabajo local", txt)
+        self.assertIn("¿Sigo?", txt)  # la pregunta pendiente de la otra máquina se ve aquí
+        self.assertEqual(self.invocaciones()[0], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
+                                                  "-o", f'ControlPath="{m.ESTADO}/ssh-%C"', "-o", "ControlPersist=60",
+                                                  self.HOST, "jaiv --json"])
+
+    def test_cada_maquina_va_en_su_bloque_despues_de_las_locales_y_nada_se_mueve_al_cambiar_de_estado(self):
+        a, b = "user@a.example", "user@b.example"
+        for sid, ts in ((RAIZ, "2026-12-09T09:00:00Z"), (HIJO, "2026-12-09T09:01:00Z")):
+            self.sesion(sid, [user("x", ts=ts), texto("listo")])
+        self.sesion_en(R1, [user("x", ts="2026-12-09T09:05:00Z"), texto("listo")], a)
+        self.sesion_en(R2, [user("x", ts="2026-12-09T09:06:00Z"), texto("listo")], a)
+        self.sesion_en(R3, [user("x", ts="2026-12-09T09:04:00Z"), texto("listo")], b)
+        p = self.panel(("a", a), ("b", b))
+        orden = lambda: [it["sid"] for it in p.visibles()]
+        self.assertEqual((set(orden()[:2]), orden()[2:]), ({RAIZ, HIJO}, [R1, R2, R3]))
+        for o in range(len(m.ORDENES)):  # con cualquier orden elegido
+            p.orden_i = o
+            self.assertEqual(orden()[2:], [R1, R2, R3], m.ORDENES[o][0])
+        p.orden_i = 0
+        self.sesion_en(R2, [user("x", ts="2026-12-09T09:06:00Z"), tool("q1", "AskUserQuestion", PREGUNTA)], a)  # R2 pasa a pedirte algo
+        p.maquinas.refrescar("a")
+        self.leer(p)
+        self.assertEqual({it["sid"]: it["grupo"] for it in p.items}[R2], 0)
+        self.assertEqual(orden()[2:], [R1, R2, R3])
+
+    def test_una_maquina_que_falla_queda_gris_con_el_motivo_y_el_panel_sigue(self):
+        self.sesion(RAIZ, [{"type": "ai-title", "aiTitle": "Trabajo local"}, user("x")])
+        self.modo("falla")
+        p = self.panel()
+        txt = self.pantalla(p)
+        self.assertIn("máquina srv: sin conexión (ssh: connect to host", txt)
+        self.assertIn("Connection refused", txt)
+        self.assertIn("Trabajo local", txt)
+        self.assertEqual([it["sid"] for it in p.items], [RAIZ])
+        # la línea es gris, no de alarma
+        self.addCleanup(setattr, m, "TTY", m.TTY)
+        m.TTY = True
+        self.assertIn("\033[90m", next(l for l in p.pantalla(170, 50) if "máquina srv" in sin_color(l)))
+        p.maquinas.tick()
+        self.assertEqual(len(self.invocaciones()), 1)  # sin reintento inmediato
+
+    def test_reintenta_con_backoff_y_se_recupera_sola(self):
+        self.modo("falla")
+        p = self.panel(cada_s=0.5)
+        lecturas = lambda: len(self.invocaciones())
+        self.assertEqual(lecturas(), 1)
+        for espera, esperado in ((1.2, 2), (1.2, 2), (1.2, 3)):  # tras 1 fallo espera 1 s; tras 2, 2 s (sobra margen si la máquina va lenta)
+            time.sleep(espera)
+            p.maquinas.esperar()
+            self.assertEqual(lecturas(), esperado)
+        (self.modos / self.HOST).unlink()
+        self.sesion_en(R1, [{"type": "ai-title", "aiTitle": "Vuelve"}, user("x")])
+        p.maquinas.refrescar("srv")  # el tercer fallo espera 4 s: no se espera, se adelanta
+        self.leer(p)
+        self.assertEqual([it["sid"] for it in p.items], [R1])
+        self.assertNotIn("sin conexión", self.pantalla(p))
+
+    def test_la_espera_entre_reintentos_tiene_tope(self):
+        self.addCleanup(setattr, m, "MAQUINA_ESPERA_MAX_S", m.MAQUINA_ESPERA_MAX_S)
+        m.MAQUINA_ESPERA_MAX_S = 0.6  # sin tope, tras el 1.er fallo esperaría 1 s y tras el 2.º, 2 s
+        self.modo("falla")
+        p = self.panel(cada_s=0.5)
+        for esperado in (2, 3):
+            time.sleep(0.8)
+            p.maquinas.esperar()
+            self.assertEqual(len(self.invocaciones()), esperado)
+
+    def test_un_ssh_que_cuelga_se_corta_en_el_timeout_sin_frenar_el_panel(self):
+        self.sesion(RAIZ, [{"type": "ai-title", "aiTitle": "Trabajo local"}, user("x")])
+        self.modo("cuelga")
+        m.MAQUINA_MAX_S = 3
+        self.maquinas(("srv", self.HOST))
+        p = m.Panel(30)
+        self.addCleanup(p.maquinas.cerrar)
+        t0 = time.monotonic()
+        p.maquinas.tick()
+        p.recolectar()
+        txt = self.pantalla(p)
+        self.assertLess(time.monotonic() - t0, 2.5)  # lanzar y dibujar no esperan al ssh (que cuelga 3 s)
+        self.assertIsNone(p.maquinas.estado["srv"]["proc"].poll())  # y el ssh seguía colgado mientras se dibujaba
+        self.assertIn("Trabajo local", txt)
+        p.maquinas.esperar()
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertIn("máquina srv: sin conexión (sin respuesta en 3 s)", self.pantalla(p))
+        pid = int((self.modos / "pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)  # el ssh colgado ya no está
+
+    def test_respuestas_que_no_sirven_dejan_la_maquina_gris(self):
+        casos = {"no es JSON": ("hola", "respuesta que no es JSON"),
+                 "versión futura": (json.dumps({"version": 2, "sesiones": []}), "versión 2 no soportada"),
+                 "sin versión": (json.dumps({"sesiones": []}), "versión None no soportada"),
+                 "sin sesiones": ('{"version": 1}', "respuesta inesperada"), "una lista": ("[]", "respuesta inesperada")}
+        for caso, (salida, motivo) in casos.items():
+            with self.subTest(caso):
+                (self.modos / "salida").write_text(salida)
+                self.modo("salida")
+                p = self.panel()
+                self.assertIn(f"máquina srv: sin conexión ({motivo})", self.pantalla(p))
+                self.assertEqual(p.items, [])
+
+    def test_de_una_respuesta_mezclada_se_usa_lo_bueno_y_sin_caracteres_de_control(self):
+        bueno = {"id": "s1", "estado": "espera tu input", "grupo": 2, "nombre": "Bueno", "cwd": "/r/x", "tipo": "terminal", "cuenta": "principal"}
+        raro = {"id": "s9", "estado": "ok\x1b[31m", "nombre": "con \x1b]0;pwn\x07 escape", "grupo": 99, "cwd": 5, "alarmas": "no", "ctx": "mucho"}
+        (self.modos / "salida").write_text(json.dumps({"version": 1, "ts": 0, "cuentas": [], "sesiones": [bueno, "x", {"id": 5, "estado": "x"}, raro]}))
+        self.modo("salida")
+        p = self.panel()
+        its = {it["sid"]: it for it in p.items}
+        self.assertEqual(set(its), {"s1", "s9"})
+        self.assertEqual((its["s9"]["grupo"], its["s9"]["alarmas"], its["s9"]["s"].ctx), (4, [], 0))
+        for ancho_, alto in ((170, 50), (60, 30)):
+            for compacto in (False, True):
+                p.compacto = compacto
+                crudo = "\n".join(p.pantalla(ancho_, alto))
+                self.assertNotIn("\x1b]", crudo)
+                self.assertNotIn("\x07", crudo)
+
+    def test_lo_que_ya_estaba_en_otra_maquina_no_se_avisa_al_llegar_pero_lo_nuevo_si(self):
+        avisos = []
+        self.addCleanup(setattr, m, "notificar", m.notificar)
+        m.notificar = lambda msg, sonido=False, sid=None: avisos.append((msg, sid))
+        self.sesion_en(R1, [{"type": "ai-title", "aiTitle": "Tarea remota"}, user("x"), tool("q1", "AskUserQuestion", PREGUNTA)])
+        self.maquinas(("srv", self.HOST))
+        p = m.Panel(30)
+        self.addCleanup(p.maquinas.cerrar)
+        p.recolectar()
+        p.avisar()  # arma sin datos remotos todavía
+        self.leer(p)
+        p.avisar()
+        self.assertEqual(avisos, [])
+        self.sesion_en(R2, [{"type": "ai-title", "aiTitle": "Otra"}, user("x"), tool("q2", "AskUserQuestion", PREGUNTA)])
+        p.maquinas.refrescar("srv")
+        self.leer(p)
+        p.avisar()
+        self.assertEqual(avisos, [("srv: Otra: te pregunta", R2)])
+
+    def test_todas_las_vistas_dibujan_con_sesiones_de_otra_maquina(self):
+        self.sesion(RAIZ, [user("x"), texto("listo")])
+        self.worker_en(R1)
+        self.sesion_en(R2, [{"type": "ai-title", "aiTitle": "Sesión remota"}, user("x"), texto("listo")])
+        p = self.panel()
+        for vista, nombre in enumerate(m.VISTAS):
+            for compacto, agrupar in ((False, False), (True, False), (False, True)):
+                p.vista, p.compacto, p.agrupar = vista, compacto, agrupar
+                with self.subTest(nombre, compacto=compacto, agrupar=agrupar):
+                    self.assertTrue(p.pantalla(120, 40))
+        p.vista, p.compacto, p.agrupar = 0, False, False
+        for sid in (R1, R2):
+            p.detalle = sid
+            for tab in range(len(p.tabs())):
+                p.tab = tab
+                with self.subTest(detalle=sid, tab=tab):
+                    self.assertTrue(p.pantalla(120, 40))
+
+    def test_una_captura_espera_a_las_maquinas_y_las_muestra(self):
+        self.sesion_en(R1, [{"type": "ai-title", "aiTitle": "Tarea remota"}, user("x")])
+        self.maquinas(("srv", self.HOST))
+        salida = io.StringIO()
+        with mock.patch.object(m.sys, "stdout", salida):
+            m.panel(["--una", "--sin-uso"])
+        self.assertIn("srv: Tarea remota", sin_color(salida.getvalue()))
+
+    # ── responder y detener ──
+    def tecla(self, p, k, sid, respuestas=()):
+        p.pantalla(170, 50)
+        i = next(n for n, it in enumerate(p.orden) if it["sid"] == sid)
+        for tecla in ["\x1b[C"] * i or ["\x1b[C", "\x1b[D"]:
+            m.entrada(p, tecla)
+        p.pantalla(170, 50)
+        pendientes = list(respuestas)
+        m.entrada(p, k)
+        while p.prompt:
+            r = pendientes.pop(0) if pendientes else ""
+            if r:
+                m.entrada(p, r)
+            m.entrada(p, "\r")
+
+    def esperar_fin(self, p, tabla):
+        for _ in range(200):
+            p.revisar_replies()
+            if not tabla:
+                return
+            time.sleep(0.05)
+        self.fail("el ssh no terminó")
+
+    def test_r_sobre_un_worker_remoto_lanza_el_reply_alla_con_el_mensaje_intacto(self):
+        self.worker_en(R1)
+        p = self.panel()
+        mensaje = f'usa B; touch {self.tmp}/pwned "x" $HOME'
+        self.tecla(p, "r", R1, [mensaje, "si"])
+        self.esperar_fin(p, p.replies)
+        for _ in range(100):  # el reply sale desprendido de ssh
+            if (self.tmp / "delegate.padre").exists():
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.tmp / "delegate.args").read_text().splitlines(), ["reply", R1, "-C", "/r/b", mensaje])
+        self.assertEqual((self.tmp / "delegate.padre").read_text().strip(), RAIZ)
+        self.assertFalse((self.tmp / "pwned").exists())
+        (accion,) = [a for a in self.invocaciones() if a[-1] != "jaiv --json"]
+        self.assertEqual((accion[-2], accion[-1].split()[:3], "BatchMode=yes" in accion, "ControlPersist=60" in accion),
+                         (self.HOST, ["jaiv", "responder", R1], True, True))
+        self.assertNotIn("falló", p.aviso)
+        lecturas = lambda: [a for a in self.invocaciones() if a[-1] == "jaiv --json"]
+        antes = len(lecturas())
+        p.maquinas.esperar()  # tras responder, la máquina se relee ya, sin esperar sus cada_s
+        self.assertEqual(len(lecturas()), antes + 1)
+
+    def test_r_no_envia_a_un_worker_remoto_que_esta_corriendo(self):
+        self.worker_en(R1, estado="corriendo")
+        self.claude_corriendo(R1)
+        p = self.panel()
+        self.tecla(p, "r", R1, ["hola", "si"])
+        self.assertIn("sigue trabajando", p.aviso)
+        self.assertEqual(self.acciones(), [])
+
+    def test_x_sobre_un_worker_remoto_lo_detiene_alla_solo_si_confirmas(self):
+        self.worker_en(R1, estado="corriendo")
+        proceso = self.claude_corriendo(R1)
+        p = self.panel()
+        self.assertTrue(p.items[0]["corriendo"])
+        for respuesta in ("", "no", "s"):
+            self.tecla(p, "x", R1, [respuesta])
+        self.assertEqual((self.acciones(), proceso.poll()), ([], None))
+        self.tecla(p, "x", R1, ["si"])
+        self.esperar_fin(p, p.detenciones)
+        self.assertEqual(proceso.wait(timeout=10), -m.signal.SIGTERM)
+        self.assertEqual(self.acciones(), [f"jaiv detener {R1}"])
+        self.assertIn("detenido", p.aviso)
+
+    def test_x_y_r_sobre_lo_que_no_es_un_worker_remoto_no_lanzan_nada(self):
+        self.worker_en(R1)  # un worker que no corre
+        self.sesion_en(R2, [user("x"), texto("listo")])
+        p = self.panel()
+        self.tecla(p, "x", R1, ["si"])
+        self.assertIn("Detener solo funciona", p.aviso)
+        self.tecla(p, "r", R2, ["hola", "si"])
+        self.assertIn("Responder solo funciona", p.aviso)
+        self.assertEqual(self.acciones(), [])
+
+    def test_responder_remoto_solo_actua_sobre_workers_registrados_y_parados(self):
+        self.worker_en(R1)
+        r = self.cli("responder", R1, "hola")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for _ in range(100):
+            if (self.tmp / "delegate.args").exists():
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.tmp / "delegate.args").read_text().splitlines()[:2], ["reply", R1])
+        (self.tmp / "delegate.args").unlink()
+        self.assertNotEqual(self.cli("responder", R2, "hola").returncode, 0)  # no está en el registro
+        self.claude_corriendo(R1)
+        r = self.cli("responder", R1, "hola")
+        self.assertNotEqual(r.returncode, 0)  # corriendo: dos claude sobre una sesión se pisan el transcript
+        self.assertIn("sigue trabajando", r.stdout)
+        time.sleep(0.3)
+        self.assertFalse((self.tmp / "delegate.args").exists())
+
+    def test_detener_remoto_mata_a_un_solo_proceso_de_un_worker_registrado(self):
+        self.worker_en(R1)
+        uno = self.claude_corriendo(R1)
+        otro = subprocess.Popen(["claude", "-c", "read x", "tarea", "--resume", R1, "--model", "y"], executable="/bin/sh", stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (otro.stdin.close(), otro.wait(timeout=10)))
+        for _ in range(100):
+            if len(m.pids_worker(R1)) == 2:
+                break
+            time.sleep(0.05)
+        r = self.cli("detener", R1)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no detengo ninguno", r.stdout)
+        self.assertEqual((uno.poll(), otro.poll()), (None, None))
+        otro.stdin.close()
+        otro.wait(timeout=10)
+        self.assertNotEqual(self.cli("detener", R2).returncode, 0)  # R2 no es worker registrado
+        r = self.cli("detener", R1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(uno.wait(timeout=10), -m.signal.SIGTERM)
+
+    def test_detener_remoto_no_toca_un_claude_que_no_es_worker_registrado(self):
+        self.sesion_en(R2, [user("x"), texto("listo")])
+        proceso = self.claude_corriendo(R2)
+        self.assertNotEqual(self.cli("detener", R2).returncode, 0)
+        self.assertIsNone(proceso.poll())
+
+
+    # ── guardas de la revisión ──
+    def stdin_de_verdad(self):
+        """Que el stdin de este proceso no sea /dev/null: así se ve si los ssh lo cierran ellos."""
+        r, w = os.pipe()
+        viejo = os.dup(0)
+        os.dup2(r, 0)
+
+        def volver():
+            os.dup2(viejo, 0)
+            for fd in (r, w, viejo):
+                os.close(fd)
+        self.addCleanup(volver)
+
+    def test_ningun_ssh_lee_el_stdin_del_panel(self):
+        self.stdin_de_verdad()
+        self.worker_en(R1)
+        self.worker_en(R2, estado="corriendo")
+        self.claude_corriendo(R2)
+        p = self.panel()
+        self.tecla(p, "r", R1, ["hola", "si"])
+        self.esperar_fin(p, p.replies)
+        self.tecla(p, "x", R2, ["si"])
+        self.esperar_fin(p, p.detenciones)
+        self.doctor()  # y la prueba de doctor
+        llamadas = (self.tmp / "stdin.log").read_text().split()
+        self.assertGreaterEqual(len(llamadas), 4)  # lectura, reply, detener y doctor
+        self.assertEqual(set(llamadas), {"devnull"})
+
+    def test_un_snapshot_con_nan_infinitos_o_numeros_enormes_no_tumba_el_panel(self):
+        (self.modos / "salida").write_text('{"version": 1, "sesiones": [{"id": "s1", "estado": "ok", "grupo": 1, "ctx": NaN, "costo": Infinity, '
+                                           '"actividad": 1e300, "inicio": -Infinity, "prs": [1, true, 2.5]}]}')
+        self.modo("salida")
+        p = self.panel()
+        (it,) = p.items
+        self.assertEqual((it["s"].ctx, it["s"].costo, it["s"].mtime, it["s"].inicio, it["s"].prs), (0, None, 0, 0, [1]))
+        self.assertTrue(self.pantalla(p))
+
+    def test_pregunta_y_final_de_otra_maquina_se_limpian_pero_conservan_sus_saltos_de_linea(self):
+        sucio = "¿A o B?\x1b]0;pwn\x07\nsegunda línea\x1b[31m"
+        (self.modos / "salida").write_text(json.dumps({"version": 1, "sesiones": [
+            {"id": "s9", "estado": "pregunta", "grupo": 0, "worker": True, "pregunta": sucio, "final": sucio}]}))
+        self.modo("salida")
+        p = self.panel()
+        (it,) = p.items
+        limpio_ = "¿A o B?]0;pwn\nsegunda línea[31m"
+        self.assertEqual((it["pregunta"], it["final"]), (limpio_, limpio_))
+        p.detalle = "s9"
+        self.assertNotIn("\x1b]", "\n".join(p.pantalla(120, 40)))
+        self.assertNotIn("\x07", "\n".join(p.pantalla(120, 40)))
+
+    def test_por_responder_de_una_sesion_remota_es_la_pregunta_que_mando_la_otra_maquina(self):
+        self.sesion_en(R1, [user("x"), tool("q1", "AskUserQuestion", PREGUNTA)])
+        self.sesion_en(R2, [user("x"), texto("listo")])
+        p = self.panel()
+        its = {it["sid"]: it for it in p.items}
+        self.assertIn("¿Sigo?", p.por_responder(its[R1]))
+        self.assertIsNone(p.por_responder(its[R2]))
+        p.replies[R1] = (None, None)  # ya contestaste y el proceso todavía no se ve
+        self.assertIsNone(p.por_responder(its[R1]))
+
+    def test_el_motivo_de_ssh_se_limpia_de_escapes(self):
+        self.modo("esc")
+        p = self.panel()
+        crudo = "\n".join(p.pantalla(170, 50))
+        self.assertNotIn("\x1b]", crudo)
+        self.assertNotIn("\x07", crudo)
+        self.assertIn("máquina srv: sin conexión (boom]0;x fin)", sin_color(crudo))
+
+    def test_una_maquina_quitada_de_la_config_pierde_sus_tarjetas(self):
+        otra = "user@otra.example"
+        self.sesion_en(R1, [{"type": "ai-title", "aiTitle": "Se queda"}, user("x")])
+        self.sesion_en(R2, [{"type": "ai-title", "aiTitle": "Se va"}, user("x")], otra)
+        p = self.panel(("srv", self.HOST), ("otra", otra))
+        self.assertEqual({it["sid"] for it in p.items}, {R1, R2})
+        self.maquinas(("srv", self.HOST))
+        p.setup["ts"] = 0
+        p.recolectar()
+        self.assertEqual({it["sid"] for it in p.items}, {R1})
+        self.assertNotIn("Se va", self.pantalla(p))
+
+    def test_una_maquina_quitada_de_la_config_deja_de_tener_su_ssh_vivo(self):
+        self.modo("cuelga")
+        p = self.panel_sin_esperar(("srv", self.HOST))
+        for _ in range(100):
+            if (self.modos / "pid").exists():
+                break
+            time.sleep(0.05)
+        pid = int((self.modos / "pid").read_text())
+        os.kill(pid, 0)  # sigue vivo
+        self.config("")
+        p.setup["ts"] = 0
+        p.recolectar()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def panel_sin_esperar(self, *lista):
+        self.maquinas(*lista)
+        p = m.Panel(30)
+        self.addCleanup(p.maquinas.cerrar)
+        p.maquinas.tick()
+        return p
+
+    def test_dos_replies_remotos_seguidos_no_lanzan_dos_delegate_a_la_vez(self):
+        self.worker_en(R1)
+        (self.tmp / "delegate.duerme").write_text("")  # el delegate tarda en arrancar claude: no hay proceso claude todavía
+
+        def matar_delegates():
+            llamadas = self.tmp / "delegate.calls"
+            for pid in llamadas.read_text().split() if llamadas.exists() else []:
+                try:
+                    os.kill(int(pid), 9)
+                except OSError:
+                    pass
+        self.addCleanup(matar_delegates)
+        primero = self.cli("responder", R1, "respuesta 1")
+        self.assertEqual(primero.returncode, 0, primero.stdout + primero.stderr)
+        for _ in range(100):
+            if (self.tmp / "delegate.calls").exists():
+                break
+            time.sleep(0.05)
+        segundo = self.cli("responder", R1, "respuesta 2")
+        self.assertNotEqual(segundo.returncode, 0)
+        self.assertIn("sigue trabajando", segundo.stdout)
+        time.sleep(0.3)
+        self.assertEqual(len((self.tmp / "delegate.calls").read_text().split()), 1)  # el segundo no lanzó nada
+        self.assertEqual((self.tmp / "delegate.args").read_text().splitlines()[-1], "respuesta 1")
+
+    def test_responder_vuelve_a_andar_cuando_el_reply_anterior_ya_termino(self):
+        self.worker_en(R1)
+        self.assertEqual(self.cli("responder", R1, "uno").returncode, 0)
+        for _ in range(100):
+            if (self.tmp / "delegate.padre").exists():
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)  # termina solo: no duerme
+        self.assertEqual(self.cli("responder", R1, "dos").returncode, 0)
+
+    def test_responder_y_detener_con_argumentos_incorrectos_dicen_el_uso_y_salen_con_2(self):
+        for args in (("responder", R1), ("responder",), ("detener",), ("detener", R1, "de más")):
+            with self.subTest(args=args):
+                r = self.cli(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("uso: jaiv", r.stderr)
+                self.assertNotIn("agentes", r.stdout)  # no cayó al panel
+
+    def test_dos_x_seguidas_sobre_la_misma_remota_no_pisan_la_primera(self):
+        self.worker_en(R1, estado="corriendo")
+        self.claude_corriendo(R1)
+        p = self.panel()
+        self.tecla(p, "x", R1, ["si"])
+        primera = p.detenciones[R1]
+        self.tecla(p, "x", R1, ["si"])
+        self.assertIs(p.detenciones[R1], primera)
+        self.assertIn("en curso", p.aviso)
+        self.esperar_fin(p, p.detenciones)
+        self.assertEqual(len([a for a in self.acciones() if a.startswith("jaiv detener")]), 1)
+
+    # ── doctor ──
+    def test_doctor_lista_y_prueba_cada_maquina(self):
+        self.sesion_en(R1, [user("x")])
+        self.maquinas(("srv", self.HOST), ("caida", "user@caida.example"))
+        self.modo("falla", "user@caida.example")
+        txt = self.doctor()
+        self.assertRegex(txt, r"máquinas +2")
+        self.assertRegex(txt, rf"(?m)^ +srv +{self.HOST} · ✓ 1 sesión$")
+        self.assertRegex(txt, r"(?m)^ +caida +user@caida\.example · ✗ .*Connection refused")
+        for invocacion in self.invocaciones():
+            self.assertIn("BatchMode=yes", invocacion)
+            self.assertIn("ConnectTimeout=5", invocacion)
+
+    def test_doctor_no_se_cuelga_con_una_maquina_que_no_contesta(self):
+        self.modo("cuelga")
+        m.MAQUINA_MAX_S = 1.5
+        self.maquinas(("srv", self.HOST))
+        t0 = time.monotonic()
+        txt = self.doctor()
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertRegex(txt, r"srv .* ✗ sin respuesta en 1\.5 s")
+
+    def test_doctor_con_una_maquina_mal_escrita_lo_dice_y_no_falla(self):
+        self.config('[[maquina]]\nssh = 5\n[[maquina]]\nnombre = "ok"\nssh = "user@srv.example"\n')
+        txt = self.doctor()
+        self.assertRegex(txt, r"⚠ config +\[\[maquina\]\].*ignoro")
+        self.assertRegex(txt, r"máquinas +1")  # la bien escrita se prueba igual
+        self.assertRegex(txt, rf"(?m)^ +ok +{self.HOST} · ")
 
 
 if __name__ == "__main__":
