@@ -1,0 +1,3618 @@
+#!/usr/bin/env -S python3 -I
+"""jAIv (se lee "hive") — ve en vivo a todos tus agentes de Claude Code, de todas tus cuentas.
+
+  jaiv [-m min]                 panel en vivo: una tarjeta por agente (escritorio, terminal, headless
+                                y subagentes) activo en los últimos min minutos (default 30) o con
+                                proceso vivo; uso del plan por cuenta; avisa lo que pide atención
+  jaiv --una [-g] [-z] [-a]     una captura sin interacción (-g familias, -z compacto, -a cuentas)
+  jaiv --sin-uso                no lanza /usage: muestra solo la lectura guardada si es reciente
+  jaiv arbol [-w] [horas]       árbol orquestador → workers → subagentes (-w en vivo)
+  jaiv doctor                   qué detecta en esta máquina; ofrece guardar ~/.config/jaiv/config.toml
+
+Solo lee los datos de Claude: los transcripts de cada cuenta (con sus subagentes), /usage (sin
+guardar sesión) y, si existen, runs/padres.tsv (fecha, padre, hijo, rol, carpeta y, opcional, la
+carpeta de config del worker) con el estado final de cada worker. Escribe solo su estado en
+~/.local/state/jaiv y, si dices que sí, la config.
+
+Cuentas: ~/.config/jaiv/config.toml ([[cuenta]] config_dir, nombre, alias, color, comando; [uso],
+[delegador], [avisos], [memoria]); sin él, ~/.claude y las ~/.claude* con sesión iniciada. La de una
+sesión sale de su session-owner, de <config>/sessions/<pid>.json, de CLAUDE_CONFIG_DIR del proceso
+vivo, de padres.tsv o de una carpeta projects propia ("nombre?"); sin nada de eso, "?".
+"""
+import codecs, json, os, re, shlex, subprocess, sys, time
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: la config va en config.json
+    tomllib = None
+
+HOME = Path.home()
+CONFIG = HOME / ".config/jaiv/config.toml"
+# None: salen de las cuentas. Las variables fijan una sola carpeta.
+PROJECTS = Path(os.environ["ARBOL_PROJECTS"]) if "ARBOL_PROJECTS" in os.environ else None
+RUNS = Path(os.environ["ARBOL_RUNS"]) if "ARBOL_RUNS" in os.environ else None
+_PROYECTOS, _REGISTROS = [], []  # las carpetas descubiertas en el último setup()
+# colores de cuenta: ninguno es un color de estado
+PALETA = {"azul": "34", "naranja": "38;5;208", "violeta": "38;5;99", "oliva": "38;5;142", "cafe": "38;5;130", "rosa": "38;5;211"}
+RESPONDER = ["delegate", "reply", "{sid}", "-C", "{dir}", "{mensaje}"]
+SETUP_CADA_S = 60
+LOOP_MIN = 3
+STALL_S = 300            # corriendo y sin escribir hace más de esto → ¿colgado?
+AVISO_COLGADO_MAX = 3600  # no avisar de colgados más viejos que esto (huérfanos antiguos)
+SUB_TERMINADOS = 3       # subagentes terminados que se muestran por sesión
+
+TTY = sys.stdout.isatty()
+def c(code, s): return f"\033[{code}m{s}\033[0m" if TTY else s
+
+
+def oauth_de(carpeta):
+    """oauthAccount de una carpeta de config; la de ~/.claude vive en ~/.claude.json."""
+    f = HOME / ".claude.json" if carpeta == HOME / ".claude" else carpeta / ".claude.json"
+    try:
+        o = json.loads(f.read_text()).get("oauthAccount")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return o if isinstance(o, dict) else {}
+
+
+def cuentas(lista):
+    """accountUuid → nombre. Recuerda en qué carpeta se vio cada uuid: tras un /login las sesiones viejas siguen."""
+    try:
+        historia = json.loads((ESTADO / "cuentas.json").read_text())
+    except (OSError, ValueError):
+        historia = {}
+    historia = {u: d for u, d in historia.items() if isinstance(d, str)} if isinstance(historia, dict) else {}
+    ahora = {}
+    for x in lista:
+        uuid_ = oauth_de(x["dir"]).get("accountUuid")
+        if uuid_ and isinstance(uuid_, str):
+            ahora[uuid_] = str(x["dir"])
+    if any(historia.get(u) != d for u, d in ahora.items()):
+        try:
+            ESTADO.mkdir(parents=True, exist_ok=True)
+            (ESTADO / "cuentas.json").write_text(json.dumps(historia | ahora))
+        except OSError:
+            pass
+    nombres = {str(x["dir"]): x["nombre"] for x in lista}
+    return {u: nombres[d] for u, d in (historia | ahora).items() if d in nombres}
+
+
+def procesos_con_entorno():
+    """Líneas de ps con los argumentos y, detrás, el entorno de cada proceso."""
+    try:
+        return subprocess.run(["ps", "-axEww", "-o", "args="], capture_output=True, text=True, errors="replace").stdout
+    except OSError:
+        return ""
+
+
+def ruta_config():
+    return CONFIG if tomllib else CONFIG.with_suffix(".json")
+
+
+def expandir(ruta):
+    return HOME / ruta[2:] if ruta.startswith("~/") else Path(ruta)
+
+
+def corta_home(ruta):
+    return f"~/{ruta.relative_to(HOME)}" if ruta.is_relative_to(HOME) else str(ruta)
+
+
+def ejecutable(nombre):
+    """Ruta del comando, o None si no está."""
+    respaldo = HOME / ".local/bin" / nombre  # con un PATH mínimo (launchd) igual se encuentra
+    return shutil.which(nombre) or (str(respaldo) if respaldo.exists() else None)
+
+
+def carpetas_detectadas():
+    """~/.claude, las ~/.claude* con sesión iniciada y las CLAUDE_CONFIG_DIR de los claude vivos."""
+    por_defecto = HOME / ".claude"
+    dirs = [por_defecto] if por_defecto.is_dir() or (HOME / ".claude.json").exists() else []
+    candidatas = sorted(HOME.glob(".claude*"))
+    for ln in procesos_con_entorno().splitlines():
+        if CLAUDE_ARGS.match(ln.strip()):
+            valores = re.findall(r" CLAUDE_CONFIG_DIR=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|$)", ln)
+            candidatas += [Path(valores[-1])] if valores else []
+    vistas = {d.resolve() for d in dirs}
+    for d in candidatas:
+        if d.is_dir() and d != por_defecto and d.resolve() not in vistas and oauth_de(d):
+            vistas.add(d.resolve())
+            dirs.append(d)
+    return dirs
+
+
+def nombre_auto(d):
+    return "principal" if d == HOME / ".claude" else d.name.removeprefix(".claude").lstrip("-_.") or d.name
+
+
+def comando_auto(d):
+    """claude para ~/.claude y claude<x> para ~/.claude<x>."""
+    if d.parent != HOME or not d.name.startswith(".claude"):
+        return None
+    return "claude" + d.name.removeprefix(".claude")
+
+
+def leer_config():
+    f = ruta_config()
+    try:
+        texto_ = f.read_text()
+    except OSError:
+        return {}, ""
+    try:
+        d = tomllib.loads(texto_) if tomllib else json.loads(texto_)
+        validar_config(d)
+    except (ValueError, AttributeError, TypeError) as error:
+        return {}, f"No pude leer la config {f}: {error}. Uso la autodetección."
+    return d, ""
+
+
+def validar_config(d):
+    """ValueError si una clave que jAIv usa trae un tipo que no puede usar."""
+    texto_ = lambda v: isinstance(v, str)
+    lista_ = lambda v: isinstance(v, list) and all(isinstance(a, str) for a in v)
+    for x in d.get("cuenta", []):
+        if not texto_(x.get("config_dir")):
+            raise ValueError("cada [[cuenta]] necesita config_dir")
+        for k in ("nombre", "alias", "color"):
+            if k in x and not texto_(x[k]):
+                raise ValueError(f"{k} de una cuenta debe ser texto")
+        comando = x.get("comando")
+        if comando is not None and not (lista_(comando) or texto_(comando) and shlex.split(comando) is not None):  # split: comilla sin cerrar
+            raise ValueError("comando debe ser un texto o una lista de textos")
+    seccion = lambda k: d.get(k) if isinstance(d.get(k), dict) else {}
+    cada, registro, responder, cola = seccion("uso").get("cada_s"), seccion("delegador").get("registro"), \
+        seccion("delegador").get("responder"), seccion("memoria").get("cola")
+    for ok, que in ((cada is None or isinstance(cada, (int, float)) and not isinstance(cada, bool), "[uso] cada_s debe ser un número"),
+                    (registro is None or texto_(registro), "[delegador] registro debe ser texto"),
+                    (responder is None or lista_(responder), "[delegador] responder debe ser una lista de textos"),
+                    (cola is None or lista_(cola), "[memoria] cola debe ser una lista de textos")):
+        if not ok:
+            raise ValueError(que)
+
+
+def setup():
+    """Cuentas, carpetas y ajustes: lo que dice la config y, para lo que no diga, lo que se detecta."""
+    global _PROYECTOS, _REGISTROS
+    conf, error = leer_config()
+    declaradas = conf.get("cuenta") or [{"config_dir": str(d)} for d in carpetas_detectadas()]
+    lista, nombres, letras = [], set(), set()
+    for i, x in enumerate(declaradas):
+        d = expandir(x["config_dir"])
+        nombre = base = str(x.get("alias") or x.get("nombre") or "").rstrip("?") or nombre_auto(d)  # «?» marca lo inferido
+        n = 1
+        while nombre in nombres:
+            n += 1
+            nombre = f"{base}-{n}"
+        nombres.add(nombre)
+        letra = next((ch for ch in [*nombre.upper(), *"0123456789", *LETRAS.upper()] if ch.isalnum() and ch not in letras), "+")
+        letras.add(letra)
+        comando, falta = x.get("comando"), None
+        if isinstance(comando, str):
+            comando = shlex.split(comando)
+        elif not comando:
+            auto = comando_auto(d)
+            comando = [auto] if auto and ejecutable(auto) else None
+            falta = None if comando else auto
+        color = list(PALETA)[i % len(PALETA)]
+        color = x.get("color") if x.get("color") in PALETA else color
+        lista.append({"nombre": nombre, "dir": d, "comando": comando, "falta": falta, "color": PALETA[color],
+                      "color_nombre": color, "letra": letra, "plan": oauth_de(d).get("planDisplayName") or ""})
+    seccion = lambda k: conf.get(k) if isinstance(conf.get(k), dict) else {}
+    uso, deleg, avisos, memoria = (seccion(k) for k in ("uso", "delegador", "avisos", "memoria"))
+    registro = deleg.get("registro")
+    registros_ = [expandir(registro)] if registro else \
+        list(dict.fromkeys((x["dir"] / "runs").resolve() for x in lista if (x["dir"] / "runs/padres.tsv").exists()))
+    _REGISTROS = registros_
+    _PROYECTOS = list(dict.fromkeys((x["dir"] / "projects").resolve() for x in lista if (x["dir"] / "projects").is_dir()))
+    cola = memoria.get("cola")
+    return {"ts": time.time(), "cuentas": lista, "error": error,
+            "delegador": bool(RUNS or registros_), "responder": deleg.get("responder") or RESPONDER,
+            "uso_activo": uso.get("activo", True), "uso_cada": uso.get("cada_s") or USO_CADA_S,
+            "avisos_activo": avisos.get("activo", True), "sonido": avisos.get("sonido", True),
+            "mem_activo": memoria.get("activo", True), "mem_cola": cola,
+            "hay_cola": bool(cola) or any((x["dir"] / "hooks/mem-gate.sh").exists() for x in lista)}
+
+
+def proyectos():
+    return [PROJECTS] if PROJECTS else _PROYECTOS
+
+
+def registros():
+    return [RUNS] if RUNS else _REGISTROS
+
+
+def ruta_run(nombre):
+    """El archivo del primer registro que lo tenga (o dónde iría)."""
+    dirs = registros() or [HOME / ".claude/runs"]
+    return next((d / nombre for d in dirs if (d / nombre).exists()), dirs[0] / nombre)
+
+
+def filas_registro():
+    """Filas de todos los padres.tsv: (ts, padre, hijo, rol, carpeta, config del worker o "")."""
+    filas = []
+    for d in registros():
+        try:
+            lineas = (d / "padres.tsv").read_text().splitlines()
+        except OSError:
+            continue
+        for ln in lineas:
+            p = ln.split("\t")
+            if len(p) in (5, 6) and p[1] != p[2]:  # un agente no es su propio padre: la familia entera desaparecería
+                filas.append((ts_epoch(p[0]), *p[1:5], p[5] if len(p) == 6 else ""))  # fecha ilegible → 0
+    return sorted(filas, key=lambda f: f[0]) if len(registros()) > 1 else filas
+
+
+class Identidad:
+    """De qué cuenta es cada sesión, de la fuente más fiable a la menos; sin datos, «?»."""
+
+    def __init__(self, procesos, lista, filas=()):
+        self.procesos, self._env, self.lista = procesos, None, lista
+        self.sesiones = {}  # sessionId → cuenta, según <config>/sessions/<pid>.json
+        carpetas = {x["dir"].resolve(): x["nombre"] for x in lista}
+        self.workers = {f[2]: carpetas[d] for f in filas if f[5] and (d := Path(f[5]).resolve()) in carpetas}
+        duenas = collections.defaultdict(list)  # carpeta projects → cuentas que la usan
+        for x in lista:
+            duenas[(x["dir"] / "projects").resolve()].append(x["nombre"])
+        self.propias = {p: n[0] for p, n in duenas.items() if len(n) == 1}
+        candidatas = collections.defaultdict(list)  # sessionId → (cuenta, objeto, archivo)
+        for x in lista:
+            for f in x["dir"].glob("sessions/*.json"):
+                try:  # Claude Code reescribe el archivo sin truncar: puede quedar basura detrás del objeto
+                    obj = json.JSONDecoder().raw_decode(f.read_text(errors="replace").lstrip())[0]
+                    if isinstance(obj["sessionId"], str):
+                        candidatas[obj["sessionId"]].append((x["nombre"], obj, f))
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+        for sid, c in candidatas.items():  # el mismo id en dos cuentas: gana el del proceso vivo y después el más nuevo
+            self.sesiones[sid] = max(reversed(c), key=self._rango)[0] if len(c) > 1 else c[0][0]
+
+    @staticmethod
+    def _rango(candidata):
+        _, obj, f = candidata
+        pid = obj.get("pid") if isinstance(obj.get("pid"), int) else int(f.stem) if f.stem.isdigit() else 0
+        vivo = False
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                vivo = True
+            except PermissionError:  # existe, es de otro usuario
+                vivo = True
+            except OSError:
+                pass
+        actualizado = obj.get("updatedAt")
+        return vivo, actualizado if isinstance(actualizado, (int, float)) else 0
+
+    def _del_proceso(self, sid):
+        """CLAUDE_CONFIG_DIR del claude vivo de esa sesión (sin la variable usa ~/.claude). El id se busca en los
+        argumentos reales del proceso y la variable solo en su entorno: un prompt puede citar cualquiera de los dos."""
+        solos = [a for ln in self.procesos.splitlines() if es_de_sesion(a := ln.strip(), sid)]
+        if not solos:
+            return None
+        if self._env is None:
+            self._env = procesos_con_entorno().splitlines()
+        for ln in self._env:
+            args = ln.strip()
+            entorno = next((args[len(a):] for a in solos if args.startswith(a + " ")), None)
+            if entorno is None or " HOME=" not in entorno:  # sin entorno visible no se sabe
+                continue
+            valores = re.findall(r"(?:^| )CLAUDE_CONFIG_DIR=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|$)", entorno)
+            carpeta = Path(valores[-1]).resolve() if valores and valores[-1] else None
+            for x in self.lista:
+                if x["dir"].resolve() == carpeta or (carpeta is None and x["dir"] == HOME / ".claude"):
+                    return x["nombre"]
+        return None
+
+    def _de_la_carpeta(self, ruta):
+        """La cuenta dueña de la carpeta projects donde está el transcript, si es de una sola: inferida."""
+        nombre = self.propias.get(ruta.parent.parent.resolve())
+        return f"{nombre}?" if nombre else None
+
+    def de(self, sid, seg):
+        return (seg.cuenta or self.sesiones.get(sid) or self._del_proceso(sid) or self.workers.get(sid)
+                or self._de_la_carpeta(seg.ruta) or "?")
+
+
+def leer_padres(horas):
+    desde = time.time() - horas * 3600
+    return [dict(zip(("ts", "padre", "hijo", "rol", "dir", "cfg"), f)) for f in filas_registro() if f[0] >= desde]
+
+
+def ubicar(ids):
+    """id de sesión → ruta del transcript."""
+    rutas = {}
+    for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir()):
+        for sid in ids - rutas.keys():
+            f = d / f"{sid}.jsonl"
+            if f.exists():
+                rutas[sid] = f
+    return rutas
+
+
+def corto(v, n=70):
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+BG_MAX_S = 6 * 3600  # una tarea en segundo plano sin aviso por más de esto se da por perdida
+BG_QUIETO_S = 3600   # y con el transcript quieto más de esto también (sesión cerrada: muere sin avisar)
+
+
+BLOQUE_INTERNO = re.compile(
+    r"<(system-reminder|task-notification|side-sessions-event|command-name|command-message|command-args|"
+    r"local-command-caveat|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|"
+    r"ci-monitor-event|cross-session-message|fork-boilerplate|artifact-view-context)(?:\s[^>]*)?>.*?</\1[^>]*>", re.S)
+PEGADO = re.compile(r"</?pasted_content[^>]*>")
+
+
+def texto_crudo(content):
+    """Todo el texto de un mensaje, incluidos los resultados de herramientas."""
+    if isinstance(content, str):
+        return content
+    partes = []
+    for b in content if isinstance(content, list) else ():
+        if not isinstance(b, dict):
+            continue
+        c = b.get("text") if b.get("type") == "text" else b.get("content")
+        if isinstance(c, list):
+            c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+        partes.append(c if isinstance(c, str) else "")
+    return " ".join(partes)
+
+
+def texto_usuario(content):
+    """Lo que pediste en un mensaje de usuario, sin los bloques que antepone el harness; None si no queda nada."""
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    partes = []
+    for b in content if isinstance(content, list) else ():
+        t = b.get("text") if isinstance(b, dict) and b.get("type") == "text" else None
+        if not isinstance(t, str):
+            continue
+        t = t.strip()
+        while interno := BLOQUE_INTERNO.match(t):  # solo al principio: citar la etiqueta en tu texto no la borra
+            t = t[interno.end():].strip()
+        if t.startswith("<pasted_content"):  # lo que pegaste sí es tuyo
+            t = PEGADO.sub("", t).strip()
+        elif t.startswith("<"):  # un bloque que no conocemos no se toma como pedido
+            continue
+        if t:
+            partes.append(t)
+    return "\n".join(partes) or None
+
+
+ITEM_DE_LISTA = re.compile(r"^(?:[-*•]|\d+[.)]|[A-Za-z][.)])\s")
+
+
+def termina_en_pregunta(mensaje):
+    """¿El mensaje termina pidiéndote algo? Su última frase es una pregunta, aunque la sigan opciones en lista, una nota
+    entre paréntesis o el cierre de un énfasis. Una pregunta dentro de un bloque de código no cuenta."""
+    mensaje = mensaje.strip()
+    if mensaje.count("```") % 2:
+        return False
+    pregunta = lambda ln: re.sub(r"[\s*_`\"'»”]+$", "", re.sub(r"(?:\s*\([^()]*\))+\s*$", "", ln)).endswith("?")
+    lineas = [ln.strip() for ln in mensaje.splitlines() if ln.strip()]
+    if lineas and pregunta(lineas[-1]):
+        return True
+    while len(lineas) > 1 and ITEM_DE_LISTA.match(lineas[-1]):  # las opciones van después de la pregunta
+        lineas.pop()
+        if pregunta(lineas[-1]) and not ITEM_DE_LISTA.match(lineas[-1]):
+            return True
+    return False
+
+
+def resumen_herramienta(name, inp):
+    if isinstance(inp, dict):
+        for k in ("command", "file_path", "pattern", "url", "description", "prompt"):
+            if k in inp:
+                return f"{name}: {corto(inp[k], 60)}"
+    return f"{name}: {corto(inp, 60)}"
+
+
+def subagentes(f):
+    """Subagentes (herramienta Agent) de una sesión, más recientes primero."""
+    d = f.with_suffix("") / "subagents"
+    out = []
+    for m in d.glob("*.meta.json") if d.is_dir() else ():
+        t = m.with_name(m.name.replace(".meta.json", ".jsonl"))
+        try:
+            meta = json.loads(m.read_text())
+        except (OSError, ValueError):
+            continue
+        meta = meta if isinstance(meta, dict) else {}
+        out.append({"id": m.name.split(".")[0].removeprefix("agent-"), "meta": meta,
+                    "ruta": t if t.exists() else None,
+                    "mtime": (t if t.exists() else m).stat().st_mtime})
+    return sorted(out, key=lambda s: s["mtime"], reverse=True)
+
+
+def en_curso():
+    try:
+        return subprocess.run(["ps", "-axo", "args"], capture_output=True, text=True).stdout
+    except OSError:
+        return ""
+
+
+def es_de_sesion(args, sid):
+    """¿args es el claude de la sesión sid? El prompt va antes de los flags y puede citar ids: manda el último
+    --session-id/--resume, y detrás de él solo pueden venir flags (--effort, --model)."""
+    if sid not in args or not CLAUDE_ARGS.match(args):
+        return False
+    flags = list(FLAG_SESION.finditer(args))
+    return bool(flags) and flags[-1][1] == sid and bool(SOLO_FLAGS.match(args, flags[-1].end()))
+
+
+def corriendo(sid, procesos):
+    return any(es_de_sesion(ln.strip(), sid) for ln in procesos.splitlines())
+
+
+def estado_worker(sid, procesos, lanzado=0.0):
+    """lanzado: cuándo se le encargó el último turno (padres.tsv). delegate solo guarda en runs/ los turnos que
+    terminan, así que uno que muere dejaría a la vista el resultado anterior."""
+    if corriendo(sid, procesos):
+        return "corriendo"
+    ult = ultimo_turno(sid)
+    if ult is None:
+        return "sin resultado"
+    try:
+        escrito = ruta_run(f"{sid}.jsonl").stat().st_mtime
+    except OSError:
+        return "sin resultado"
+    return "turno sin resultado" if lanzado > escrito else estado_turno(ult)
+
+
+def ultimo_turno(sid):
+    """Última fila de runs/<sid>.jsonl, o None si no la hay o no es un objeto."""
+    try:
+        ult = json.loads(ruta_run(f"{sid}.jsonl").read_text().splitlines()[-1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return ult if isinstance(ult, dict) else None
+
+
+def estado_turno(turno):
+    if turno.get("is_error"):
+        return "error"
+    so = turno.get("structured_output")
+    est = so.get("estado") if isinstance(so, dict) else None
+    return est if isinstance(est, str) and est else "terminado"
+
+
+COLOR = {"corriendo": "36", "activo": "36", "terminado": "32", "pregunta": "33",
+         "bloqueado": "31", "error": "31", "sin resultado": "90", "turno sin resultado": "90", "inactivo": "90"}
+ALERTA = ("pregunta", "bloqueado", "error")
+
+
+def edad(ts):
+    s = int(time.time() - ts)
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def cabecera(sid, info, estado, extra, eventos, nombre):
+    """Línea de una sesión; agrega a eventos lo que merece aviso."""
+    quieto = time.time() - info["mtime"]
+    est = c(COLOR.get(estado, "0"), estado)
+    if estado == "corriendo" and quieto > STALL_S:
+        est += c("31", " ¿colgado?")
+        if quieto < AVISO_COLGADO_MAX:
+            eventos.append((f"{sid}:colgado", f"{nombre} lleva {edad(info['mtime'])} sin actividad"))
+    if estado in ALERTA:
+        eventos.append((f"{sid}:{estado}", f"{nombre}: {estado}"))
+    loop = ""
+    if info["loop"]:
+        loop = c("1;31", f" LOOP×{info['loop']}")
+        eventos.append((f"{sid}:loop", f"{nombre} repite {info['loop']}× {info['ultima']}"))
+    return (f"{c('1', sid[:8])} {extra}[{info['cuenta']}·{info['modelo']}] {est} "
+            f"hace {edad(info['mtime'])} · {info['n_tools']} tools{loop}")
+
+
+def render(horas, segs=None):
+    """Devuelve (texto, eventos); eventos = [(clave única, mensaje)].
+    segs: ruta → Seguidor ya leídos (los del panel); sin él, se lee todo de cero."""
+    segs = {} if segs is None else segs
+    conf = setup()
+    filas = leer_padres(horas)
+    if not filas:
+        return f"Sin delegaciones en las últimas {horas} h ({ruta_run('padres.tsv')}).", []
+    hijos, meta = {}, {}
+    for r in sorted(filas, key=lambda r: r["rol"] == "reply"):  # un reply no cambia de quién cuelga el worker
+        if r["rol"] != "reply" or r["hijo"] not in meta:
+            lst = hijos.setdefault(r["padre"], [])
+            if r["hijo"] not in lst:
+                lst.append(r["hijo"])
+        m = meta.setdefault(r["hijo"], {"rol": r["rol"], "dir": r["dir"], "replies": 0})
+        if r["rol"] == "reply":
+            m["replies"] += 1
+    rutas = ubicar((set(hijos) | set(meta)) - {"sin-padre"})
+    mapa = cuentas(conf["cuentas"])
+    procesos = en_curso()
+    quien = Identidad(procesos, conf["cuentas"], [tuple(r.values()) for r in filas])
+    out, eventos, vistos = [], [], set()
+
+    def analizar(ruta, cuenta=None):
+        s = segs.get(ruta)
+        if s is None:
+            s = segs[ruta] = Seguidor(ruta)
+        s.actualizar(mapa)
+        return {"cuenta": cuenta or quien.de(ruta.stem, s), "modelo": s.modelo, "input": corto(s.input) if s.input else "",
+                "ultima": s.ultima, "loop": s.loop, "n_tools": s.n_tools, "mtime": s.mtime}
+
+    def detalle(pref, info):
+        if info["input"]:
+            out.append(f"{pref}   {c('90', '▸ ' + info['input'])}")
+        if info["ultima"]:
+            out.append(f"{pref}   {c('90', '⚙ ' + info['ultima'])}")
+
+    def nodo_sub(s, cuenta, pref, ultimo):
+        mt = s["meta"]
+        rama, cont = ("└─ " if ultimo else "├─ "), ("   " if ultimo else "│  ")
+        info = analizar(s["ruta"], cuenta) if s["ruta"] else \
+            {"cuenta": cuenta, "modelo": "?", "input": "", "ultima": "", "loop": 0, "n_tools": 0, "mtime": s["mtime"]}
+        if mt.get("model"):
+            info["modelo"] = mt["model"].replace("claude-", "")
+        estado = "terminado" if mt.get("finished") else "corriendo"
+        nombre = f"subagente {mt.get('agentType', '?')}"
+        extra = c("33", f"⤷ {mt.get('agentType', '?')} ") + c("90", f"{corto(mt.get('description', ''), 40)} ")
+        out.append(f"{pref}{rama}{cabecera(s['id'], info, estado, extra, eventos, nombre)}")
+        if not mt.get("description"):
+            detalle(pref + cont, info)
+        elif info["ultima"] and estado == "corriendo":
+            out.append(f"{pref}{cont}   {c('90', '⚙ ' + info['ultima'])}")
+
+    def nodo(sid, pref, ultimo, raiz):
+        if sid in vistos:
+            return
+        vistos.add(sid)
+        rama = "" if raiz else ("└─ " if ultimo else "├─ ")
+        cont = "" if raiz else ("   " if ultimo else "│  ")
+        info, subs = None, []
+        if sid == "sin-padre":
+            out.append(c("1", "(lanzados fuera de Claude)"))
+        elif sid not in rutas:
+            out.append(f"{pref}{rama}{sid[:8]} (transcript no encontrado)")
+        else:
+            info = analizar(rutas[sid])
+            subs = subagentes(rutas[sid])
+            if raiz:
+                estado = "activo" if time.time() - info["mtime"] < 120 else "inactivo"
+                extra, nombre = c("35", "orquestador "), f"orquestador {sid[:8]}"
+            else:
+                m = meta[sid]
+                estado = estado_worker(sid, procesos, max(r["ts"] for r in filas if r["hijo"] == sid))
+                rp = f" ↺{m['replies']}" if m["replies"] else ""
+                extra = c("34", f"{m['rol']}{rp} ") + c("90", f"{Path(m['dir']).name} ")
+                nombre = f"worker {m['rol']} {sid[:8]}"
+            out.append(f"{pref}{rama}{cabecera(sid, info, estado, extra, eventos, nombre)}")
+            detalle(pref + cont, info)
+        # hijos: subagentes en curso + los últimos terminados, luego workers de delegate
+        vivos = [s for s in subs if not s["meta"].get("finished")]
+        hechos = [s for s in subs if s["meta"].get("finished")]
+        mostrar, ocultos = vivos + hechos[:SUB_TERMINADOS], len(hechos[SUB_TERMINADOS:])
+        ws = hijos.get(sid, [])
+        total = len(mostrar) + (1 if ocultos else 0) + len(ws)
+        k = 0
+        for s in mostrar:
+            k += 1
+            nodo_sub(s, info["cuenta"], pref + cont, k == total)
+        if ocultos:
+            k += 1
+            out.append(f"{pref}{cont}{'└─ ' if k == total else '├─ '}{c('90', f'… {ocultos} subagentes terminados más')}")
+        for h in ws:
+            k += 1
+            nodo(h, pref + cont, k == total, False)
+
+    raices = [p for p in hijos if p not in meta]
+    raices.sort(key=lambda p: max(r["ts"] for r in filas if r["padre"] == p), reverse=True)
+    for r in raices:
+        nodo(r, "", True, True)
+        out.append("")
+    return "\n".join(out).rstrip(), eventos
+
+
+SALTAR = HOME / ".local/state/jaiv-saltar"  # el click en una notificación deja aquí (+ -pid) el id a abrir
+SALTAR_MAX_S = 30  # un pedido más viejo es de un click que nadie atendió
+APPS_TERMINAL = {"iTerm.app": "iTerm", "ghostty": "Ghostty", "WezTerm": "WezTerm", "vscode": "Visual Studio Code"}
+
+
+def titulo_ventana():
+    return f"jAIv-{os.getpid()}"  # único: otra ventana en ~/.local/share/jaiv no se confunde (ASCII: va en un comando)
+
+
+def ruta_saltar():
+    return SALTAR.with_name(f"{SALTAR.name}-{os.getpid()}")  # con dos jAIv abiertos, cada uno atiende el suyo
+
+
+def comando_saltar(sid):
+    """Lo que corre al hacer click: pide el salto y trae al frente la terminal de jAIv."""
+    pedir = f"mkdir -p {shlex.quote(str(SALTAR.parent))} && printf %s {sid} > {shlex.quote(str(ruta_saltar()))}"
+    app = os.environ.get("TERM_PROGRAM") or "Apple_Terminal"
+    if app == "Apple_Terminal":
+        return (pedir + " && /usr/bin/osascript -e 'tell application \"Terminal\"' -e 'activate' "
+                f"-e 'set index of (first window whose name contains \"{titulo_ventana()}\") to 1' -e 'end tell'")
+    return pedir + (f" && /usr/bin/open -a {shlex.quote(APPS_TERMINAL[app])}" if app in APPS_TERMINAL else "")
+
+
+def notificar(mensaje, sonido=False, sid=None):
+    avisador = shutil.which("terminal-notifier") if sid else None
+    if avisador:
+        # terminal-notifier pide escapar un "[" inicial
+        args = [avisador, "-title", "jAIv", "-message", "\\" + mensaje if mensaje.startswith("[") else mensaje,
+                "-group", f"jaiv-{sid}"] + (["-sound", "Glass"] if sonido else [])  # por agente: no se pisan
+        if re.fullmatch(r"[0-9a-f-]+", sid):  # va dentro de un comando de shell: nada más que un id
+            args += ["-execute", comando_saltar(sid)]
+        # terminal-notifier con -execute queda esperando el click: lanzarlo sin esperar, o congela el panel
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+
+        def respaldo():
+            try:
+                if p.wait(timeout=3) != 0:  # sin permiso de notificaciones (sale con 3): el aviso de siempre
+                    avisar_osascript(mensaje, sonido)
+            except subprocess.TimeoutExpired:
+                pass  # el aviso se mostró y espera el click
+        hilo = threading.Thread(target=respaldo, daemon=True)
+        hilo.start()
+        return hilo
+    avisar_osascript(mensaje, sonido)
+
+
+def avisar_osascript(mensaje, sonido=False):
+    # El texto va como argumento, no interpolado en el script de AppleScript.
+    try:
+        subprocess.run(["osascript", "-e", "on run argv", "-e",
+                        'display notification (item 1 of argv) with title "jAIv"' + (' sound name "Glass"' if sonido else ""),
+                        "-e", "end run", mensaje], capture_output=True)
+        return
+    except OSError:
+        pass  # sin osascript (fuera de macOS)
+    try:
+        subprocess.run(["notify-send", "--", "jAIv", mensaje], capture_output=True)
+    except OSError:
+        if TTY:  # queda en el historial (tecla n) y suena la campana
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+
+
+# ───────────── panel: una tarjeta por agente, todas las sesiones de Claude ─────────────
+import collections, select, shutil, signal, termios, textwrap, threading, tty, unicodedata
+
+CARD_H = 11       # alto de tarjeta normal con bordes (9 líneas de contenido)
+CARD_H_MINI = 5   # modo compacto (3 líneas de contenido)
+CARD_MIN_W = 50
+CARD_MIN_W_MINI = 40
+SANGRIA = 5       # columnas por nivel del árbol de familias (" ├─▶ ")
+REFRESCO_S = 2    # cada cuánto se releen los transcripts
+TICK_S = 0.25     # cada cuánto se redibuja (spinner y parpadeo)
+CTX_ALTO = 0.8    # sobre esto, la tarjeta pide compactar
+FAMILIA_COLORES = ["38;5;39", "38;5;208", "38;5;170", "38;5;114", "38;5;220", "38;5;45", "38;5;203", "38;5;141"]
+# la palabra en posición de comando (no dentro de un mensaje, una ruta o un nombre de script)
+ESPERA_LARGA = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else)\s)\s*(?:watch|sleep|until|wait)(?=[\s;)]|$)"
+                          r"|\bgh\s+(?:run\s+watch\b|pr\s+checks\b[^;&|\n]*--watch\b)")
+SONDEO_S = 60        # un comando que declara más de esto, o que tardó más, repetido sin errores es un sondeo
+ERROR_ATENCION_S = 900  # un turno que terminó en error de API pide atención este rato
+ESPERA_MAX_S = 1200  # 2× el tiempo máximo de Bash: más allá, ni una espera explica el silencio
+MODOS_QUE_PREGUNTAN = ("default", "acceptEdits", "plan")  # en bypass nunca hay diálogo de permiso
+# entradas "user" que no son un pedido escrito pero ponen al modelo a trabajar
+DESPIERTAN = ("<task-notification>", "<command-message>", "<bash-input>", "<ci-monitor-event>", "<system-reminder>")
+BG_LANZADA = re.compile(r"Command running in background with ID: (\w+)\.")  # inicio del resultado de Bash
+# Ventana de contexto estimada: medida por el contexto máximo antes de compactar (semana al 2026-12-08):
+# fable-5-2 nunca pasó de ~171k → 200k; opus-5-5, opus-4-8 y sonnet-5-5 llegan a ~1M.
+VENTANA_200K = ("fable-5-2", "haiku")
+MODO_CORTO = {"bypassPermissions": "bypass", "acceptEdits": "acceptEdits", "plan": "plan", "auto": "auto", "default": "default"}
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+RUIDO = "No response requested."  # respuesta de relleno del harness: no es un paso
+BLOQUES = "▁▂▃▄▅▆▇█"
+EDITA = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+
+def ts_epoch(s):
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return 0.0
+
+
+def miles(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
+def ventana_txt(n):
+    """La ventana de contexto es una estimación por modelo: ≈1M, ≈200k."""
+    return "≈" + miles(n).replace(".0M", "M")
+
+
+def dur(seg):
+    seg = int(max(0, seg))
+    return f"{seg}s" if seg < 60 else f"{seg // 60}m" if seg < 3600 else f"{seg // 3600}h{seg % 3600 // 60:02d}"
+
+
+def sparkline(tiempos, ahora, minutos=10):
+    """Actividad por minuto de los últimos `minutos` (más reciente a la derecha)."""
+    cubos = [0] * minutos
+    for t in tiempos:
+        i = int((ahora - t) // 60)
+        if 0 <= i < minutos:
+            cubos[minutos - 1 - i] += 1
+    top = max(cubos) or 1
+    return "".join(" " if n == 0 else BLOQUES[min(7, (n * 8 - 1) // top)] for n in cubos)
+
+
+class Seguidor:
+    """Lee un transcript de forma incremental (solo lo nuevo en cada vuelta) y deduce su fase."""
+
+    def __init__(self, ruta):
+        self.ruta, self.offset, self.resto = ruta, 0, b""
+        self.cuenta, self.modelo, self.cwd, self.entry, self.rama = None, "?", "", "", ""
+        self.input, self.texto, self.ultima, self.titulo = "", "", "", ""
+        self.n_tools, self.racha, self.prev, self.loop_txt = 0, 0, None, ""
+        self.pendientes = {}  # tool_use_id → nombre de la herramienta sin resultado aún
+        self.pend_cmd = {}    # tool_use_id → comando de Bash pendiente
+        self.fase = "vacía"   # vacía | pensando | herramienta | fin | interrumpida | api_error | error_final
+        self.mtime = 0.0
+        self.ctx, self.out, self.compactaciones, self._msg = 0, 0, 0, None
+        self.modo, self.effort, self.costo, self.inicio = "", "", None, 0.0
+        self.nacio = 0.0  # la primera hora del transcript; inicio puede cambiar con cost-state y esto no
+        self.mas, self.menos, self.prs = 0, 0, []
+        self.t_turno, self.t_tool, self.accion = 0.0, 0.0, ""
+        self.pregunta = ""                                   # texto de un AskUserQuestion pendiente
+        self.texto_entero = ""                               # último mensaje sin cortar: lo que te está pidiendo
+        self.archivos = collections.OrderedDict()            # archivos editados → veces
+        self.fallos = collections.deque(maxlen=8)            # (ts, herramienta) con is_error
+        self.n_fallos = 0                                    # todos, no solo los que caben en la cola
+        self.t_tools = collections.deque(maxlen=400)         # timestamps de llamadas (sparkline)
+        self.recientes = collections.deque(maxlen=5)         # nombres de las últimas herramientas
+        self.nodos = collections.deque(maxlen=200)           # grafo: dicts {ts, tipo, texto, id, fin, error}
+        self.prompts = collections.deque(maxlen=20)          # (ts, texto completo) de cada pedido
+        self.razon = collections.deque(maxlen=30)            # (ts, texto) del razonamiento visible
+        self.razon_oculta = 0                                # bloques de razonamiento sin texto (solo firma)
+        self.n_finales = 0                                   # respuestas finales (StructuredOutput) vistas
+        self.primer = ""                                     # primer pedido sin recortar (para el título)
+        self.bg = {}                                         # id de tarea en segundo plano → cuándo se lanzó
+        self.pr_repo = {}                                    # número de PR → repo
+        self.pr_url, self.pr_ts = {}, {}                     # número de PR → URL y cuándo se abrió
+        self.pend_info = {}                                  # tool_use_id → (nombre, input, ts) en curso
+        self.ult_info = None                                 # (nombre, input, ts) de la última herramienta
+        self._por_id = {}
+
+    def actualizar(self, mapa):
+        try:
+            st = self.ruta.stat()
+        except OSError:
+            return
+        if st.st_size < self.offset:  # reescrito: empezar de cero
+            self.__init__(self.ruta)
+        self.mtime = st.st_mtime
+        if st.st_size == self.offset:
+            return
+        with self.ruta.open("rb") as fh:
+            fh.seek(self.offset)
+            datos = self.resto + fh.read()
+            self.offset = fh.tell()
+        lineas = datos.split(b"\n")
+        self.resto = lineas.pop()
+        for ln in lineas:
+            try:
+                self._entrada(json.loads(ln), mapa)
+            except (ValueError, AttributeError, TypeError):
+                continue
+
+    def _nodo(self, ts, tipo, texto, tid=None, espera=False):
+        n = {"ts": ts or self.mtime, "tipo": tipo, "texto": texto, "id": tid, "fin": None, "error": False, "espera": espera}
+        self.nodos.append(n)
+        if tid:
+            self._por_id[tid] = n
+            if len(self._por_id) > 400:
+                self._por_id.pop(next(iter(self._por_id)))
+        return n
+
+    @property
+    def eventos(self):
+        return [(n["ts"], n["tipo"], n["texto"]) for n in self.nodos]
+
+    def _entrada(self, e, mapa):
+        t = e.get("type")
+        ts = ts_epoch(e.get("timestamp"))
+        if ts and not self.inicio:
+            self.inicio = ts
+        if ts and not self.nacio:
+            self.nacio = ts
+        if t == "session-owner":
+            self.cuenta = mapa.get(e.get("accountUuid"))
+        elif t == "ai-title":
+            self.titulo = e.get("aiTitle") or self.titulo
+        elif t == "permission-mode":
+            self.modo = e.get("permissionMode") or self.modo
+        elif t == "cost-state":
+            self.costo = e.get("totalCostUSD", self.costo)
+            self.mas, self.menos = e.get("totalLinesAdded") or 0, e.get("totalLinesRemoved") or 0
+            if e.get("startTime"):
+                self.inicio = e["startTime"] / 1000
+        elif t == "pr-link":
+            if e.get("prNumber") and e["prNumber"] not in self.prs:
+                self.prs.append(e["prNumber"])
+                self.pr_repo[e["prNumber"]] = (e.get("prRepository") or "").split("/")[-1]
+                self.pr_url[e["prNumber"]] = e.get("prUrl") or ""
+                self.pr_ts[e["prNumber"]] = ts or self.mtime
+                self._nodo(ts, "⇪", f"abrió PR #{e['prNumber']}")["pr"] = e["prNumber"]
+        elif t == "system":
+            sub = e.get("subtype")
+            if sub == "api_error":
+                self.fase = "api_error"
+                self._nodo(ts, "!", "error de API")
+            elif sub == "compact_boundary":
+                self.compactaciones += 1
+                self._nodo(ts, "~", "compactó el contexto")
+            elif sub == "turn_duration" and not self.pendientes and self.fase not in ("vacía", "error_final"):
+                self.fase = "fin"
+        elif t == "attachment":  # a mitad de turno el fin de una tarea no llega como "user", sino por aquí
+            self._terminadas((e.get("attachment") or {}).get("prompt"))
+        elif t == "queue-operation":
+            self._terminadas(e.get("content"))
+        if t not in ("user", "assistant"):
+            return
+        self.cwd = e.get("cwd") or self.cwd
+        self.entry = e.get("entrypoint") or self.entry
+        self.rama = e.get("gitBranch") or self.rama
+        self.modo = e.get("permissionMode") or self.modo
+        msg = e.get("message") or {}
+        content = msg.get("content")
+        if t == "user":
+            self._terminadas(content)
+            if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                ids = set()
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        ids.add(b.get("tool_use_id"))
+                        info = self.pend_info.get(b.get("tool_use_id"))
+                        # solo el resultado de lo que se lanzó en segundo plano: la frase citada en otro lado no es una tarea
+                        lanzada = info and info[1].get("run_in_background") and BG_LANZADA.match(texto_crudo([b]))
+                        if lanzada:
+                            self.bg[lanzada[1]] = ts or time.time()
+                        n = self._por_id.get(b.get("tool_use_id"))
+                        if n:
+                            n["fin"], n["error"] = ts or time.time(), bool(b.get("is_error"))
+                            n["medido"] = bool(ts and n.get("t0"))
+                            n["salida"] = hash(texto_crudo([b]))  # si lo que responde cambia, el comando avanza
+                            if n["medido"] and ts - n["t0"] > SONDEO_S:
+                                n["lento"] = n["comando"]
+                            if n["error"]:
+                                self.fallos.append((n["fin"], n["texto"]))
+                                self.n_fallos += 1
+                if ids & self.pendientes.keys():  # el resultado de StructuredOutput no reabre una sesión cerrada
+                    for i in ids:
+                        if self.pendientes.pop(i, None) == "AskUserQuestion":
+                            self.pregunta = ""
+                        self.pend_info.pop(i, None)
+                        self.pend_cmd.pop(i, None)
+                    self.fase = "herramienta" if self.pendientes else "pensando"
+                return
+            txt = texto_usuario(content)
+            if not txt:
+                if self.fase in ("fin", "interrumpida", "error_final") and not e.get("isMeta") \
+                        and texto_crudo(content).lstrip().startswith(DESPIERTAN):
+                    self.fase, self.t_turno = "pensando", ts or time.time()
+                return
+            if e.get("isMeta") or txt.startswith("[structured-output-enforce]"):
+                self.fase = "pensando"  # recordatorio interno: el modelo sigue, pero no es un pedido tuyo
+                return
+            self.pendientes.clear()
+            self.pend_cmd.clear()
+            self.pend_info.clear()
+            self.pregunta = self.texto_entero = ""
+            if txt.startswith("[Request interrupted"):
+                self.fase = "interrumpida"
+                self._nodo(ts, "⏹", "interrumpida")
+                return
+            self.input = self.input or corto(txt, 300)
+            self.primer = self.primer or txt[:2000]
+            self.prompts.append((ts or self.mtime, txt[:8000]))
+            self.fase, self.t_turno = "pensando", ts or time.time()
+            self.racha = 0  # repetir una herramienta porque lo pediste de nuevo no es un loop
+            self._nodo(ts, "»", corto(txt, 200))
+            return
+        self.effort = e.get("effort") or self.effort
+        modelo = msg.get("model") or ""
+        if modelo and not modelo.startswith("<"):
+            self.modelo = modelo.replace("claude-", "")
+        u = msg.get("usage") or {}
+        if u:
+            self.ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+            if msg.get("id") != self._msg:  # una respuesta llega en varias entradas con el mismo id
+                self.out += u.get("output_tokens") or 0
+                self._msg = msg.get("id")
+        cierre = False
+        for b in content if isinstance(content, list) else ():
+            if b.get("type") == "text" and (b.get("text") or "").strip() not in ("", RUIDO):
+                self.texto = corto(b["text"], 300)
+                self.texto_entero = b["text"].strip()[:8000]
+                self._nodo(ts, "«", corto(b["text"], 200))
+            elif b.get("type") in ("thinking", "redacted_thinking"):
+                razon = (b.get("thinking") or "").strip()
+                if razon:
+                    self.razon.append((ts or self.mtime, razon[:6000]))
+                    self._nodo(ts, "∴", corto(razon, 200))
+                else:
+                    self.razon_oculta += 1  # Claude Code guarda solo la firma cifrada
+            elif b.get("type") == "tool_use" and b.get("name") == "StructuredOutput":
+                cierre = True  # respuesta final de un headless (delegate): no es trabajo pendiente
+                self._nodo(ts, "✓", "respuesta final")["k"] = self.n_finales  # orden absoluto, no el de la cola
+                self.n_finales += 1
+            elif b.get("type") == "tool_use":
+                nombre = b.get("name")
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                self.n_tools += 1
+                self.t_tools.append(ts or time.time())
+                self.recientes.append(nombre)
+                firma = (nombre, json.dumps(inp, sort_keys=True))
+                self.racha = self.racha + 1 if firma == self.prev else 1
+                self.prev = firma
+                self.ultima = resumen_herramienta(nombre, inp)
+                if self.racha >= LOOP_MIN:
+                    self.loop_txt = self.ultima
+                legible = inp.get("description") or ""
+                self.accion = f"{nombre}: {legible}" if legible else self.ultima
+                if nombre in EDITA and inp.get("file_path"):
+                    f = inp["file_path"]
+                    self.archivos[f] = self.archivos.pop(f, 0) + 1
+                if nombre == "AskUserQuestion":
+                    qs = inp.get("questions") or []
+                    if qs and isinstance(qs[0], dict):
+                        ops = " / ".join(o.get("label", "") for o in qs[0].get("options") or [] if isinstance(o, dict))
+                        self.pregunta = f"{qs[0].get('question', '')}  [{ops}]"
+                        self.accion = f"{nombre}: {qs[0].get('question', '')}"
+                if nombre == "TaskStop":  # una tarea detenida a mano no manda aviso
+                    self.bg.pop(str(inp.get("task_id") or inp.get("shell_id")), None)
+                self.pendientes[b.get("id")] = nombre
+                self.pend_info[b.get("id")] = self.ult_info = (nombre, inp, ts or time.time())
+                if "command" in inp:
+                    self.pend_cmd[b.get("id")] = str(inp["command"])
+                self.t_tool = ts or time.time()
+                tipo = "⤷" if nombre in ("Agent", "Task") else "$"
+                paso = self._nodo(ts, tipo, self.accion, b.get("id"), espera=bool(ESPERA_LARGA.search(str(inp.get("command", "")))))
+                paso["fondo"] = nombre == "Bash" and bool(inp.get("run_in_background"))
+                paso["t0"], paso["comando"] = ts, "command" in inp  # t0: 0 si el transcript no trae la hora
+                maximo = inp.get("timeout")  # declarar un máximo largo no prueba que espere: lo prueba haber tardado
+                paso["declara"] = paso["comando"] and isinstance(maximo, (int, float)) and maximo > SONDEO_S * 1000
+        stop = msg.get("stop_reason")
+        if e.get("isApiErrorMessage"):  # el turno murió: lo que estuviera pendiente ya no llega
+            self.pendientes.clear()
+            self.pend_cmd.clear()
+            self.pend_info.clear()
+            self.fase = "error_final"
+        elif self.pendientes:
+            self.fase = "herramienta"
+        elif cierre or stop in ("end_turn", "stop_sequence", "max_tokens", "refusal"):
+            self.fase = "fin"
+        elif self.fase in ("vacía", "api_error", "error_final", "interrumpida", "fin"):
+            self.fase = "pensando"
+
+    @property
+    def loop(self):
+        return self.racha if self.racha >= LOOP_MIN and not self._es_sondeo() else 0
+
+    @property
+    def sondeo(self):
+        """Mismo comando de espera o lento repetido sin errores: consulta periódica (CI), no un loop."""
+        return self.racha if self.racha >= LOOP_MIN and self._es_sondeo() else 0
+
+    def _es_sondeo(self):
+        racha = [n for n in self.nodos if n["tipo"] in ("$", "⤷")][-self.racha:]
+        if any(n["error"] for n in racha):
+            return False
+        avanza = len({n.get("salida") for n in racha if n["fin"] is not None}) > 1  # respuestas distintas: hay progreso
+        # con un máximo largo declarado: sondeo si tardó, si no se sabe cuánto tardó o si avanza; rápido y siempre igual, loop
+        sondea = [bool(n.get("espera") or n.get("lento") or (n.get("declara") and n["fin"] is not None
+                                                             and (avanza or not n.get("medido")))) for n in racha]
+        # el que está en curso todavía no tiene duración: se juzga por los anteriores
+        return any(sondea) and all(s or n["fin"] is None for s, n in zip(sondea, racha))
+
+    def _terminadas(self, content):
+        for bg in re.findall(r"<task-id>(\w+)</task-id>", texto_crudo(content)):
+            self.bg.pop(bg, None)
+
+    def bg_vivas(self, ahora):
+        """Tareas en segundo plano lanzadas hace menos de BG_MAX_S que todavía no avisaron que terminaron."""
+        if ahora - self.mtime >= BG_QUIETO_S:
+            return 0
+        return sum(1 for t in self.bg.values() if ahora - t < BG_MAX_S)
+
+    @property
+    def ventana_ctx(self):
+        return 200_000 if any(m in self.modelo for m in VENTANA_200K) else 1_000_000
+
+    @property
+    def frac_ctx(self):
+        return self.ctx / self.ventana_ctx
+
+
+def ancho(s):
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def ajustar(s, w):
+    """Texto de una línea con ancho visible exacto w (descarta caracteres dobles como emoji)."""
+    # una sola pasada que para al llenarse: se llama miles de veces por cuadro y con textos muy largos
+    out, usado, corte = [], 0, 0
+    for ch in s:
+        if ch < " ":
+            ch = " "
+        elif unicodedata.east_asian_width(ch) in "WF":
+            continue
+        usado += 0 if unicodedata.combining(ch) else 1
+        if usado > w:
+            del out[corte:]
+            out.append("…")
+            return "".join(out) + " " * max(0, w - ancho(out))
+        out.append(ch)
+        if usado < w:
+            corte = len(out)
+    return "".join(out) + " " * max(0, w - usado)
+
+
+ANSI = re.compile(r"(\x1b\[[0-9;]*m)")
+
+
+def recortar(linea, w):
+    """Línea ya coloreada a lo más w columnas visibles: así la terminal nunca la envuelve."""
+    partes = ANSI.split(linea)  # las posiciones impares son códigos de color
+    partes[::2] = ["".join(ch if ch >= " " else " " for ch in t) for t in partes[::2]]
+    if ancho("".join(partes[::2])) <= w:
+        return "".join(partes)
+    out, libre = "", w - 1
+    for i, parte in enumerate(partes):
+        if i % 2:
+            out += parte
+            continue
+        for ch in parte:
+            if ancho(ch) > libre:
+                return out + "…\x1b[0m"
+            out, libre = out + ch, libre - ancho(ch)
+    return out
+
+
+def envolver(txt, w):
+    return [l for par in (txt.splitlines() or [""]) for l in (textwrap.wrap(par, max(10, w)) or [""])]
+
+
+ATENCION = {"te pregunta", "plan: espera OK", "¿permiso?", "pregunta", "bloqueado", "error"}
+GRUPO_COLOR = {0: "33", 1: "36", 2: "35", 3: "32", 4: "90"}  # atención, trabajando, espera input, terminado, quieto
+
+
+def respuesta_worker(sid):
+    ult = ultimo_turno(sid) or {}
+    so = ult.get("structured_output")
+    r = (so.get("respuesta") if isinstance(so, dict) else None) or ult.get("result")
+    return r if isinstance(r, str) else ""
+
+
+def pide_permiso(est, modo):
+    return est.endswith("(¿permiso?)") and modo in MODOS_QUE_PREGUNTAN
+
+
+def clasificar(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0, subs_mtime=0.0):
+    """→ (texto de estado, grupo, alarmas[]). subs_mtime: última escritura de sus subagentes vivos."""
+    quieto = ahora - seg.mtime
+    alarmas = [f"LOOP×{seg.loop}"] if seg.loop else []
+    if seg.frac_ctx > CTX_ALTO and seg.fase != "vacía" and seg.entry != "sdk-cli":  # un headless no se compacta a mano
+        alarmas.append("compactar")
+    if worker and not corriendo(sid, procesos):
+        est = estado_worker(sid, procesos, lanzado)
+        alarmas = [a for a in alarmas if a != "compactar"]  # un worker cerrado no se va a compactar
+        return est, (0 if est in ATENCION or alarmas else 4 if est.endswith("sin resultado") else 3), alarmas
+    if seg.fase == "vacía":
+        return "abierta, sin turnos", 4, alarmas
+    if seg.fase == "interrumpida":
+        return "interrumpida (Esc)", (0 if alarmas else 2 if quieto < 900 else 4), alarmas
+    if seg.fase == "error_final":
+        return "error de API", (0 if alarmas or quieto < ERROR_ATENCION_S else 4), alarmas
+    if seg.fase == "api_error":
+        return "error de API, reintentando", (0 if quieto > 60 else 1), alarmas
+    nombres = sorted(set(seg.pendientes.values()) - {None}) if seg.fase == "herramienta" else []
+    espera_subs = f"espera {subs_vivos} subagente{'s' if subs_vivos > 1 else ''}"
+    if seg.fase == "herramienta" and subs_vivos and {"Agent", "Task"} & set(nombres) \
+            and not {"AskUserQuestion", "ExitPlanMode"} & set(nombres):
+        # el padre no escribe mientras su subagente trabaja: la quietud es la del subagente
+        est, quieto = espera_subs, ahora - max(seg.mtime, subs_mtime)
+    elif seg.fase == "herramienta":
+        if "AskUserQuestion" in nombres:
+            return "te pregunta", 0, alarmas
+        if "ExitPlanMode" in nombres:
+            return "plan: espera OK", 0, alarmas
+        est = "ejecutando " + (", ".join(nombres) or "herramienta")
+        if quieto < ESPERA_MAX_S and any(ESPERA_LARGA.search(cmd) for cmd in seg.pend_cmd.values()):
+            est += " · espera larga" + (f" · sondeando ×{seg.sondeo}" if seg.sondeo else "")
+            return est, (0 if alarmas else 1), alarmas
+        maximos = [inp["timeout"] / 1000 for _, inp, _ in seg.pend_info.values() if isinstance(inp.get("timeout"), (int, float))]
+        if maximos and quieto < max(maximos) + 30:  # el comando declaró cuánto puede tardar y sigue dentro
+            return est + f" · máx {dur(max(maximos))}", (0 if alarmas else 1), alarmas
+        if quieto > 60 and seg.entry != "sdk-cli" and seg.modo != "bypassPermissions":
+            est += " (¿permiso?)"
+    elif seg.fase == "pensando":
+        est = "pensando"
+    elif subs_vivos:
+        est, quieto = espera_subs, ahora - max(seg.mtime, subs_mtime)
+    elif seg.entry == "sdk-cli":
+        return "terminado", (0 if alarmas else 3), alarmas
+    elif seg.bg_vivas(ahora):  # terminó el turno, pero espera a sus tareas en segundo plano, no a ti
+        n = seg.bg_vivas(ahora)
+        return f"espera {n} tarea{'s' if n > 1 else ''} en segundo plano", (0 if alarmas else 1), alarmas
+    else:
+        return "espera tu input", (0 if alarmas else (2 if quieto < 900 else 4)), alarmas
+    if quieto > STALL_S:
+        alarmas.append("¿colgado?")
+    return est, (0 if alarmas or pide_permiso(est, seg.modo) else 1), alarmas
+
+
+def motivos(it):
+    """Motivos estables (sin tiempos ni contadores) para avisar una sola vez."""
+    m = set()
+    base = it["est"].split(" (")[0].split(" ·")[0]
+    if base in ATENCION or base.startswith("error de API"):
+        m.add(base)
+    if pide_permiso(it["est"], it["s"].modo):
+        m.add("¿permiso?")
+    for a in it["alarmas"]:
+        m.add("loop" if a.startswith("LOOP") else "compactar el contexto" if a == "compactar" else a)
+    for n in it["s"].prs:
+        m.add(f"abrió PR #{n}")
+    return m
+
+
+def color_familia(raiz):
+    try:
+        n = int(raiz[:8], 16)
+    except ValueError:
+        n = sum(map(ord, raiz))
+    return FAMILIA_COLORES[n % len(FAMILIA_COLORES)]
+
+
+def barra(frac, w):
+    llenos = max(0, min(w, round(frac * w)))
+    return "█" * llenos + "░" * (w - llenos)
+
+
+PREFIJO_BRIEF = re.compile(r"^\s*(?:(?:TAREA|Tarea)\b[^:\n]{0,40}:\s*|Eres (?:el|la|un|una)\s+)")
+
+
+def titulo_de(it):
+    """Nombre legible: ai-title; si no, la descripción del subagente; si no, el primer pedido sin prefijos de brief."""
+    s = it["s"]
+    if s.titulo:
+        return s.titulo
+    if it.get("desc"):
+        return it["desc"]
+    t = s.primer or s.input or ""
+    for _ in range(3):
+        t = PREFIJO_BRIEF.sub("", t, count=1)
+    t = re.split(r"\.\s|\n", t.strip(), maxsplit=1)[0].strip().rstrip(".")
+    return t or it.get("sid", "?")[:8]
+
+
+def repo_de(cwd):
+    p = Path(cwd)
+    return p.parent.name[:-3] if p.parent.name.endswith(".wt") else p.name
+
+
+def segundos_hasta(reset, ahora):
+    """'Dec 9 10:59pm' o 'Dec 9 11pm' (hora local) → segundos que faltan, o None si no se entiende."""
+    anio = time.localtime(ahora).tm_year
+    for fmt in ("%b %d %I:%M%p %Y", "%b %d %I%p %Y"):
+        try:
+            t = time.mktime(time.strptime(f"{reset} {anio}", fmt))
+        except ValueError:
+            continue
+        if t < ahora - 86400:  # cruzó el año
+            t = time.mktime(time.strptime(f"{reset} {anio + 1}", fmt))
+        return max(0, t - ahora)
+    return None
+
+
+def marca_cuenta(x):
+    return c("7;" + x["color"], f" {x['letra']} ")
+
+
+def tarjeta(w, h, color, titulo, marca, lineas, seleccionada, parpadeo, derecha="", cuenta=None):
+    iw = w - 4
+    borde = "1;97" if seleccionada else ("7;" + color if parpadeo else color)
+    der = f" {derecha} " if derecha and ancho(derecha) < w // 2 else ""
+    sello = 3 if cuenta else 0
+    t = ajustar(titulo, w - 8 - ancho(der) - sello).rstrip()
+    tit = c("7;1", " " + t + " ") if seleccionada else c("1", " " + t + " ")
+    relleno = w - 5 - ancho(t) - ancho(der) - sello  # ╭ + marca + ' t ' + relleno + ' der ' + ╮ = w
+    filas = [c(borde, "╭") + (marca or c(borde, "─")) + tit + c(borde, "─" * max(0, relleno)) + c("90", der) + (marca_cuenta(cuenta) if cuenta else "") + c(borde, "╮")]
+    for ln, col in lineas[: h - 2]:
+        if "\t" in ln:  # izquierda\tderecha: la derecha va pegada al borde
+            izq, dch = ln.split("\t", 1)
+            cuerpo = ajustar(izq, iw - ancho(dch) - 1) + " " + dch if ancho(dch) < iw // 2 else ajustar(izq, iw)
+            filas.append(c(borde, "│") + " " + c(col, cuerpo) + " " + c(borde, "│"))
+            continue
+        filas.append(c(borde, "│") + " " + c(col, ajustar(ln, iw)) + " " + c(borde, "│"))
+    while len(filas) < h - 1:
+        filas.append(c(borde, "│") + " " * (iw + 2) + c(borde, "│"))
+    filas.append(c(borde, "╰" + "─" * (w - 2) + "╯"))
+    return filas
+
+
+FILTROS = [
+    ("todos", lambda it: True),
+    ("atención", lambda it: it["grupo"] == 0),
+    ("activos", lambda it: it["grupo"] in (0, 1)),
+]  # Panel.filtros() suma uno por cuenta
+ORDENES = [
+    ("estado", lambda it: (it["grupo"], -it["s"].mtime)),
+    ("costo", lambda it: -(it["s"].costo or 0)),
+    ("contexto", lambda it: -it["s"].frac_ctx),
+    ("recientes", lambda it: -it["s"].mtime),
+    ("más largas", lambda it: it["s"].inicio or 9e12),
+]
+VISTAS = ["tarjetas", "mapa", "carriles", "prs", "actividad", "cuentas", "árbol", "avisos"]
+NAVEGABLES = ("tarjetas", "mapa", "carriles", "prs")
+SALTABLES = ("tarjetas", "mapa", "carriles")  # vistas con etiquetas de salto (tecla ;)
+LETRAS = "abcdefghijklmnopqrstuvwxyz"
+AVISO_SALTO = "salto: una letra elige · repetirla o Enter abre el detalle · Esc sale"
+AVISO_MOUSE_S = 30
+AVISO_MOUSE = "¿Sin click? En Terminal.app: Visualización → Permitir informe del ratón (⌘R)"
+BOTONES = [("⏎ detalle", "\r"), ("m mapa", "m"), ("l carriles", "l"), ("p prs", "p"), ("n avisos", "n"),
+           ("; salto", ";"), ("? ayuda", "?"), ("q salir", "q")]
+AYUDA = [("↑ ↓ ← → h j k", "mover la selección (la rueda también)"),
+         ("Enter", "abrir el detalle (o doble click) y volver de él"),
+         ("v", "abrir el detalle en pasos"),
+         (";", "salto: una letra elige, repetirla o Enter abre, Esc sale"),
+         ("1-9", "ir al asunto de «Te necesitan»"),
+         ("m l p n a", "mapa · carriles · PRs · avisos · cuentas y memoria"),
+         ("t", "rotar todas las vistas"),
+         ("u", "abrir el agente del último aviso (en avisos: flechas y Enter)"),
+         ("+ -", "en carriles: acercar o alejar (30 min, 2 h, 8 h)"),
+         ("g z s", "familias (en orden de lanzamiento, no de estado) · compacto · dividir con actividad"),
+         ("o f /", "orden · filtro · buscar"),
+         ("r x c", "responder o detener un worker · copiar el id"),
+         ("en el detalle", "Tab v l → pestaña siguiente · h ← anterior · 1-6 pestaña"),
+         ("", "↑ ↓ j k desplazar · Enter Esc volver"),
+         ("? q", "esta ayuda (cualquier tecla la cierra) · salir")]
+BOTONES_DETALLE = [("⏎ volver", "\r"), ("⇥ pestaña", "\t"), ("↑ subir", "\x1b[A"), ("↓ bajar", "\x1b[B"),
+                   ("r responder", "r"), ("x detener", "x"), ("c copiar", "c"), ("q salir", "q")]
+ZOOMS = ((30, 5, "30 min"), (120, 15, "2 h"), (480, 60, "8 h"))  # carriles: (minutos, marca del eje cada, nombre)
+TABS = ["pasos", "turnos", "conversación", "prompt", "comando", "razonamiento"]  # la última, solo si hay texto
+USO_CADA_S = 300
+USO_ESCALON_S = 60  # entre el refresco de una cuenta y el de la siguiente
+USO_MAX_S = 60     # un /usage que tarda más se mata; se reintenta en el ciclo siguiente
+USO_VIEJO_S = 600  # sobre esto, el porcentaje muestra su edad
+ESTADO = HOME / ".local/state/jaiv"  # lo único que jAIv escribe: uso.json (última lectura) y uso.tsv (historia)
+USO_HISTORIA_MAX_B = 1_000_000  # uso.tsv pasa a uso.tsv.1 al llegar a este tamaño
+USO_RE = re.compile(r"^Current ([^:]+): (\d+)% used(?: · resets (.+?))?(?: \([^)]*\))?$")
+
+
+class Uso:
+    """Lee /usage de cada cuenta cada 5 min en segundo plano, sin guardar sesión (--no-session-persistence)."""
+
+    def __init__(self, conf=None):
+        self.datos, self.procs, self.ultimo, self.gastado = {}, {}, 0.0, 0.0  # gastado: lo que llevan los escalones del ciclo
+        self.cola, self.fallos = [], collections.Counter()  # refrescos pendientes; lecturas sin datos seguidas
+        self.cuentas, self.comandos, self.carpetas, self.activo, self._activo_conf, self.cada = [], {}, {}, True, None, USO_CADA_S
+        self.configurar(conf or setup())
+
+    def configurar(self, conf):
+        """Cuentas y ajustes de la config; también al releerla con el panel abierto. Lo ya leído sigue a su carpeta,
+        no a su nombre: devuelve nombre anterior → nombre nuevo de cada cuenta que sigue."""
+        anteriores = self.carpetas
+        self.cuentas = conf["cuentas"]
+        self.carpetas = {x["nombre"]: str(x["dir"].resolve()) for x in self.cuentas}
+        self.comandos = {x["nombre"]: x["comando"] for x in self.cuentas if x["comando"]}
+        pasa = {a: n for a, c in anteriores.items() for n, c2 in self.carpetas.items() if c == c2}
+        for cuenta in [c for c in self.procs if c not in pasa]:  # una cuenta que salió de la config
+            proceso = self.procs.pop(cuenta)
+            proceso.kill()
+            proceso.wait()
+        self.datos = {pasa[c]: d for c, d in self.datos.items() if c in pasa}
+        self.procs = {pasa[c]: p for c, p in self.procs.items()}
+        self.fallos = collections.Counter({pasa[c]: k for c, k in self.fallos.items() if c in pasa})
+        self.cola = [pasa[c] for c in self.cola if c in pasa]
+        if self.ultimo:  # con el panel ya andando, la cuenta nueva se lee en el siguiente escalón
+            self.cola += [c for c in self.comandos if c not in pasa.values() and c not in self.cola]
+        if conf["uso_activo"] != self._activo_conf:  # --sin-uso lo apaga a mano: solo lo cambia la config si ella cambia
+            self.activo = self._activo_conf = conf["uso_activo"]
+        self.cada = max(conf["uso_cada"], USO_ESCALON_S * len(self.comandos))  # que la cola avance antes de rearmarse
+        return pasa
+
+    @staticmethod
+    def _lectura(v):
+        numero = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+        return (isinstance(v, dict) and numero(v.get("ts")) and isinstance(v.get("limites"), list) and isinstance(v.get("extra", ""), str)
+                and all(isinstance(x, list) and len(x) == 3 and isinstance(x[0], str) and numero(x[1]) and isinstance(x[2], str)
+                        for x in v["limites"]))
+
+    @staticmethod
+    def _guardado():
+        """uso.json: clave → lectura. Lo que no tiene forma de lectura se descarta, entrada por entrada."""
+        try:
+            d = json.loads((ESTADO / "uso.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return {k: v for k, v in d.items() if Uso._lectura(v)} if isinstance(d, dict) else {}
+
+    def _claves(self, x):
+        """Bajo qué claves pudo guardarse la lectura de una cuenta: su carpeta y, en versiones anteriores, su nombre
+        (el actual o el que sale de la carpeta, que es el que tenía antes de ponerle un alias)."""
+        ajenos = {y["nombre"] for y in self.cuentas if y is not x}
+        auto = nombre_auto(x["dir"])
+        return [str(x["dir"].resolve()), x["nombre"]] + ([auto] if auto not in ajenos else [])
+
+    def _migrado(self):
+        """Lo guardado, con cada lectura bajo la carpeta de su cuenta (antes iba por nombre)."""
+        guardado, usadas, por_carpeta = self._guardado(), set(), {}
+        for x in self.cuentas:
+            claves = self._claves(x)
+            usadas.update(claves)
+            lecturas = [guardado[k] for k in claves if k in guardado]
+            if lecturas:
+                por_carpeta[claves[0]] = max(lecturas, key=lambda d: d["ts"])
+        return {k: v for k, v in guardado.items() if k not in usadas} | por_carpeta
+
+    def cargar(self):
+        """Reutiliza las lecturas guardadas que no han vencido; con todas, no vuelve a leer hasta que venzan."""
+        ahora, guardado = time.time(), self._migrado()
+        for x in self.cuentas:
+            d = guardado.get(str(x["dir"].resolve()))
+            if d and ahora - d["ts"] < self.cada and d["limites"]:
+                self.datos[x["nombre"]] = d | {"limites": [tuple(l) for l in d["limites"]], "extra": d.get("extra", "")}
+        if self.comandos and all(cuenta in self.datos for cuenta in self.comandos):
+            self.ultimo = min(self.datos[cuenta]["ts"] for cuenta in self.comandos)
+
+    def _guardar(self, cuenta, leido):
+        try:
+            ESTADO.mkdir(parents=True, exist_ok=True)
+            nuevo = ESTADO / f"uso.json.{os.getpid()}"  # con dos jAIv abiertos, nadie lee un archivo a medias
+            nuevo.write_text(json.dumps(self._migrado() | {self.carpetas[cuenta]: leido}, ensure_ascii=False))
+            os.replace(nuevo, ESTADO / "uso.json")
+            hora = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(leido["ts"]))
+            d = next(x["dir"] for x in self.cuentas if x["nombre"] == cuenta)
+            etiqueta = nombre_auto(d) if d.parent == HOME else str(d)  # de la carpeta: un alias no parte la historia
+            historia = ESTADO / "uso.tsv"
+            if historia.exists() and historia.stat().st_size > USO_HISTORIA_MAX_B:
+                os.replace(historia, ESTADO / "uso.tsv.1")
+            with historia.open("a") as fh:
+                fh.write("".join(f"{hora}\t{etiqueta}\t{n}\t{pct}\t{reset}\n" for n, pct, reset in leido["limites"]))
+        except OSError:
+            pass  # sin dónde escribir se pierde la historia, no el panel
+
+    def tick(self):
+        ahora = time.time()
+        for cuenta, p in list(self.procs.items()):
+            if p.poll() is not None:
+                leido = self._leer(p.stdout.read() if p.stdout else "", ahora)
+                if leido["limites"] or not self.datos.get(cuenta, {}).get("limites"):
+                    self.datos[cuenta] = leido  # una lectura fallida no borra la buena: queda con su hora
+                if leido["limites"]:
+                    self._guardar(cuenta, leido)
+                    del self.fallos[cuenta]
+                else:
+                    self.fallos[cuenta] += 1
+            elif ahora - self.ultimo >= USO_MAX_S:
+                p.kill()
+                p.wait()
+                self.datos.setdefault(cuenta, self._leer("", ahora))
+                self.fallos[cuenta] += 1
+            else:
+                continue
+            del self.procs[cuenta]
+        if not self.activo or self.procs:
+            return
+        lanzar = []
+        # el ciclo dura lo que `cada`, escalones incluidos: con la cola vacía solo falta lo que no se gastó en ellos
+        espera = self.cada if self.cola else max(USO_ESCALON_S, self.cada - self.gastado)
+        if ahora - self.ultimo >= espera:  # sin una lectura buena, todas juntas; las demás, de a una
+            lanzar = [x for x in self.comandos if not self.datos.get(x, {}).get("limites")]
+            self.cola = [x for x in self.comandos if x not in lanzar]
+            if not lanzar:
+                lanzar, self.cola = self.cola[:1], self.cola[1:]
+            self.gastado = 0.0
+        elif self.cola and ahora - self.ultimo >= USO_ESCALON_S:
+            lanzar, self.cola = self.cola[:1], self.cola[1:]
+            self.gastado += ahora - self.ultimo
+        if not lanzar:
+            return
+        self.ultimo = ahora
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
+        for cuenta in lanzar:
+            binario, *resto = self.comandos[cuenta]
+            try:
+                self.procs[cuenta] = subprocess.Popen(
+                    [ejecutable(binario) or binario, *resto, "-p", "--no-session-persistence", "/usage"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True, cwd=str(HOME),
+                    env=env, start_new_session=True)
+            except OSError:
+                self.datos.setdefault(cuenta, self._leer("", ahora))
+                self.fallos[cuenta] += 1
+
+    def cerrar(self):
+        """Los /usage corren en su propia sesión: sin matarlos quedan huérfanos al salir."""
+        for p in self.procs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        self.procs = {}
+
+    def esperar(self, max_s=25):
+        fin = time.time() + max_s
+        self.tick()
+        while self.procs and time.time() < fin:
+            time.sleep(0.3)
+            self.tick()
+
+    @staticmethod
+    def edad(d, ahora):
+        return f" (hace {dur(ahora - d['ts'])})" if d and d["limites"] and ahora - d["ts"] > USO_VIEJO_S else ""
+
+    @staticmethod
+    def _leer(out, ahora):
+        lim, extra = [], ""
+        for ln in out.splitlines():
+            m = USO_RE.match(ln.strip())
+            if m:
+                n = m[1]
+                n = "semana" if n.startswith("week (all") else n[6:-1] if n.startswith("week (") else "5h" if "session" in n else n
+                lim.append((n, int(m[2]), (m[3] or "").replace(" at ", " ")))
+            elif ln.startswith("Last 24h"):
+                extra = ln.strip()
+        return {"ts": ahora, "limites": lim, "extra": extra}
+
+    def eventos(self):
+        """Avisos únicos al cruzar 90 % y 100 % de un límite."""
+        ev = {}
+        for cuenta, d in self.datos.items():
+            for n, pct, reset in d["limites"]:
+                for umbral in (90, 100):
+                    if pct >= umbral:
+                        ev[f"uso:{cuenta}:{n}:{umbral}"] = f"Cuenta {cuenta}: {n} al {pct}% (reinicia {reset})"
+        return ev
+
+
+MEM_CADA_S = 10
+MEM_SWAP_MAX = 8  # GB: mismo umbral que mem-gate, desde aquí cuenta como crítica
+MEMINFO = Path("/proc/meminfo")  # Linux
+MEM_MIN = 1       # GB disponibles bajo los que se avisa
+CLAUDE_ARGS = re.compile(r"^(?:/[^ ]*(?: [^ /-][^ ]*)*/)?claude(?: |$)")  # el ejecutable es claude, con o sin ruta
+SID_ARGS = re.compile(r"--(?:session-id|resume) ([0-9a-f-]{36})")
+FLAG_SESION = re.compile(r"--(?:session-id|resume) (\S+)")
+SOLO_FLAGS = re.compile(r"(?: --[a-z-]+(?: [^ -]\S*)?)*\s*$")
+
+
+class Memoria:
+    """RAM de la máquina y de los procesos de Claude, leída en un hilo para no frenar el panel."""
+    COMANDOS = {"total": ["sysctl", "-n", "hw.memsize"], "vm": ["vm_stat"],
+                "presion": ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                "swap": ["sysctl", "-n", "vm.swapusage"], "ps": ["ps", "-axwwo", "pid=,ppid=,rss=,args="],
+                "cola": ["pgrep", "-f", "mem-gate.sh hook"]}
+
+    def __init__(self, conf=None):
+        conf = conf or {}
+        self.datos, self.ultimo, self.hilo, self.medido = {}, 0.0, None, False
+        self.activo, self.hay_cola = conf.get("mem_activo", True), conf.get("hay_cola", True)
+        if conf.get("mem_cola"):
+            self.COMANDOS = self.COMANDOS | {"cola": conf["mem_cola"]}
+
+    def tick(self):
+        if self.activo and time.time() - self.ultimo >= MEM_CADA_S and not (self.hilo and self.hilo.is_alive()):
+            self.ultimo = time.time()
+            self.hilo = threading.Thread(target=self._medir, daemon=True)
+            self.hilo.start()
+
+    def esperar(self, max_s=5):
+        self.tick()
+        if self.hilo:
+            self.hilo.join(max_s)
+
+    def _medir(self):
+        salidas = {}
+        for k, cmd in self.COMANDOS.items():
+            try:
+                salidas[k] = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=5).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                salidas[k] = ""
+        self.datos = self._leer(salidas) or self._leer_linux(salidas)
+        self.medido = True
+
+    @staticmethod
+    def _leer(sal):
+        """Salidas de COMANDOS → GB; {} si no se pudo medir."""
+        pagina = re.search(r"page size of (\d+)", sal["vm"])
+        usado = re.search(r"used = ([\d.]+)M", sal["swap"])
+        if not (pagina and usado and sal["total"].strip().isdigit() and sal["presion"].strip().isdigit()):
+            return {}
+        # misma fórmula que ~/.claude/hooks/mem-gate.sh
+        paginas = sum(int(n) for n in re.findall(r"Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", sal["vm"]))
+        procesos = Memoria._procesos(sal["ps"])
+        return {"total": int(sal["total"]) / 2**30, "disponible": paginas * int(pagina[1]) / 2**30,
+                "presion": int(sal["presion"]), "swap": float(usado[1]) / 1024, "procesos": procesos,
+                "claude": sum(r for r, _, _ in procesos), "cola": len(sal["cola"].split())}
+
+    @staticmethod
+    def _procesos(ps):
+        """[(GB, pid, sid)] de cada claude, con lo que lanzó."""
+        filas = {}  # pid → (ppid, rss, args)
+        for ln in ps.splitlines():
+            p = ln.split(None, 3)
+            if len(p) == 4:
+                filas[int(p[0])] = (int(p[1]), int(p[2]), p[3])
+        claudes = {pid: 0 for pid, (_, _, args) in filas.items() if CLAUDE_ARGS.match(args)}
+        for pid, (_, rss, _) in filas.items():  # MCP, tests y node cuentan para el claude que los lanzó
+            vistos = set()
+            while pid in filas and pid not in claudes and pid not in vistos:
+                vistos.add(pid)
+                pid = filas[pid][0]
+            if pid in claudes:
+                claudes[pid] += rss
+        procesos = []
+        for pid, rss in claudes.items():
+            sid = SID_ARGS.search(filas[pid][2])
+            procesos.append((rss / 1048576, pid, sid[1] if sid else None))
+        return sorted(procesos, reverse=True)
+
+    @staticmethod
+    def _leer_linux(sal):
+        try:
+            kb = {k: int(v) for k, v in re.findall(r"^(\w+):\s+(\d+) kB", MEMINFO.read_text(), re.M)}
+            total, libre = kb["MemTotal"], kb["MemAvailable"]
+        except (OSError, KeyError):
+            return {}
+        procesos = Memoria._procesos(sal["ps"])
+        return {"total": total / 1048576, "disponible": libre / 1048576, "presion": 1,  # sin equivalente al kernel de macOS
+                "swap": (kb.get("SwapTotal", 0) - kb.get("SwapFree", 0)) / 1048576, "procesos": procesos,
+                "claude": sum(r for r, _, _ in procesos), "cola": len(sal["cola"].split())}
+
+    def eventos(self):
+        """Avisos únicos: presión del kernel, swap al límite de mem-gate y poca memoria disponible."""
+        d, ev = self.datos, {}
+        if not d:
+            return ev
+        libre = f"{d['disponible']:.1f} GB disponibles"
+        if d["presion"] >= 4:
+            ev["mem:critica"] = f"Memoria: presión crítica, {libre}"
+        elif d["presion"] >= 2:
+            ev["mem:warn"] = f"Memoria: presión warn, {libre}"
+        if d["swap"] >= MEM_SWAP_MAX:
+            ev["mem:swap"] = f"Memoria: swap usado {d['swap']:.1f} GB"
+        if d["disponible"] < MEM_MIN:
+            ev["mem:disponible"] = f"Memoria: quedan {libre}"
+        return ev
+
+
+class Panel:
+    def __init__(self, minutos):
+        self.ventana = minutos * 60
+        self.seg = {}  # ruta → Seguidor
+        self.items = []
+        self.filtro, self.orden_i, self.vista, self.sel = 0, 0, 0, 0
+        self.sel_sid = None  # agente que elegiste: la selección lo sigue aunque cambie el orden
+        self.replies = {}    # sid → (proceso de delegate reply, su log)
+        self.prompt = None   # [pregunta, lo escrito, qué hacer al confirmar] mientras escribes
+        self.agrupar, self.compacto, self.dividida = False, False, False
+        self.busqueda = ""
+        self.detalle, self.detalle_grafo = None, True
+        self.tab, self.scroll = 0, 0  # pestaña del detalle y desplazamiento en textos largos
+        self.zoom = 0  # índice en ZOOMS
+        self.salto, self.salto_sid, self.etiquetas = None, None, {}  # salto None: apagado; "": esperando letra
+        self.ayuda, self.z_usado, self._aire = False, False, 2
+        self.abierto, self.hubo_mouse, self.aviso_mouse_dado = time.time(), False, False
+        self.aviso = ""
+        self.avisados = None  # claves ya avisadas; None hasta armar con la primera lectura
+        self.sin_armar = set()  # uso de cada cuenta y memoria que aún no llegan
+        self.avisos = collections.deque(maxlen=100)  # (t, mensaje, con sonido, sid o None), lo más nuevo primero
+        self.rects, self.orden, self._cols = [], [], 1
+        self._filas = []  # posiciones de self.orden en cada fila de la vista familias, para ↑↓
+        self.hist_costo = collections.deque(maxlen=400)  # (t, $ total) para el gasto por hora
+        self.setup = setup()
+        self.uso, self.memoria = Uso(self.setup), Memoria(self.setup)
+        self.aviso = self.setup["error"]
+        self.cuenta_i, self.uso_dicho = 0, set()  # cuenta elegida en la vista cuentas; usos ocultados ya avisados
+        self._y0 = 3  # fila donde empiezan las tarjetas (2 líneas de cabecera), para el mouse
+        self.zonas = []  # (x0, x1, fila, tecla) de botones y pestañas clickeables
+        self.filas_padres, self.estados_runs = [], {}
+        self._arbol = None  # líneas de la vista árbol; se rehacen en el primer cuadro tras cada refresco
+        self.fue_familia = set()  # raíces que ya fueron familia: en la vista familias no vuelven a «sin familia» al quedarse solas
+        self._por_sid = {}
+        self.ultimo_click = (0.0, None)  # (cuándo, índice), para el doble click
+
+    def seguidor(self, ruta, mapa):
+        s = self.seg.get(ruta)
+        if s is None:
+            s = self.seg[ruta] = Seguidor(ruta)
+        s.actualizar(mapa)
+        return s
+
+    def _ilegible(self, f, sid, error, padre=None):
+        """Lo que no se pudo interpretar se muestra como tal; el resto del panel sigue."""
+        self.seg.pop(f, None)  # en la próxima vuelta se relee entero
+        s = Seguidor(f)
+        try:
+            s.mtime = f.stat().st_mtime
+        except OSError:
+            pass
+        return dict(sid=sid, s=s, cuenta="?", est="ilegible", grupo=4, alarmas=[], tipo="?", subs=0,
+                    desc=f"ilegible: {type(error).__name__} {error}", padre=padre, worker=False, dir="", final="")
+
+    def recargar_setup(self):
+        """La config se relee cada minuto. Lo que ya leyó el panel sigue a su cuenta aunque cambie de nombre."""
+        try:
+            nuevo = setup()
+        except Exception as error:  # una config que no se puede usar no cierra un panel que ya corre
+            self.setup["ts"] = time.time()
+            self.aviso = f"No pude releer la config: {error}. Sigo con la anterior."
+            return
+        if nuevo["error"] != self.setup["error"]:
+            self.aviso = nuevo["error"]
+        pasa = self.uso.configurar(nuevo)
+        cambios = {a: n for a, n in pasa.items() if a != n}
+        if cambios:
+            self.seg.clear()  # cada seguidor guarda el nombre de su cuenta: se releen con el nuevo
+
+            def renombrar(clave):
+                for a, n in cambios.items():
+                    if clave == f"uso:{a}" or clave.startswith(f"uso:{a}:"):
+                        return f"uso:{n}" + clave[len(f"uso:{a}"):]
+                return clave
+            self.avisados = None if self.avisados is None else {renombrar(k) for k in self.avisados}
+            self.sin_armar = {renombrar(k) for k in self.sin_armar}
+            self.uso_dicho = {cambios.get(n, n) for n in self.uso_dicho}
+        if self.avisados is not None:  # la cuenta que llega se arma con su primera lectura
+            self.sin_armar |= {f"uso:{x['nombre']}" for x in nuevo["cuentas"] if x["nombre"] not in pasa.values()}
+        self.setup = nuevo
+
+    def recolectar(self):
+        if time.time() - self.setup["ts"] >= SETUP_CADA_S:
+            self.recargar_setup()
+        ahora, mapa, procesos = time.time(), cuentas(self.setup["cuentas"]), en_curso()
+        padres, filas = {}, filas_registro()
+        self.filas_padres = [f[:5] for f in filas]
+        for _, padre, hijo, rol, carpeta in self.filas_padres:
+            if rol != "reply":
+                padres[hijo] = (padre, rol, carpeta)
+        sesiones, subagentes_ = [], []
+        # alejar el zoom de carriles trae también a los que terminaron antes; en 30 min manda -m
+        ventana = max(self.ventana, ZOOMS[self.zoom][0] * 60) if self.zoom else self.ventana
+        for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir()):
+            if not d.is_dir():
+                continue
+            for patron, destino in (("*.jsonl", sesiones), ("*/subagents/agent-*.jsonl", subagentes_)):
+                for f in d.glob(patron):
+                    try:
+                        if ahora - f.stat().st_mtime < ventana:
+                            destino.append(f)
+                    except OSError:
+                        pass
+        # un worker headless puede pasar más que la ventana sin escribir (esperando un CI): si su
+        # proceso sigue vivo, se muestra igual
+        ya = {f.stem for f in sesiones}
+        for sid in set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos)) - ya:
+            sesiones.extend(f for p in proyectos() for f in p.glob(f"*/{sid}.jsonl"))
+        vivos_por_sesion, subs_mtime, subs = {}, {}, []
+        for f in subagentes_:
+            try:
+                meta = json.loads(f.with_name(f.name.replace(".jsonl", ".meta.json")).read_text())
+            except (OSError, ValueError):
+                meta = {}
+            meta = meta if isinstance(meta, dict) else {}
+            if meta.get("finished"):
+                continue
+            padre = f.parent.parent.name
+            vivos_por_sesion[padre] = vivos_por_sesion.get(padre, 0) + 1
+            try:
+                subs_mtime[padre] = max(f.stat().st_mtime, subs_mtime.get(padre, 0))
+            except OSError:
+                pass
+            subs.append((f, meta, padre))
+        items, lanzado, quien = [], {}, Identidad(procesos, self.setup["cuentas"], filas)
+        for ts, _, hijo, _, _ in self.filas_padres:
+            lanzado[hijo] = max(ts, lanzado.get(hijo, 0))
+        for f in sesiones:
+            sid = f.stem
+            try:
+                s = self.seguidor(f, mapa)
+                worker = sid in padres
+                est, grupo, alarmas = clasificar(s, sid, worker, procesos, vivos_por_sesion.get(sid, 0), ahora,
+                                                 lanzado.get(sid, 0), subs_mtime.get(sid, 0))
+                if worker:
+                    padre, rol, carpeta = padres[sid]
+                    tipo = f"worker {rol}"
+                else:
+                    padre, carpeta = None, s.cwd
+                    tipo = {"claude-desktop": "escritorio", "cli": "terminal", "sdk-cli": "headless"}.get(s.entry, s.entry or "?")
+                final = respuesta_worker(sid) if worker and grupo in (0, 3) and est != "turno sin resultado" \
+                    and not corriendo(sid, procesos) else ""
+                items.append(dict(sid=sid, s=s, cuenta=quien.de(sid, s), est=est, grupo=grupo, alarmas=alarmas,
+                                  tipo=tipo, subs=vivos_por_sesion.get(sid, 0), desc="", padre=padre,
+                                  worker=worker, dir=carpeta, final=final))
+            except Exception as error:  # un archivo raro no puede tumbar el panel (ni volver a tumbarlo al reabrir)
+                items.append(self._ilegible(f, sid, error))
+        por_sid = {it["sid"]: it for it in items}
+        for f, meta, padre in subs:
+            try:
+                s = self.seguidor(f, mapa)
+                if meta.get("model"):
+                    s.modelo = meta["model"].replace("claude-", "")
+                dueño = por_sid.get(padre)
+                if dueño:
+                    s.modo = s.modo or dueño["s"].modo
+                est, grupo, alarmas = clasificar(s, f.stem, False, procesos, 0, ahora)
+                alarmas = [a for a in alarmas if a != "compactar"]  # un subagente vive poco: no se compacta
+                if est in ("espera tu input", "terminado", "abierta, sin turnos"):
+                    est, grupo = "terminando", (0 if alarmas else 1)
+                items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
+                                  est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', 'subagente')}",
+                                  subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final=""))
+            except Exception as error:
+                items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre))
+        vivos = set(SID_ARGS.findall(procesos))
+        for it in items:  # extra: está en pantalla solo por el zoom
+            it["extra"] = ahora - it["s"].mtime >= self.ventana and it["sid"] not in vivos
+        padre_de = {it["sid"]: it["padre"] for it in items if it["padre"] and it["padre"] != "sin-padre"}  # sin-padre no es nadie
+
+        def raiz(x):
+            vistos = set()
+            while x in padre_de and x not in vistos:
+                vistos.add(x)
+                x = padre_de[x]
+            return x
+        cuenta_fam = collections.Counter(raiz(it["sid"]) for it in items)
+        for it in items:
+            r = raiz(it["sid"])
+            it["raiz"] = r
+            it["fam"] = r if cuenta_fam[r] > 1 else None
+            it["fam_n"] = cuenta_fam[r]
+            it["prof"] = 0
+            x = it["sid"]
+            while x in padre_de and it["prof"] < 5:
+                it["prof"] += 1
+                x = padre_de[x]
+        self.items, self._arbol = items, None
+        self._por_sid = {it["sid"]: it for it in items}
+        self.fue_familia |= {it["fam"] for it in items if it["fam"]}
+        for it in items:  # estado de cada turno de los workers, para el diagrama de conversación
+            if it["worker"]:
+                try:
+                    turnos = (json.loads(l) for l in ruta_run(f"{it['sid']}.jsonl").read_text().splitlines() if l.strip())
+                    self.estados_runs[it["sid"]] = [estado_turno(t) if isinstance(t, dict) else "resultado" for t in turnos]
+                except (OSError, ValueError):
+                    pass
+        self.hist_costo.append((ahora, sum(it["s"].costo or 0 for it in items if not (it["extra"] or it["tipo"].startswith("⤷")))))
+        for ruta in list(self.seg):  # los de la vista árbol llegan a 24 h: lo más viejo se suelta
+            try:
+                viejo = ahora - ruta.stat().st_mtime > max(86400, ventana)
+            except OSError:
+                viejo = True
+            if viejo:
+                del self.seg[ruta]
+        return items
+
+    def filtros(self):
+        lista = self.setup["cuentas"]
+        return FILTROS + [(f"cuenta {x['nombre']}", lambda it, n=x["nombre"]: it["cuenta"].rstrip("?") == n)
+                          for x in (lista if len(lista) > 1 else ())]
+
+    def visibles(self):
+        self.filtro %= len(self.filtros())
+        _, fn = self.filtros()[self.filtro]
+        q = self.busqueda.lower()
+        its = [it for it in self.items if fn(it) and (not q or q in " ".join(
+            (it["sid"], it["s"].titulo, it["s"].cwd, it["s"].rama, it["tipo"], it["desc"], it["s"].input)).lower())]
+        its.sort(key=ORDENES[self.orden_i][1])
+        return its
+
+    # ── contenido de una tarjeta ──
+    def consejo_ctx(self, it):
+        """Qué hacer con el contexto alto: a un headless no se le puede pedir /compact."""
+        if "compactar" in it["alarmas"]:
+            return " · compacta ahora"
+        s = it["s"]
+        if s.entry == "sdk-cli" and s.frac_ctx > CTX_ALTO and not it["tipo"].startswith("⤷"):
+            return " · pídele cierre o relévalo"
+        return ""
+
+    def varias(self):
+        return len(self.setup["cuentas"]) > 1
+
+    def cuenta_de(self, it):
+        """La cuenta (con su letra y color) de un agente, si hay varias y se sabe."""
+        nombre = it["cuenta"].rstrip("?")
+        return next((x for x in self.setup["cuentas"] if x["nombre"] == nombre), None) if self.varias() else None
+
+    def borde_derecho(self, it):
+        rol = it["tipo"].removeprefix("worker ")
+        return f"{rol} · {it['s'].modelo.split('-')[0]}"
+
+    def linea_familia(self, it, ahora):
+        """Hijo: de qué orquestador viene. Orquestador: cómo van sus hijos."""
+        if it["padre"] == "sin-padre":
+            return "↳ lanzado fuera de Claude"
+        if it["padre"]:
+            p = self._por_sid.get(it["padre"])
+            nombre = titulo_de(p) if p else it["padre"][:8]
+            return f"↳ de «{nombre}»" + (f" ({p['cuenta']})" if p and self.varias() else "")
+        hijos = [h for h in self.items if h["padre"] == it["sid"]]
+        if not hijos:
+            return ""
+        sin_res = sum(1 for h in hijos if h["est"].endswith("sin resultado"))  # cerrado sin respuesta: no es una entrega
+        g = collections.Counter(h["grupo"] for h in hijos if not h["est"].endswith("sin resultado"))
+        partes = [f"{g[1]} trabajando"] + ([f"{g[3]} entregaron"] if g[3] else []) + \
+                 ([f"{sin_res} sin resultado"] if sin_res else []) + \
+                 ([f"{g[0]} te necesitan"] if g[0] else []) + ([f"{g[2] + g[4]} quietos"] if g[2] + g[4] else [])
+        return f"orquesta {len(hijos)}: " + " · ".join(partes)
+
+    def por_responder(self, it):
+        """Lo que la sesión espera que le contestes, entero; None si no está esperando respuesta."""
+        if it["sid"] in self.replies:  # ya contestaste y el proceso todavía no se ve
+            return None
+        if it["worker"] and it["est"] == "pregunta":
+            return it["final"]
+        if it["est"] == "te pregunta":
+            qs = [q for nombre, inp, _ in it["s"].pend_info.values() if nombre == "AskUserQuestion"
+                  for q in inp.get("questions") or [] if isinstance(q, dict)]
+            return "\n".join("\n".join([str(q.get("question", ""))] + [f"- {o.get('label', '')}" for o in q.get("options") or []
+                                                                      if isinstance(o, dict)]) for q in qs)
+        if it["est"] == "plan: espera OK":
+            return next((str(inp.get("plan") or "") for nombre, inp, _ in it["s"].pend_info.values() if nombre == "ExitPlanMode"), "")
+        if it["est"] == "espera tu input" and termina_en_pregunta(it["s"].texto_entero):  # un turno terminado no pregunta nada
+            return it["s"].texto_entero
+        return None
+
+    def lineas_de(self, it, ahora):
+        s = it["s"]
+        color = "1;31" if it["alarmas"] else GRUPO_COLOR[it["grupo"]]
+        repo = repo_de(s.cwd) if s.cwd else "?"
+        lugar = repo + (f" · {s.rama}" if s.rama and s.rama != "HEAD" else "")
+        alarmas = ("  " + " ".join(it["alarmas"])) if it["alarmas"] else ""
+        activo = s.fase in ("pensando", "herramienta") and it["grupo"] in (0, 1) \
+            and it["est"] not in ("te pregunta", "plan: espera OK")  # esperar tu respuesta no es trabajar
+        icono = SPINNER[int(ahora / TICK_S) % len(SPINNER)] if activo else "●"
+        if it["est"] == "te pregunta" and s.pregunta:
+            hacer = (f"? {s.pregunta}", "1;33")
+        elif it["final"]:
+            hacer = (f"✓ {corto(it['final'], 400)}", "32")  # entera, en el detalle
+        elif s.fase == "herramienta" and s.pendientes:
+            hacer = (f"▶ {s.accion} · {dur(ahora - s.t_tool)}", "1")
+        elif s.accion:
+            hacer = (f"✓ último: {s.accion}", "90")
+        else:
+            hacer = ("▶ —", "90")
+        if s.loop:
+            medio = (f"↻ LOOP ×{s.loop} repitiendo: {s.loop_txt}", "1;31")
+        else:
+            col = "1;31" if s.frac_ctx > CTX_ALTO else "33" if s.frac_ctx > 0.6 else "90"
+            aviso = self.consejo_ctx(it)  # va antes de "out" y con barra corta, para que no se corte
+            medio = (f"ctx {barra(s.frac_ctx, 4 if aviso else 10)} {miles(s.ctx)}/{ventana_txt(s.ventana_ctx)}{aviso}"
+                     f" · out {miles(s.out)}" + (f" · {s.compactaciones} compact." if s.compactaciones else ""), col)
+        ritmo = (f"{sparkline(s.t_tools, ahora)} │ últimas: {' '.join(s.recientes) or '—'}", "36")
+        tiempos = [f"⏱ sesión {dur((ahora if activo else s.mtime) - s.inicio)}" if s.inicio else "⏱ —"]
+        if activo and s.t_turno:
+            tiempos.append(f"turno {dur(ahora - s.t_turno)}")
+        if s.costo is not None:
+            tiempos.append(f"${s.costo:.2f}")
+        if s.mas or s.menos:
+            tiempos.append(f"+{s.mas}/−{s.menos}")
+        if it["subs"]:
+            tiempos.append(f"{it['subs']} subag.")
+        # el pedido sobra si el título ya sale de él; su lugar lo ocupa el PR con su repo
+        titulo = titulo_de(it)
+        if s.prs:
+            cuarta = ("⇪ " + "  ".join(f"#{n} {s.pr_repo.get(n, '')}".rstrip() for n in s.prs[-3:]), "1;32")
+        elif (s.titulo or it["desc"]) and s.input:
+            cuarta = (f"» {s.input}", "90")
+        else:
+            cuarta = ("", "90")
+        estado = (f"{icono} {it['est']} · hace {edad(s.mtime)}{alarmas}", color)
+        pide = self.por_responder(it)
+        if pide is not None:
+            estado = (f"? falta tu respuesta · {it['est']} · hace {edad(s.mtime)}{alarmas}", "1;31" if it["alarmas"] else "1;33")
+            if pide:
+                hacer = (f"? {corto(pide, 400)}", "1;33")
+        lineas = [
+            (f"{lugar}\t" + (f"{it['cuenta']} · " if self.varias() else "") + it["sid"][:8], "90"),
+            estado,
+            hacer,
+            (f"« {s.texto}" if s.texto else "« —", "0"),
+            cuarta,
+            medio,
+            ritmo,
+            (" · ".join(tiempos), "90"),
+            (self.linea_familia(it, ahora), color_familia(it["fam"]) if it["fam"] else "90"),
+        ]
+        return color, titulo, lineas, icono
+
+    def letra_de(self, it):
+        return next((letra for letra, sid in self.etiquetas.items() if sid == it["sid"]), None)
+
+    def cerrar_salto(self):
+        self.salto, self.salto_sid, self.etiquetas = None, None, {}
+
+    def revisar_mouse(self, ahora):
+        """Una sola vez: si a los 30 s no llegó ningún evento de mouse, di cómo activarlo."""
+        if not (self.hubo_mouse or self.aviso_mouse_dado) and ahora - self.abierto >= AVISO_MOUSE_S:
+            self.aviso, self.aviso_mouse_dado = AVISO_MOUSE, True
+
+    def card(self, it, w, i, interactivo, ahora):
+        color, titulo, lineas, icono = self.lineas_de(it, ahora)
+        marca = c(color_familia(it["fam"]), "■") if it["fam"] else None
+        letra = self.letra_de(it)
+        if letra:
+            marca = c("7;1;33", letra)
+        parpadeo = it["grupo"] == 0 and int(ahora / (TICK_S * 2)) % 2 == 0
+        sel = interactivo and i == self.sel
+        if self.compacto:
+            s = it["s"]
+            mini = [lineas[1],
+                    lineas[2],
+                    (f"ctx {barra(s.frac_ctx, 4)} {s.frac_ctx:.0%}{self.consejo_ctx(it)} · {sparkline(s.t_tools, ahora, 6)}"
+                     + (f" · ${s.costo:.2f}" if s.costo is not None else "")
+                     + (f" · PR #{s.prs[-1]}" if s.prs else ""), lineas[5][1] if s.frac_ctx > 0.6 else "90")]
+            return tarjeta(w, CARD_H_MINI, color, f"{it['sid'][:8]} {titulo}", marca, mini, sel, parpadeo,
+                           cuenta=self.cuenta_de(it))
+        return tarjeta(w, CARD_H, color, titulo, marca, lineas, sel, parpadeo, self.borde_derecho(it), self.cuenta_de(it))
+
+    # ── vistas ──
+    def cabecera(self, its, W):
+        ahora = time.time()
+        n = {g: sum(1 for it in self.items if it["grupo"] == g) for g in GRUPO_COLOR}
+        total = self.hist_costo[-1][1] if self.hist_costo else 0
+        viejo = next((v for t, v in self.hist_costo if ahora - t <= 600), None)
+        t0 = next((t for t, v in self.hist_costo if ahora - t <= 600), ahora)
+        por_hora = (total - viejo) / max(1, ahora - t0) * 3600 if viejo is not None and ahora - t0 > 60 else None
+        actividad = sparkline([t for it in self.items for t in it["s"].t_tools], ahora, 20)
+        modos = [VISTAS[self.vista], self.filtros()[self.filtro][0], "orden " + ORDENES[self.orden_i][0]]
+        if self.agrupar:
+            modos.append("familias")
+        if self.compacto:
+            modos.append("compacto")
+        if self.busqueda:
+            modos.append(f"busca '{self.busqueda}'")
+        # (prioridad para quitar si no cabe: más alta se va primero, texto, color)
+        piezas = [(0, f"{time.strftime('%H:%M:%S')} ", "0"), (3, " · ".join(modos) + " · ", "0"),
+                  (0, f"{len(its)}/{len(self.items)} agentes · ", "0"),
+                  # precio de API (no gasto de la suscripción) y solo de sesiones que ya escribieron cost-state
+                  (1, f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") + "  ", "0"),
+                  *self.pieza_memoria(),
+                  (5, actividad + "  ", "36"), (0, f"te necesitan {len(self.bandeja())} ", "33"), (2, f"trabajando {n[1]} ", "36"),
+                  (1, f"tu input {n[2]} ", "35"), (4, f"terminados {n[3]} ", "32"), (6, f"quietos {n[4]}", "90")]
+        while sum(ancho(t) for _, t, _ in piezas) > W and any(p for p, _, _ in piezas):
+            piezas.pop(max(range(len(piezas)), key=lambda i: piezas[i][0]))
+        linea = "".join(c(col, t) for _, t, col in piezas)
+        plano = "".join(t for _, t, _ in piezas)
+        return linea if ancho(plano) <= W else ajustar(plano, W)
+
+    # ── avisos ──
+    def eventos_aviso(self):
+        """clave única → (mensaje, con sonido). Suena lo que entra en «Te necesitan» y la memoria crítica."""
+        # un aviso por agente y motivo (los motivos no llevan tiempos que cambien solos)
+        ev = {f"{it['sid']}:{m}": (f"{corto(titulo_de(it), 60)}: {m}", m in ATENCION)
+              for it in self.items if not it["extra"] for m in motivos(it)}
+        ev.update({k: (msg, k.endswith(":100")) for k, msg in self.uso.eventos().items()})
+        ev.update({k: (msg, k in ("mem:critica", "mem:swap")) for k, msg in self.memoria.eventos().items()})
+        return ev
+
+    def avisar(self):
+        """Notifica cada evento nuevo (de nuevo si desaparece y vuelve) y lo guarda en el historial."""
+        eventos = self.eventos_aviso()
+        # lo que ya estaba al abrir no se avisa. Uso y memoria llegan más tarde y se arman con su primera lectura:
+        # un /usage colgado no puede dejar mudos los avisos de los agentes
+        leidas = {f"uso:{c}" for c, d in self.uso.datos.items() if d["limites"]} | ({"mem"} if self.memoria.datos else set())
+        if self.avisados is None:
+            self.avisados = set(eventos)
+            self.sin_armar = ({f"uso:{x['nombre']}" for x in self.setup["cuentas"]} | {"mem"}) - leidas
+            return
+        for fuente in self.sin_armar & leidas:
+            self.avisados |= {k for k in eventos if k.startswith(fuente + ":")}
+        self.sin_armar -= leidas
+        # un motivo que desapareció vuelve a avisar si reaparece. Un PR abierto es un hecho, no un estado; y sin
+        # medición de memoria no se sabe si desapareció
+        self.avisados = {k for k in self.avisados if k in eventos or ":abrió PR #" in k
+                         or (k.startswith("mem:") and not self.memoria.datos)}
+        for k, (msg, sonido) in eventos.items():
+            if k not in self.avisados:
+                self.avisados.add(k)
+                if k.startswith("uso:") and k.endswith(":90") and f"{k[:-3]}:100" in eventos and f"{k[:-3]}:100" not in self.avisados:
+                    continue  # llegó al 100 % de un salto: el aviso es el del 100, el del 90 diría lo mismo
+                origen = k.split(":", 1)[0]  # las claves de agente empiezan por su id
+                sid = None if origen in ("uso", "mem") else origen
+                self.avisos.appendleft((time.time(), msg, sonido, sid))
+                if VISTAS[self.vista] == "avisos" and self.sel:
+                    self.sel += 1  # lo elegido sigue elegido aunque llegue otro arriba
+                if self.setup["avisos_activo"]:
+                    notificar(msg, sonido and self.setup["sonido"], sid)
+
+    def dib_avisos(self, W, H, interactivo):
+        self.rects = []
+        if not self.avisos:
+            return [c("90", "Sin avisos desde que abriste jAIv.")]
+        alto = max(1, H)
+        self.sel = max(0, min(self.sel, len(self.avisos) - 1))
+        self.scroll = max(self.sel - alto + 1, min(self.scroll, self.sel, len(self.avisos) - alto), 0)
+        out = []
+        for i, (t, msg, sonido, _) in enumerate(list(self.avisos)[self.scroll:self.scroll + alto], self.scroll):
+            col = "7;1" if interactivo and i == self.sel else "1;33" if sonido else "0"
+            self.rects.append((1, W, self._y0 + len(out), self._y0 + len(out), i))
+            out.append(c("90", time.strftime("%H:%M:%S ", time.localtime(t)))
+                       + c(col, ajustar(("♪ " if sonido else "  ") + msg, W - 9).rstrip()))
+        return out
+
+    def abrir_agente(self, sid):
+        if any(it["sid"] == sid for it in self.items):
+            self.detalle, self.tab, self.scroll = sid, 0, 0
+            self.ayuda = False
+            self.cerrar_salto()
+        else:
+            self.aviso = "ese agente ya no está en la ventana"
+
+    def abrir_aviso(self, i):
+        """Enter o doble click en el historial: su agente; los de cuenta o memoria, la vista cuentas."""
+        if not 0 <= i < len(self.avisos):
+            return
+        sid = self.avisos[i][3]
+        if sid:
+            self.abrir_agente(sid)
+        else:
+            self.vista = VISTAS.index("cuentas")
+
+    def atender_salto(self):
+        """Si el click en una notificación dejó un pedido, lo consume y abre ese agente."""
+        ruta = ruta_saltar()
+        try:
+            vieja = time.time() - ruta.stat().st_mtime > SALTAR_MAX_S
+            sid = ruta.read_text().strip()
+            ruta.unlink()
+        except OSError:
+            return
+        if not vieja:
+            self.abrir_agente(sid)
+
+    def pieza_memoria(self):
+        d = self.memoria.datos
+        if not d:
+            return []
+        t = f"RAM {d['disponible']:.1f}/{d['total']:.0f}G libre · claude {d['claude']:.1f}G"
+        if d["swap"] >= MEM_SWAP_MAX:
+            t += f" · swap {d['swap']:.1f}G"
+        if d["cola"]:
+            t += f" · cola {d['cola']}"
+        col = "1;31" if d["presion"] >= 4 or d["swap"] >= MEM_SWAP_MAX else \
+              "33" if d["presion"] >= 2 or d["disponible"] < MEM_MIN else "0"
+        return [(2, t + "  ", col)]
+
+    def dib_memoria(self, W):
+        d = self.memoria.datos
+        if not d and (self.memoria.medido or not self.memoria.activo):
+            return []  # no se puede medir (o está apagada): se oculta
+        out = [c("1", "━━ memoria " + "━" * max(0, W - 11))]
+        if not d:
+            return out + [c("90", "  midiendo…")]
+        presion = {1: "normal", 2: "warn", 4: "crítica"}.get(d["presion"], str(d["presion"]))
+        out.append(ajustar(f"  disponible {d['disponible']:.1f} de {d['total']:.0f} GB · presión {presion} · swap usado "
+                           f"{d['swap']:.1f} GB · claude {d['claude']:.1f} GB en {len(d['procesos'])} procesos"
+                           + (f" · {d['cola']} en la cola de mem-gate" if self.memoria.hay_cola else ""), W).rstrip())
+        for rss, pid, sid in d["procesos"][:5]:
+            it = self._por_sid.get(sid)
+            quien = f"{sid[:8]} {titulo_de(it) if it else ''}" if sid else "sin id de sesión en sus argumentos"
+            out.append(ajustar(f"  pid {pid:<7} {rss:5.2f} GB  {quien}", W).rstrip())
+        return out
+
+    def linea_uso(self, W):
+        # de más completa a más corta: con reinicios y barras de 8, sin reinicios, barras de 4, solo porcentajes
+        ahora = time.time()
+        visibles, ocultas = [], []
+        for x in self.setup["cuentas"]:
+            n = x["nombre"]
+            if not x["comando"]:
+                continue
+            if self.uso.fallos[n] >= 2 and not self.uso.datos.get(n, {}).get("limites"):
+                if n not in self.uso_dicho:  # API key, Bedrock, sin sesión: se dice una vez y se quita
+                    self.uso_dicho.add(n)
+                    ocultas.append(n)
+                continue
+            visibles.append(x)
+        if ocultas:
+            self.aviso = f"{'Cuentas' if len(ocultas) > 1 else 'Cuenta'} {', '.join(ocultas)}: sin datos de /usage tras 2 intentos; oculto su uso."
+        if len(visibles) > 2:
+            return self._uso_corto(visibles, W, ahora)
+        for nivel in range(4):
+            partes = []
+            for cuenta in (x["nombre"] for x in visibles):
+                d = self.uso.datos.get(cuenta)
+                if not d and self.uso.activo:
+                    partes.append(c("90", f"{cuenta}: leyendo uso…"))
+                    continue
+                if not d or not d["limites"]:
+                    partes.append(c("90", f"{cuenta}: sin datos de uso"))
+                    continue
+                segs = []
+                for n, pct, reset in d["limites"]:
+                    if pct >= 100:  # agotada: se ve distinto y dice cuánto falta en todos los niveles
+                        falta = segundos_hasta(reset, ahora)
+                        cuando = f" en {dur(falta)}" if falta else f" vuelve {reset}" if reset else ""
+                        fecha = f" (reinicia {reset})" if nivel == 0 and falta else ""
+                        segs.append(f"{n} " + c("7;1;31", "AGOTADA") + c("31", cuando) + c("90", fecha))
+                        continue
+                    col = "1;31" if pct >= 90 else "33" if pct >= 70 else "32"
+                    b = "" if nivel == 3 else barra(pct / 100, 8 if nivel < 2 else 4) + " "
+                    reinicio = c("90", f" (reinicia {reset})") if nivel == 0 and reset else ""
+                    segs.append(f"{n} " + c(col, f"{b}{pct}%") + reinicio)
+                partes.append(c("1", cuenta) + c("33", Uso.edad(d, ahora)) + " " + " · ".join(segs))
+            linea = "uso  " + ("   │   " if nivel < 2 else " │ ").join(partes)
+            plano = re.sub(r"\x1b\[[0-9;]*m", "", linea)
+            if ancho(plano) <= W:
+                return linea
+        return ajustar(plano, W)
+
+    def _uso_corto(self, visibles, W, ahora):
+        """Con más de dos cuentas, solo el peor límite de cada una."""
+        partes = []
+        for x in visibles:
+            d = self.uso.datos.get(x["nombre"])
+            if not d or not d["limites"]:
+                texto_ = c("90", "leyendo…" if not d and self.uso.activo else "sin datos")
+            else:
+                n, pct, reset = max(d["limites"], key=lambda l: l[1])
+                if pct >= 100:
+                    falta = segundos_hasta(reset, ahora)
+                    texto_ = c("7;1;31", "AGOTADA") + c("31", f" en {dur(falta)}" if falta else f" {reset}".rstrip())
+                else:
+                    texto_ = f"{n} " + c("1;31" if pct >= 90 else "33" if pct >= 70 else "32", f"{pct}%")
+                texto_ += c("33", Uso.edad(d, ahora))
+            partes.append(c("1;" + x["color"], x["letra"]) + " " + texto_)
+        return recortar("uso  " + " · ".join(partes), W)
+
+    def tabla_cuentas(self):
+        """Una fila por cuenta, la fila de los agentes sin cuenta y los cruces entre cuentas."""
+        lista, ahora = self.setup["cuentas"], time.time()
+        w = max([10] + [len(x["nombre"]) for x in lista])
+        out = [c("90", f"    {'cuenta':{w}}  {'plan':8}  {'semana':12}  {'5h':4}  {'reinicia':14}  "
+                       f"{'agentes (trab./te nec./entreg.)':31}  orquesta")]
+        agentes = lambda its: (f"{sum(i['grupo'] == 1 for i in its)} / {sum(i['grupo'] == 0 for i in its)} / "
+                               f"{sum(i['grupo'] == 3 for i in its)}")
+        de = lambda n: [i for i in self.items if i["cuenta"].rstrip("?") == n]
+        raices = [i for i in self.items if i["fam"] == i["sid"]]
+        for k, x in enumerate(lista):
+            d = self.uso.datos.get(x["nombre"]) or {}
+            lim = {n: (pct, reset) for n, pct, reset in d.get("limites", [])}
+            semana, cinco = lim.get("semana"), lim.get("5h")
+            sem = "—" if not semana else f"AGOTADA {semana[0]}%" if semana[0] >= 100 else f"{semana[0]}%"
+            agotado = next((r for p, r in lim.values() if p >= 100), "")
+            reinicia = agotado or (semana[1] if semana else "") or "—"
+            suyas = [r["sid"] for r in raices if r["cuenta"].rstrip("?") == x["nombre"]]
+            workers = sum(1 for i in self.items if i["fam"] in suyas and i["sid"] != i["fam"])
+            orquesta = f"{len(suyas)} familias ({workers} workers)" if suyas else "—"
+            nombre = c("7;1" if k == self.cuenta_i else "0", f"{x['nombre']:{w}}")
+            out.append(f"{marca_cuenta(x)} {nombre}  {ajustar(x['plan'] or '—', 8)}  {ajustar(sem, 12)}  "
+                       f"{ajustar(f'{cinco[0]}%' if cinco else '—', 4)}  {ajustar(reinicia, 14)}  "
+                       f"{agentes(de(x['nombre'])):31}  {orquesta}")
+        nombres = {x["nombre"] for x in lista}
+        sin = [i for i in self.items if i["cuenta"].rstrip("?") not in nombres]
+        out.append(f" ?  {'sin cuenta':{w}}  {'':8}  {'':12}  {'':4}  {'':14}  {agentes(sin)}")
+        cruces = collections.Counter()
+        for r in raices:
+            origen = r["cuenta"].rstrip("?")
+            for i in self.items:
+                destino = i["cuenta"].rstrip("?")
+                if i["fam"] == r["sid"] and origen in nombres and destino in nombres - {origen}:
+                    cruces[(origen, destino)] += 1
+        out.append("cruces: " + ("; ".join(f"{a} orquesta {n} en {b}" for (a, b), n in cruces.items()) or "ninguno"))
+        return out + [""]
+
+    def dib_cuentas(self, W, H):
+        lista = self.setup["cuentas"]
+        self.cuenta_i = max(0, min(self.cuenta_i, len(lista) - 1))
+        out = [recortar(l, W) for l in self.tabla_cuentas()]
+        for x in lista[self.cuenta_i:self.cuenta_i + 1]:  # el detalle de la elegida (↑ ↓)
+            cuenta = x["nombre"]
+            its = [it for it in self.items if it["cuenta"].rstrip("?") == cuenta]
+            d = self.uso.datos.get(cuenta)
+            nombre = cuenta + Uso.edad(d, time.time())
+            out.append(c("1", f"━━ {nombre} " + "━" * max(0, W - len(nombre) - 4)))
+            for n, pct, reset in (d or {}).get("limites", []):
+                col = "1;31" if pct >= 90 else "33" if pct >= 70 else "32"
+                out.append(f"  {n:7} " + c(col, f"{barra(pct / 100, 30)} {pct:3}%") + c("90", f"   reinicia {reset}"))
+            if not x["comando"]:
+                out.append(c("90", "  uso no disponible: no hay comando para /usage (ver jaiv doctor)"))
+            elif not d:
+                out.append(c("90", "  leyendo /usage…" if self.uso.activo else "  sin datos de uso"))
+            g = collections.Counter(it["grupo"] for it in its)
+            costo = sum(it["s"].costo or 0 for it in its if not it["tipo"].startswith("⤷"))
+            out.append(f"  agentes {len(its)}: " + c("33", f"atención {g[0]}") + " · " + c("36", f"trabajando {g[1]}")
+                       + " · " + c("35", f"tu input {g[2]}") + " · " + c("32", f"terminados {g[3]}") + f" · ${costo:.2f} en la ventana")
+            # qué orquesta esta cuenta: familias cuya raíz es de esta cuenta, con sus miembros por cuenta
+            raices = {it["fam"] for it in self.items if it["fam"] and it["sid"] == it["fam"] and it["cuenta"].rstrip("?") == cuenta}
+            for r in sorted(raices):
+                miembros = [it for it in self.items if it["fam"] == r]
+                por_cuenta = collections.Counter(it["cuenta"].rstrip("?") for it in miembros if it["sid"] != r)
+                raiz = next(it for it in miembros if it["sid"] == r)
+                reparto = ", ".join(f"{n} en {k}" for k, n in por_cuenta.items())
+                out.append("  " + c(color_familia(r), "■") + f" orquesta {r[:8]} "
+                           + ajustar(raiz["s"].titulo or raiz["s"].input, 50).rstrip() + c("90", f"  → {reparto}"))
+            out.append("")
+        out += self.dib_memoria(W) + [""]
+        extra = next((d["extra"] for d in self.uso.datos.values() if d.get("extra")), "")
+        if extra:
+            out.append(c("90", "toda la máquina, según /usage: " + extra))
+        return out[: max(1, H)]
+
+    def filas_pie(self, W):
+        """Reparte los botones en las filas que hagan falta para que ninguno quede fuera."""
+        filas, fila, x = [], [], 1
+        botones = BOTONES_DETALLE if self.detalle else BOTONES
+        if not self.setup["delegador"]:
+            botones = [b for b in botones if b[1] not in ("r", "x")]
+        # si no caben en una fila con aire a los lados, van sin él
+        self._aire = 2 if sum(ancho(e) + 3 for e, _ in botones) - 1 <= W else 0
+        for etiqueta, tecla in botones:
+            ancho_b = ancho(etiqueta) + self._aire
+            if fila and x + ancho_b - 1 > W:
+                filas.append(fila)
+                fila, x = [], 1
+            fila.append((etiqueta, tecla))
+            x += ancho_b + 1
+        return filas + ([fila] if fila else [])
+
+    def pie(self, fila, y):
+        """Una fila de botones clickeables; registra la zona de cada uno en la fila y."""
+        partes, x = [], 1
+        for etiqueta, tecla in fila:
+            ancho_b = ancho(etiqueta) + self._aire
+            self.zonas.append((x, x + ancho_b - 1, y, tecla))
+            partes.append(c("7", f" {etiqueta} " if self._aire else etiqueta))
+            x += ancho_b + 1
+        return " ".join(partes)
+
+    def zona(self, x, y):
+        return next((t for x0, x1, yy, t in self.zonas if yy == y and x0 <= x <= x1), None)
+
+    def _alto(self):
+        return CARD_H_MINI if self.compacto else CARD_H
+
+    def _minw(self):
+        return CARD_MIN_W_MINI if self.compacto else CARD_MIN_W
+
+    def dib_grilla(self, its, W, H, interactivo, ahora):
+        h = self._alto()
+        cols = max(1, W // self._minw())
+        w = W // cols
+        filas_caben = max(1, (H - 4) // h)
+        self.seguir_sel(its)
+        primera = max(0, self.sel // cols - filas_caben + 1)
+        desde = primera * cols
+        out, self.rects, self.orden, self._cols = [], [], its, cols
+        bloque = its[desde:desde + cols * filas_caben]
+        for r in range(0, len(bloque), cols):
+            fila = [self.card(it, w, desde + r + k, interactivo, ahora) for k, it in enumerate(bloque[r:r + cols])]
+            y0 = self._y0 + len(out)
+            for k in range(len(fila)):
+                self.rects.append((k * w + 1, (k + 1) * w, y0, y0 + h - 1, desde + r + k))
+            for k in range(h):
+                out.append("".join(card[k] for card in fila))
+        if len(its) > len(bloque):
+            out.append(c("90", f"tarjetas {desde + 1}–{desde + len(bloque)} de {len(its)} (flechas o rueda)"))
+        return out
+
+    def dib_familias(self, its, W, H, interactivo, ahora):
+        """Un árbol por familia: cada agente debajo de quien lo lanzó. Los hermanos sin hijos comparten fila."""
+        h = self._alto()
+        cols = max(1, (W - SANGRIA + 1) // (self._minw() + 1))
+        w = (W - SANGRIA - (cols - 1)) // cols
+        # el orden no depende del estado ni de la actividad (eso lo dice la tarjeta): cada familia por cuándo lanzó a su primer
+        # hijo (o, si solo tiene subagentes, cuándo empezó) y cada hijo bajo su padre por cuándo se lo lanzó
+        lanzado, primero = {}, {}  # hijo → (cuándo, fila de padres.tsv); padre → lo mismo, de su primer hijo
+        for n, (ts, padre, hijo, rol, _) in enumerate(self.filas_padres):
+            lanzado.setdefault(hijo, (ts, n))  # la primera fila manda: un reply no cambia cuándo se lanzó
+            primero.setdefault(padre, (ts, n))
+        nace = lambda it: (*lanzado.get(it["sid"], (it["s"].nacio, 0)), it["sid"])
+        empezo = lambda fam: (*primero.get(fam, (self._por_sid[fam]["s"].nacio if fam in self._por_sid else 0.0, 0)), fam)
+        fams = collections.OrderedDict()
+        for it in sorted(its, key=nace):
+            fams.setdefault(it["fam"] or (it["raiz"] if it["raiz"] in self.fue_familia else None), []).append(it)
+        solos = fams.pop(None, [])
+        fams = collections.OrderedDict(sorted(fams.items(), key=lambda f: empezo(f[0])))
+        orden, filas, hijos = [], [], {}  # fila: (posiciones en orden, familia, ramas, ancho de tarjeta)
+
+        def tender(hermanos, fam, previas):
+            """previas: por cada nivel de arriba, si su vertical sigue; None = sin conector."""
+            nivel = 0 if previas is None else len(previas) + 1
+            ancho_c = min(w, W - SANGRIA * nivel)
+            por_fila = max(1, (W - SANGRIA * nivel + 1) // (ancho_c + 1))
+            grupos = []
+            for it in hermanos:  # quien tiene hijos va solo en su fila, para que queden debajo de él
+                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys():
+                    grupos[-1].append(it)
+                else:
+                    grupos.append([it])
+            for n, grupo in enumerate(grupos):
+                ramas = () if previas is None else previas + (n < len(grupos) - 1,)
+                filas.append((range(len(orden), len(orden) + len(grupo)), fam, ramas, ancho_c))
+                orden.extend(grupo)
+                if grupo[0]["sid"] in hijos:
+                    tender(hijos[grupo[0]["sid"]], fam, ramas)
+
+        for fam, miembros in fams.items():
+            en_vista = {it["sid"] for it in miembros}
+            hijos.clear()
+            for it in miembros:
+                if it["padre"] in en_vista:
+                    hijos.setdefault(it["padre"], []).append(it)
+            arriba = [it for it in miembros if it["padre"] not in en_vista]
+            # con el orquestador oculto, sus hijos cuelgan del título (que lo nombra); "sin-padre" no es nadie
+            colgados = [it for it in arriba if it["padre"] == fam]
+            tender(colgados, fam, ())
+            tender(sorted((it for it in arriba if it not in colgados), key=lambda it: it["sid"] != fam), fam, None)
+        hijos.clear()
+        tender(solos, None, None)
+        self.orden, self._cols, self.rects, self._filas = orden, 1, [], [f[0] for f in filas]
+        self.seguir_sel(orden)
+        if not filas:
+            return []
+
+        def alto(a, b):  # las filas a..b, más el título de cada familia
+            return sum(h + (n == a or filas[n][1] != filas[n - 1][1]) for n in range(a, b + 1))
+        primera = ultima = next((n for n, f in enumerate(filas) if self.sel in f[0]), 0)
+        while primera and alto(primera - 1, ultima) <= H - 4:
+            primera -= 1
+        while ultima + 1 < len(filas) and alto(primera, ultima + 1) <= H - 4:
+            ultima += 1
+        out = []
+        for n in range(primera, ultima + 1):
+            celdas, fam, ramas, ancho_c = filas[n]
+            col_fam = color_familia(fam) if fam else "90"
+            sigue = n > 0 and fam == filas[n - 1][1]
+            if n == primera or not sigue:
+                titulo = f"■ familia de {fam[:8]}" + (" (sigue)" if sigue else "") if fam else "sin familia"
+                out.append(c(col_fam, titulo))
+            cards = [self.card(orden[i], ancho_c, i, interactivo, ahora) for i in celdas]
+            y0 = self._y0 + len(out)
+            for j, i in enumerate(celdas):
+                x0 = SANGRIA * len(ramas) + j * (ancho_c + 1) + 1
+                self.rects.append((x0, x0 + ancho_c - 1, y0, y0 + h - 1, i))
+            for k in range(h):
+                pref = "".join(" │   " if v else " " * SANGRIA for v in ramas[:-1])
+                if ramas:
+                    if k == h // 2:
+                        pref += " ├─▶ " if ramas[-1] else " └─▶ "
+                    else:
+                        pref += " │   " if k < h // 2 or ramas[-1] else " " * SANGRIA
+                out.append((c(col_fam, pref) if pref else "") + " ".join(card[k] for card in cards))
+        if ultima - primera + 1 < len(filas):
+            out.append(c("90", f"familias: filas {primera + 1}–{ultima + 1} de {len(filas)}"))
+        return out
+
+    def dib_prs(self, its, W, H, interactivo):
+        """Los PR de los agentes visibles, lo más nuevo arriba."""
+        filas = sorted(((it["s"].pr_ts[n], n, it) for it in its for n in it["s"].prs), key=lambda f: f[0], reverse=True)
+        self.orden, self._cols, self.rects = [it for _, _, it in filas], 1, []
+        self.seguir_sel(self.orden)
+        if not filas:
+            return [c("90", "Sin PRs en los agentes visibles.")]
+        repo_w, titulo_w = min(24, max(10, W // 6)), min(36, max(12, W // 4))
+        out, rects = [c("1", f"PRs de los agentes visibles ({len(filas)})")], []
+        for idx, (ts, n, it) in enumerate(filas):
+            s = it["s"]
+            fila = (f"{time.strftime('%H:%M', time.localtime(ts))}  {f'#{n}':<7}{ajustar(s.pr_repo.get(n, ''), repo_w)}  "
+                    f"{ajustar(titulo_de(it), titulo_w)}  {ajustar(it['est'], 22)}")
+            url = s.pr_url.get(n, "")
+            if url and ancho(fila) + 2 + len(url) <= W:  # una URL cortada no sirve: entera o nada
+                fila += "  " + url
+            fila = ajustar(fila, W).rstrip()
+            col = "7;1" if interactivo and idx == self.sel else "1;31" if it["alarmas"] else GRUPO_COLOR[it["grupo"]]
+            rects.append((1, W, len(out), len(out), idx))
+            out.append(c(col, fila))
+        return self._ventana(out, rects, H)
+
+    def dib_actividad(self, its, W, H, solo=None):
+        evs = []
+        for it in its:
+            if solo and it["sid"] != solo:
+                continue
+            col = color_familia(it["fam"]) if it["fam"] else "90"
+            for ts, marca, txt in it["s"].eventos:
+                evs.append((ts, it, col, marca, txt))
+        evs.sort(key=lambda e: e[0], reverse=True)  # lo último arriba
+        evs = evs[:max(1, H)]
+        out = []
+        for ts, it, col, marca, txt in evs:
+            hora = time.strftime("%H:%M:%S", time.localtime(ts))
+            colm = "1;32" if marca == "⇪" else "31" if marca == "!" else "0"
+            pref = f"{hora} " + c(col, "■") + f" {it['sid'][:8]} {ajustar(it['tipo'], 18)} " + c(colm, marca) + " "
+            out.append(pref + c(colm, ajustar(txt, max(10, W - 42))))
+        return out or [c("90", "Sin actividad en la ventana.")]
+
+    def dib_grafo(self, it, W, H, ahora):
+        """Grafo del flujo de una sesión: cada pedido es un nodo y sus herramientas cuelgan como ramas."""
+        s = it["s"]
+        out = []
+        nodos = list(s.nodos)
+        for n in nodos:
+            hora = time.strftime("%H:%M:%S", time.localtime(n["ts"]))
+            if n["tipo"] == "»":
+                out.append(c("1;35", f"◆ {hora} » ") + c("1", ajustar(n["texto"], W - 16)))
+            elif n["tipo"] in ("$", "⤷"):
+                if n["fin"] is None:
+                    est, col = f"{SPINNER[int(ahora / TICK_S) % len(SPINNER)]} {dur(ahora - n['ts'])}", "36"
+                elif n["error"]:
+                    est, col = f"✗ {dur(n['fin'] - n['ts'])}", "31"
+                elif n.get("fondo"):  # el resultado inmediato solo confirma que arrancó
+                    est, col = "⇢ en segundo plano", "35"
+                else:
+                    est, col = f"✓ {dur(n['fin'] - n['ts'])}", "32"
+                rama = "├─⤷ " if n["tipo"] == "⤷" else "├─ "
+                cuerpo = ajustar(n["texto"], max(10, W - 19 - max(11, ancho(est))))
+                out.append(c("90", f"│  {hora} {rama}") + c("33" if n["tipo"] == "⤷" else "0", cuerpo) + " " + c(col, est))
+            elif n["tipo"] == "«":
+                out.append(c("90", f"│  {hora} ") + c("37", "« " + ajustar(n["texto"], W - 20)))
+            else:
+                colm = "1;32" if n["tipo"] == "⇪" else "31" if n["tipo"] == "!" else "33"
+                out.append(c("90", f"│  {hora} ") + c(colm, f"{n['tipo']} {n['texto']}"))
+        return out[-max(1, H):] or [c("90", "Sin pasos registrados todavía.")]
+
+    def _texto_tab(self, it, W, ahora):
+        s, tab, out = it["s"], TABS[self.tab], []
+        if tab == "prompt":
+            if not s.prompts:
+                return [c("90", "Sin pedidos registrados (o la sesión empezó antes de la ventana leída).")]
+            for k, (ts, txt) in enumerate(s.prompts, 1):
+                out.append(c("1;35", f"◆ pedido {k} · {time.strftime('%H:%M:%S', time.localtime(ts))} · {len(txt)} caracteres"))
+                out += envolver(txt, W - 2) + [""]
+        elif tab == "comando":
+            infos = list(s.pend_info.values())
+            titulo = "en curso"
+            if not infos and s.ult_info:
+                infos, titulo = [s.ult_info], "última herramienta (ya terminó)"
+            if not infos:
+                return [c("90", "Todavía no usó herramientas.")]
+            for nombre, inp, ts in infos:
+                out.append(c("1;36", f"▶ {nombre} · {titulo} · lleva {dur(ahora - ts)}" if titulo == "en curso"
+                             else f"✓ {nombre} · {titulo} · {time.strftime('%H:%M:%S', time.localtime(ts))}"))
+                if inp.get("description"):
+                    out.append(c("1", "descripción: ") + inp["description"])
+                if "command" in inp:
+                    out.append(c("90", "comando:"))
+                    out += [c("33", "$ ") + l for l in envolver(str(inp["command"]), W - 4)]
+                otros = {k: v for k, v in inp.items() if k not in ("command", "description")}
+                if otros:
+                    out.append(c("90", "input:"))
+                    out += envolver(json.dumps(otros, ensure_ascii=False, indent=1)[:6000], W - 2)
+                out.append("")
+        elif tab == "razonamiento":
+            for ts, txt in s.razon:
+                out.append(c("1;34", f"∴ {time.strftime('%H:%M:%S', time.localtime(ts))}"))
+                out += [c("37", l) for l in envolver(txt, W - 2)] + [""]
+            if s.razon_oculta:
+                out.append(c("90", f"{s.razon_oculta} bloques de razonamiento sin texto: Claude Code guarda solo su firma "
+                                   "cifrada, así que no se pueden leer."))
+        return out
+
+    def dib_pasos(self, it, W, H, ahora):
+        """Los pasos de la sesión, con la respuesta del worker, lo que editó y lo que falló arriba."""
+        s, cab = it["s"], []
+        if it["final"] and it["est"] in ("bloqueado", "error", "terminado"):  # la pregunta va arriba del detalle
+            cab = [c(COLOR[it["est"]], l) for l in envolver(it["final"], W)]
+        if s.archivos:
+            cab.append(c("36", ajustar("archivos editados: " + ", ".join(f"{Path(f).name}×{n}" if n > 1 else Path(f).name
+                                                                         for f, n in reversed(s.archivos.items())), W)))
+        if s.fallos:
+            cab.append(c("31", ajustar("fallaron: " + " · ".join(t for _, t in list(s.fallos)[-4:]), W)))
+        if len(cab) < H:
+            self.scroll = 0  # no se desplaza: lo que sobre de ↓ no se guarda (el bloque de la pregunta ya tomó lo suyo)
+            return cab + self.dib_grafo(it, W, H - len(cab), ahora)
+        return self.desplazar(cab + self.dib_grafo(it, W, len(s.nodos), ahora), H)  # no cabe: todo desplazable
+
+    def desplazar(self, texto, alto):
+        """La parte visible según el scroll; si no cabe todo, la última fila dice dónde vas."""
+        if len(texto) <= alto:
+            self.scroll = 0
+            return texto
+        ver = max(1, alto - 1)
+        self.scroll = max(0, min(self.scroll, len(texto) - ver))
+        return texto[self.scroll:self.scroll + ver] + [
+            c("90", f"── líneas {self.scroll + 1}–{self.scroll + ver} de {len(texto)} · ↑↓ desplazar ──")]
+
+    def tabs(self):
+        """Pestañas del agente abierto: razonamiento solo si hay texto que leer."""
+        it = next((x for x in self.items if x["sid"] == self.detalle), None)
+        return TABS if it and it["s"].razon else TABS[:-1]
+
+    def dib_detalle(self, W, H, ahora):
+        it = next((x for x in self.items if x["sid"] == self.detalle), None)
+        if not it:
+            self.detalle = None
+            return [c("90", "La sesión salió de la ventana.")]
+        s = it["s"]
+        color, titulo, _, _ = self.lineas_de(it, ahora)
+        runtime = [f"sesión {dur((ahora if s.fase in ('pensando', 'herramienta') else s.mtime) - s.inicio)}" if s.inicio else ""]
+        if s.fase in ("pensando", "herramienta") and s.t_turno:
+            runtime.append(f"turno {dur(ahora - s.t_turno)}")
+        if s.pend_info:
+            runtime.append(f"herramienta {dur(ahora - max(t for _, _, t in s.pend_info.values()))}")
+        estado = f"estado: {it['est']}" + (f"  {' '.join(it['alarmas'])}" if it["alarmas"] else "")
+        resto_estado = ("  ·  runtime: " + " · ".join(r for r in runtime if r)
+                        + f"  ·  modo {MODO_CORTO.get(s.modo, s.modo or '?')} · {s.modelo}"
+                        + (f"·{s.effort}" if s.effort else "") + f" · ctx {s.frac_ctx:.0%}{self.consejo_ctx(it)}")
+        lugar = [repo_de(s.cwd) if s.cwd else "?"] + ([s.rama] if s.rama and s.rama != "HEAD" else [])
+        lugar += ([it["cuenta"]] if self.varias() else []) + [it["sid"][:8], f"archivos {len(s.archivos)}", f"fallos {s.n_fallos}"]
+        if s.prs:
+            lugar.append("PR " + " ".join(f"#{n}" for n in s.prs))
+        estado = ajustar(estado, W).rstrip()
+        bloque, saltado = [], 0
+        pide = self.por_responder(it)
+        if pide is not None:
+            texto = envolver(pide or "(sin texto)", W)
+            ver = max(3, H // 2 - 3)
+            if len(texto) > ver:  # ↑↓ recorre primero la pregunta y después la pestaña
+                saltado = max(0, min(self.scroll, len(texto) - ver))
+                total, texto = len(texto), texto[saltado:saltado + ver]
+                texto.append(f"── líneas {saltado + 1}–{saltado + ver} de {total} · ↑↓ desplazar ──")
+            pista = "r responder" if it["worker"] and self.setup["delegador"] else "contéstala en su ventana"
+            bloque = [c("7;1;33", "Espera tu respuesta")] + [c("1;33", l) for l in texto] + [c("1;36", f"→ {pista}"), ""]
+            self.scroll -= saltado
+        cab = bloque + [c("1", ajustar(titulo, W).rstrip()),
+               c(color, estado) + c("90", ajustar(resto_estado, max(0, W - ancho(estado))).rstrip()),
+               c("90", ajustar(" · ".join(lugar), W).rstrip())]
+        tabs = self.tabs()
+        self.tab = min(self.tab, len(tabs) - 1)
+        pestañas, x = [], 1
+        for k, t in enumerate(tabs):
+            etiqueta = f" {k + 1} {t} "
+            self.zonas.append((x, x + ancho(etiqueta) - 1, len(cab) + 3, str(k + 1)))
+            pestañas.append(c("7;1", etiqueta) if k == self.tab else c("90", etiqueta))
+            x += ancho(etiqueta) + 2
+        cab += ["  ".join(pestañas), c("90", "─" * W)]
+        resto = H - len(cab) - 2
+        tab = tabs[self.tab]
+        if tab == "pasos":
+            cuerpo = self.dib_pasos(it, W, resto, ahora)
+        elif tab == "turnos":
+            self.scroll = 0
+            cuerpo = self.dib_turnos(it, W, resto, ahora)
+        elif tab == "conversación":
+            self.scroll = 0
+            cuerpo = self.dib_conversacion(it, W, resto, ahora)
+        else:
+            cuerpo = self.desplazar(self._texto_tab(it, W, ahora), resto)
+        self.scroll += saltado
+        return cab + cuerpo + ["", c("90", f"Tab/v/1-{len(tabs)} pestaña · ←→ pestaña · ↑↓ desplazar · Enter/Esc/doble click volver"
+                                 + (" · r responder · x detener" if self.setup["delegador"] else "") + " · c copiar id")]
+
+    # ── vistas de grafos: mapa del enjambre, carriles, ciclo y conversación ──
+    def _hijos(self):
+        hijos = collections.defaultdict(list)
+        for it in self.items:
+            if it["padre"]:
+                hijos[it["padre"]].append(it)
+        return hijos
+
+    def icono(self, it, ahora):
+        if it["alarmas"]:
+            return "!"
+        if it["est"] in ("te pregunta", "pregunta", "plan: espera OK"):
+            return "?"
+        if it["est"] in ("error", "bloqueado"):
+            return "✗"
+        if it["grupo"] == 1:
+            return SPINNER[int(ahora / TICK_S) % len(SPINNER)]
+        if it["grupo"] == 3:
+            return "✓"
+        return "●"
+
+    def caja(self, it, w, ahora, sel, hijos):
+        s = it["s"]
+        color = "1;31" if it["alarmas"] else GRUPO_COLOR[it["grupo"]]
+        borde = "1;97" if sel else color
+        subs = [x for x in hijos.get(it["sid"], []) if x["tipo"].startswith("⤷")]
+        l1 = f"{self.icono(it, ahora)} {it['sid'][:8]} {self.borde_derecho(it)}"
+        l2 = titulo_de(it)
+        l3 = it["est"] + (f" · +{len(subs)} sub" if subs else "") + (f" · PR #{s.prs[-1]}" if s.prs else "")
+        letra = self.letra_de(it)
+        cuenta = self.cuenta_de(it)
+        sello = marca_cuenta(cuenta) if cuenta else ""
+        techo = (c(borde, "╭") + (c("7;1;33", letra) if letra else "")
+                 + c(borde, "─" * (w - 2 - bool(letra) - (3 if cuenta else 0))) + sello + c(borde, "╮"))
+        return [techo,
+                c(borde, "│") + c(color, ajustar(l1, w - 2)) + c(borde, "│"),
+                c(borde, "│") + ajustar(l2, w - 2) + c(borde, "│"),
+                c(borde, "│") + c("90", ajustar(l3, w - 2)) + c(borde, "│"),
+                c(borde, "╰" + "─" * (w - 2) + "╯")]
+
+    def _ventana(self, out, rects, H):
+        """Recorta las líneas para que la caja elegida se vea, y pasa las zonas de mouse a filas de pantalla."""
+        alto = max(1, H - 4)
+        y_sel = next((y0 for _, _, y0, _, i in rects if i == self.sel), 0)
+        desde = max(0, min(y_sel - alto // 3, len(out) - alto))
+        self.rects = [(x0, x1, self._y0 + y0 - desde, self._y0 + y1 - desde, i)
+                      for x0, x1, y0, y1, i in rects if y0 >= desde and y1 < desde + alto]
+        vis = out[desde:desde + alto]
+        if len(out) > alto:
+            vis[-1:] = [c("90", f"── {desde + 1}–{desde + alto} de {len(out)} líneas · flechas o rueda ──")]
+        return vis
+
+    def dib_mapa(self, its, W, H, interactivo, ahora):
+        """Mapa del enjambre: el orquestador arriba, sus hijos abajo con flechas que se animan si trabajan."""
+        bw = 28
+        W = max(W, bw)  # en terminales diminutas se dibuja a lo ancho de una caja; la pantalla recorta
+        vis = {it["sid"] for it in its}
+        hijos = self._hijos()
+        por_sid = {it["sid"]: it for it in self.items}
+        familias = collections.OrderedDict()
+        for it in sorted(its, key=lambda x: (x["grupo"], -x["s"].mtime)):
+            if it["fam"]:
+                familias.setdefault(it["fam"], []).append(it)
+        solos = [it for it in its if not it["fam"]]
+        out, rects, self.orden = [], [], []
+        marcado = self.sel_sid if self.sel_sid in vis else None  # el orden del mapa se arma mientras se dibuja
+        anim = int(ahora / (TICK_S * 2)) % 2 == 0
+
+        def poner_cajas(fila, sel_desde):
+            total = len(fila) * (bw + 2) - 2
+            xs = [max(0, (W - total) // 2) + j * (bw + 2) for j in range(len(fila))]
+            y0 = len(out)
+            cajas = []
+            for j, (it, idx) in enumerate(fila):
+                if it is None:  # racimo de subagentes
+                    cajas.append(idx)
+                    continue
+                sel = interactivo and (it["sid"] == marcado if marcado else idx == self.sel)
+                cajas.append(self.caja(it, bw, ahora, sel, hijos))
+                rects.append((xs[j] + 1, xs[j] + bw, y0, y0 + 4, idx))
+            for k in range(5):
+                linea, x = "", 0
+                for j, cj in enumerate(cajas):
+                    linea += " " * (xs[j] - x) + cj[k]
+                    x = xs[j] + bw
+                out.append(linea)
+            return xs
+
+        for fam, miembros in familias.items():
+            col_fam = color_familia(fam)
+            out.append(c(col_fam, f"■ enjambre de {fam[:8]} · {len(miembros)} agentes visibles"))
+            raiz = por_sid.get(fam)
+            cx = W // 2
+            if raiz and raiz["sid"] in vis:
+                idx = len(self.orden)
+                self.orden.append(raiz)
+                poner_cajas([(raiz, idx)], idx)
+            directos = [x for x in hijos.get(fam, []) if x["sid"] in vis]
+            workers = [x for x in directos if not x["tipo"].startswith("⤷")]
+            subs = [x for x in directos if x["tipo"].startswith("⤷")]
+            nodos = workers + (subs if len(subs) <= 3 else [])
+            racimo = subs if len(subs) > 3 else []
+            elementos = []
+            for x in nodos:
+                elementos.append((x, len(self.orden)))
+                self.orden.append(x)
+            if racimo:
+                g = collections.Counter(self.icono(x, ahora) for x in racimo)
+                caja_r = [c("33", "╭" + "┄" * (bw - 2) + "╮"),
+                          c("33", "┆") + c("33", ajustar("◉" * min(len(racimo), bw - 4) + f" {len(racimo)}", bw - 2)) + c("33", "┆"),
+                          c("33", "┆") + ajustar(f"{len(racimo)} subagentes", bw - 2) + c("33", "┆"),
+                          c("33", "┆") + c("90", ajustar(" ".join(f"{n}{i}" for i, n in g.items()), bw - 2)) + c("33", "┆"),
+                          c("33", "╰" + "┄" * (bw - 2) + "╯")]
+                elementos.append((None, caja_r))
+            por_fila = max(1, (W + 2) // (bw + 2))
+            for r in range(0, len(elementos), por_fila):
+                fila = elementos[r:r + por_fila]
+                total = len(fila) * (bw + 2) - 2
+                centros = [max(0, (W - total) // 2) + j * (bw + 2) + bw // 2 for j in range(len(fila))]
+                activos = [x is not None and x["grupo"] in (0, 1) for x, _ in fila]
+                bus = [" "] * W
+                lo, hi = min(centros + [cx]), max(centros + [cx])
+                for k in range(lo, hi + 1):
+                    bus[k] = "─"
+                for k in centros:
+                    bus[k] = "┬"
+                bus[lo] = "┌" if lo != cx or len(centros) > 1 else bus[lo]
+                bus[hi] = "┐" if hi != cx or len(centros) > 1 else bus[hi]
+                bus[cx] = "┴" if lo < cx < hi else ("└" if cx == hi and lo < hi else "┘" if cx == lo and lo < hi else "│")
+                tronco = [" "] * W
+                tronco[cx] = "│" if r == 0 else "┆"
+                flechas = [" "] * W
+                for k, act in zip(centros, activos):
+                    flechas[k] = ("▼" if anim else "▽") if act else "▽"
+                out.append(c(col_fam, "".join(tronco).rstrip()))
+                out.append(c(col_fam, "".join(bus).rstrip()))
+                linea = ""
+                for k, ch in enumerate(flechas):
+                    linea += c("1;36", ch) if ch == "▼" else c(col_fam, ch) if ch != " " else " "
+                out.append(linea.rstrip())
+                poner_cajas(fila, 0)
+            out.append("")
+        if solos:
+            out.append(c("90", "sin familia"))
+            por_fila = max(1, (W + 2) // (bw + 2))
+            for r in range(0, len(solos), por_fila):
+                fila = []
+                for x in solos[r:r + por_fila]:
+                    fila.append((x, len(self.orden)))
+                    self.orden.append(x)
+                poner_cajas(fila, 0)
+        self._cols = 1
+        self.seguir_sel(self.orden)
+        return self._ventana(out, rects, H) or [c("90", "Sin agentes en la ventana.")]
+
+    def dib_carriles(self, its, W, H, interactivo, ahora):
+        """Carriles: un agente por fila en el tiempo (+/- cambia la ventana); █ trabajando, ▄ escribiendo, ─ vivo sin actividad."""
+        minutos, cada, nombre_zoom = ZOOMS[self.zoom]
+        etiqueta_w = 34
+        ancho_t = max(10, W - etiqueta_w - 1)
+        t0 = ahora - minutos * 60
+        seg_col = minutos * 60 / ancho_t
+        col = lambda t: int((t - t0) / seg_col)
+        # orden: cada familia junta (raíz y sus descendientes por profundidad), después los solos
+        familias = collections.OrderedDict()
+        for it in sorted(its, key=lambda x: (x["fam"] is None, x["prof"], -x["s"].mtime)):
+            familias.setdefault(it["fam"] or f"_solo{it['sid']}", []).append(it)
+        orden = [it for v in familias.values() for it in v]
+        self.orden, self._cols = orden, 1
+        self.seguir_sel(orden)
+        # eje de tiempo
+        eje = [" "] * ancho_t
+        marcas = []
+        for m in range(minutos, -1, -cada):
+            k = min(ancho_t - 1, col(ahora - m * 60))
+            etiqueta = "ahora" if m == 0 else time.strftime("%H:%M", time.localtime(ahora - m * 60))
+            k = max(0, min(k, ancho_t - len(etiqueta)))
+            if all(e == " " for e in eje[k:k + len(etiqueta) + 1]):
+                eje[k:k + len(etiqueta)] = list(etiqueta)
+        out = [c("90", ajustar(f"ventana {nombre_zoom} · +/- zoom", etiqueta_w)) + " " + c("90", "".join(eje)),
+               " " * etiqueta_w + " " + c("90", "".join("┬" if ch != " " and (k == 0 or eje[k - 1] == " ") else "─" for k, ch in enumerate(eje)))]
+        rects = []
+        colores = {"█": None, "▒": "90", "▄": "37", "─": "90", "✗": "1;31", "?": "1;33", "»": "1;35", "⇪": "1;32", "◆": "1;97", "!": "31", "∴": "34"}
+        for idx, it in enumerate(orden):
+            s = it["s"]
+            cells = [" "] * ancho_t
+            ini = col(s.inicio) if s.inicio else 0
+            fin_vida = col(ahora if it["grupo"] in (0, 1) else s.mtime)
+            for k in range(max(0, ini), min(ancho_t, fin_vida + 1)):
+                cells[k] = "─"
+            for n in s.nodos:
+                if n["tipo"] in ("$", "⤷"):
+                    fin = n["fin"] or (ahora if n["id"] in s.pendientes else n["ts"])
+                    espera = n.get("espera")  # CI, sleep: espera, no trabajo (guardado al crear el paso)
+                    for k in range(max(0, col(n["ts"])), min(ancho_t, col(fin) + 1)):
+                        if cells[k] in " ─▄∴":
+                            cells[k] = "▒" if espera else "█"
+                    if n["error"] and 0 <= col(fin) < ancho_t:
+                        cells[col(fin)] = "✗"
+                    if n["texto"].startswith("AskUserQuestion") and 0 <= col(n["ts"]) < ancho_t:
+                        cells[col(n["ts"])] = "?"
+                else:
+                    k = col(n["ts"])
+                    if 0 <= k < ancho_t:
+                        marca = {"«": "▄", "∴": "∴", "»": "»", "⇪": "⇪", "!": "!", "✓": "✓"}.get(n["tipo"])
+                        if marca and (cells[k] in " ─" or marca in "»⇪!✓"):
+                            cells[k] = marca
+            if it["padre"] and s.inicio and 0 <= ini < ancho_t:
+                cells[ini] = "◆"  # aquí lo lanzó su orquestador
+            # con alarma el agente pasa al grupo 0, pero puede seguir trabajando
+            if it["grupo"] == 1 or (it["alarmas"] and s.fase in ("pensando", "herramienta")
+                                    and it["est"] not in ATENCION | {"sin resultado", "turno sin resultado", "terminado"}):
+                cells[-1] = SPINNER[int(ahora / TICK_S) % len(SPINNER)]
+            numeros = set()  # columnas con el número de un PR, a la derecha de su ⇪ si están libres
+            for n in s.nodos:
+                if n["tipo"] != "⇪":
+                    continue
+                k, num = col(n["ts"]), f"#{n['pr']}"
+                libres = range(k + 1, k + 1 + len(num))
+                if 0 <= k < ancho_t - len(num) and cells[k] == "⇪" and all(cells[j] in (" ", "─") for j in libres):
+                    cells[k + 1:k + 1 + len(num)] = num
+                    numeros.update(libres)
+            col_fam = color_familia(it["fam"]) if it["fam"] else GRUPO_COLOR[it["grupo"]]
+            sangria = "  " * min(it["prof"], 3) + ("└ " if it["prof"] else "")
+            letra = self.letra_de(it)
+            cuenta = self.cuenta_de(it)
+            hueco = 3 if self.varias() else 1  # la marca de cuenta va entre el título y el id
+            izquierda = ajustar(f"{sangria}{self.icono(it, ahora)} {titulo_de(it)}",
+                                etiqueta_w - 8 - hueco - (2 if letra else 0))
+            col_et = "7;1" if interactivo and idx == self.sel else col_fam if it["fam"] else "0"
+            etiqueta = (c(col_et, izquierda) + (marca_cuenta(cuenta) if cuenta else " " * hueco)
+                        + c(col_et, it["sid"][:8]))
+            if letra:
+                etiqueta = c("7;1;33", letra) + " " + etiqueta
+            carril = "".join(" " if ch == " " else c("1;32" if j in numeros else colores.get(ch) or col_fam, ch)
+                             for j, ch in enumerate(cells))
+            rects.append((1, W, len(out), len(out), idx))
+            out.append(etiqueta + " " + carril)
+        out.append("")
+        out.append(c("90", "█ herramienta  ▒ espera larga  ▄ escribe  ∴ razona  ─ vivo  » pedido  ◆ lo lanzó su orquestador  ? pregunta  ✗ falló  ⇪ PR  ✓ entregó"))
+        return self._ventana(out, rects, H)
+
+    def dib_turnos(self, it, W, H, ahora):
+        """Una línea con el ciclo pensar → actuar → observar y cómo va; debajo, un turno por pedido."""
+        s = it["s"]
+        fase = {"pensando": "pensar", "herramienta": "actuar"}.get(s.fase, "esperar")
+        ultimo = s.nodos[-1] if s.nodos else None
+        if fase == "pensar" and ultimo and ultimo["tipo"] in ("$", "⤷") and ultimo["fin"] and ahora - ultimo["fin"] < 3:
+            fase = "observar"
+        actuar = "actuar"
+        if s.fase == "herramienta":
+            actuar += f" · {', '.join(sorted(set(s.pendientes.values()) - {None}))} {dur(ahora - s.t_tool)}"
+        piezas = []
+        for n, txt in (("pensar", "pensar"), ("actuar", actuar), ("observar", "observar")):
+            piezas += [(" → " if piezas else "  ", "90"), (f"[{txt}]" if n == fase else txt, "7;1" if n == fase else "90")]
+        if fase == "esperar":
+            piezas.append((f"  ⏸ fuera del ciclo: {it['est']}", "1;35"))
+        ritmo = sum(1 for t in s.t_tools if ahora - t <= 600) / 10
+        piezas.append((f"  ·  {ritmo:.1f} herramientas/min  ·  ", "0"))
+        piezas.append((f"LOOP ×{s.loop}: {s.loop_txt}", "1;31") if s.loop else
+                      (f"sondeo ×{s.sondeo}", "33") if s.sondeo else ("sin loop", "32"))
+        linea, libre = "", W
+        for txt, col in piezas:  # lo que no cabe se corta: la línea no puede envolver
+            if libre > 0:
+                txt = ajustar(txt, min(libre, ancho(txt)))
+                linea, libre = linea + c(col, txt), libre - ancho(txt)
+        out = [linea, "  turnos:"]
+        # turnos: cada pedido y cuántas vueltas dio hasta terminar
+        turnos, actual = [], None
+        for n in s.nodos:
+            if n["tipo"] == "»":
+                actual = {"ts": n["ts"], "texto": n["texto"], "tools": 0, "errores": 0, "fin": n["ts"]}
+                turnos.append(actual)
+            elif actual and n["tipo"] in ("$", "⤷"):
+                actual["tools"] += 1
+                actual["errores"] += n["error"]
+                actual["fin"] = n["fin"] or ahora
+        for t in turnos[-max(1, H - len(out)):]:
+            hora = time.strftime("%H:%M", time.localtime(t["ts"]))
+            out.append(f"  {hora} " + c("1;35", "»") + f" {t['tools']:3} vueltas · {dur(t['fin'] - t['ts']):>6}"
+                       + (c("31", f" · {t['errores']} fallos") if t["errores"] else "") + "  " + c("90", ajustar(t["texto"], W - 40)))
+        return out[:max(1, H)]
+
+    def dib_conversacion(self, it, W, H, ahora):
+        """Diagrama de secuencia de la familia: briefs, replies y resultados entre el orquestador y sus workers."""
+        raiz = it["fam"] or it["sid"]
+        W = max(W, 24)  # en terminales diminutas la pantalla recorta
+        por_sid = {x["sid"]: x for x in self.items}
+        workers = []
+        for ts, padre, hijo, rol, _ in self.filas_padres:
+            if padre == raiz and hijo not in workers:
+                workers.append(hijo)
+        # un reply hecho desde otra terminal queda como "sin-padre": igual es de esta conversación
+        msgs = [(ts, raiz, hijo, "reply" if rol == "reply" else f"brief {rol}", "36")
+                for ts, padre, hijo, rol, _ in self.filas_padres if padre == raiz or (rol == "reply" and hijo in workers)]
+        for w_id in workers:
+            x = por_sid.get(w_id)
+            if not x:
+                continue
+            estados = self.estados_runs.get(w_id, [])
+            finales = [n for n in x["s"].nodos if n["tipo"] == "✓"]
+            for n in finales:
+                k = n.get("k", -1)
+                est = estados[k] if 0 <= k < len(estados) else "resultado"
+                msgs.append((n["ts"], w_id, raiz, est, "33" if est == "pregunta" else "31" if est in ("bloqueado", "error") else "32"))
+        r = por_sid.get(raiz)
+        if r:
+            for n in r["s"].nodos:
+                if n["tipo"] == "⤷":
+                    msgs.append((n["ts"], raiz, "_sub", "lanza: " + n["texto"].split(": ", 1)[-1], "33"))
+                    if n["fin"]:
+                        msgs.append((n["fin"], "_sub", raiz, "✗ falló" if n["error"] else "entrega", "31" if n["error"] else "32"))
+        if not msgs:
+            return [c("90", "Sin mensajes entre agentes para esta familia (ni workers de delegate ni subagentes registrados).")]
+        cols = [raiz] + workers + (["_sub"] if any(m[1] == "_sub" or m[2] == "_sub" for m in msgs) else [])
+        maxc = max(2, (W - 4) // 22)
+        if len(cols) > maxc:  # quedarse con los workers más recientes
+            recientes = sorted(workers, key=lambda w: max((m[0] for m in msgs if w in (m[1], m[2])), default=0))[-(maxc - 2):]
+            cols = [raiz] + [w for w in workers if w in recientes] + ["_sub"]
+        cw = (W - 2) // len(cols)
+        centro = {cid: k * cw + cw // 2 for k, cid in enumerate(cols)}
+        nombre = lambda cid: "subagentes" if cid == "_sub" else ajustar(("◆ " if cid == raiz else "") + (
+            titulo_de(por_sid[cid]) if cid in por_sid else cid[:8]), max(8, (W - 2) // len(cols) - 2)).rstrip()
+        cab = [" "] * W
+        for cid, x in centro.items():
+            n = nombre(cid)
+            ini = max(0, x - len(n) // 2)
+            cab[ini:ini + len(n)] = list(n)
+        out = [c("1", "".join(cab).rstrip())]
+        vida = [" "] * W
+        for x in centro.values():
+            vida[x] = "│"
+        out.append(c("90", "".join(vida).rstrip()))
+        for ts, de, a, texto, color in sorted(msgs, key=lambda m: m[0]):
+            if de not in centro or a not in centro:
+                continue
+            fila = list(vida)
+            x1, x2 = centro[de], centro[a]
+            lo, hi = min(x1, x2), max(x1, x2)
+            for k in range(lo + 1, hi):
+                fila[k] = "─"
+            fila[x2] = "▶" if x2 > x1 else "◀"
+            etiqueta = f" {texto[:max(4, hi - lo - 10)]} {time.strftime('%H:%M', time.localtime(ts))} "
+            ini = lo + 1 + max(0, (hi - lo - 1 - len(etiqueta)) // 2)
+            for k, ch in enumerate(etiqueta):
+                if ini + k < hi:
+                    fila[ini + k] = ch
+            linea = "".join(fila).rstrip()
+            out.append(c("90", linea[:lo]) + c(color, linea[lo:hi + 1]) + c("90", linea[hi + 1:]))
+        texto_total = out[:2] + out[2:][-max(1, H - 2):]
+        return texto_total
+
+    def bandeja(self):
+        """Lo que necesita de ti, una entrada por asunto: cuentas agotadas primero, después por antigüedad."""
+        ahora, cuentas_, asuntos = time.time(), [], []
+        for cuenta, d in self.uso.datos.items():
+            for n, pct, reset in d.get("limites", []):
+                if pct >= 100:
+                    falta = segundos_hasta(reset, ahora)
+                    cuentas_.append(dict(ts=0, sid=None, tecla="a cuentas",
+                                         texto=f"cuenta {cuenta} agotada ({n} {pct} %){Uso.edad(d, ahora)} · vuelve {reset}"
+                                               + (f", en {dur(falta)}" if falta else "")))
+        hijos = self._hijos()
+        for it in self.items:
+            s, nombre = it["s"], f"{it['sid'][:8]} {titulo_de(it)}"
+            if it["est"] in ("te pregunta", "plan: espera OK") or pide_permiso(it["est"], s.modo):
+                extra = f': "{corto(s.pregunta, 90)}"' if s.pregunta else ""
+                asuntos.append(dict(ts=s.t_tool or s.mtime, sid=it["sid"], tecla="⏎ ver",
+                                    texto=f"{nombre} · {it['est']} hace {edad(s.t_tool or s.mtime)}{extra}"))
+            elif it["worker"] and it["est"] in ("pregunta", "bloqueado", "error"):
+                extra = f': "{corto(it["final"], 90)}"' if it["final"] else ""
+                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla="r responder",
+                                    texto=f"{nombre} → {it['est']} hace {edad(s.mtime)}{extra}"))
+            elif it["est"] == "espera tu input" and it["grupo"] == 2:
+                entregaron = [h for h in hijos.get(it["sid"], []) if h["grupo"] in (0, 3)]
+                extra = f", con {len(entregaron)} que ya entregaron" if entregaron else ""
+                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla="⏎ ver",
+                                    texto=f"{nombre} · espera tu input hace {edad(s.mtime)}{extra}"))
+        return cuentas_ + sorted(asuntos, key=lambda e: e["ts"])
+
+    def salud(self):
+        """Alarmas de salud (no te piden nada, pero conviene mirarlas): loop, colgado, contexto alto, sondeo largo."""
+        ahora, partes = time.time(), []
+        for it in self.items:
+            s, sid8 = it["s"], it["sid"][:8]
+            for a in it["alarmas"]:
+                if a.startswith("LOOP"):
+                    partes.append(f"{sid8} en loop ×{s.loop}")
+                elif a == "¿colgado?":
+                    partes.append(f"{sid8} sin avanzar hace {edad(s.mtime)}")
+                elif a == "compactar":
+                    partes.append(f"{sid8} contexto {s.frac_ctx:.0%}")
+            if s.sondeo and s.t_turno and ahora - s.t_turno > 3600:
+                partes.append(f"{sid8} sondea hace {dur(ahora - s.t_turno)}")
+        return " · ".join(partes)
+
+    def saltar(self, k):
+        """Tecla k (1-9) o click en la línea k de la bandeja: ir a ese asunto."""
+        entradas = self.bandeja()
+        if not 1 <= k <= len(entradas):
+            return
+        e = entradas[k - 1]
+        if e["sid"]:
+            self.detalle, self.tab, self.scroll = e["sid"], 0, 0
+        else:
+            self.vista, self.detalle = VISTAS.index("cuentas"), None
+
+    def dib_bandeja(self, W, y_inicio):
+        entradas, sal = self.bandeja(), self.salud()
+        out = []
+        if entradas:
+            out.append(c("1;33", f"TE NECESITAN ({len(entradas)})"))
+            for k, e in enumerate(entradas[:5], 1):
+                pista = e["tecla"]
+                self.zonas.append((1, W, y_inicio + len(out), str(k)))
+                out.append(c("1;33", f" {k} ") + " " + ajustar(e["texto"], max(10, W - 7 - ancho(pista))) + "  " + c("90", pista))
+            if len(entradas) > 5:
+                out.append(c("90", f"    … y {len(entradas) - 5} más (filtro f → atención)"))
+        if sal:
+            out.append(c("90", ajustar("salud: " + sal, W)))
+        return out
+
+    def dib_cuerpo(self, its, W, H, interactivo, ahora):
+        """La vista actual (o el detalle), sin cabecera, bandeja ni barra."""
+        vista = VISTAS[self.vista]
+        if self.detalle:
+            return self.dib_detalle(W, H - 2, ahora)
+        if vista == "tarjetas":
+            dib = self.dib_familias if self.agrupar else self.dib_grilla
+            if not self.dividida:
+                return dib(its, W, H, interactivo, ahora)
+            cuerpo = dib(its, W, max(self._alto() + 2, int(H * 0.62)), interactivo, ahora)
+            feed_h = H - len(cuerpo) - 4
+            return cuerpo + [c("90", "─" * W)] + self.dib_actividad(its, W, max(1, feed_h))
+        if vista == "mapa":
+            return self.dib_mapa(its, W, H, interactivo, ahora)
+        if vista == "carriles":
+            return self.dib_carriles(its, W, H, interactivo, ahora)
+        if vista == "prs":
+            return self.dib_prs(its, W, H, interactivo)
+        if vista == "actividad":
+            return self.dib_actividad(its, W, H - 4)
+        if vista == "cuentas":
+            return self.dib_cuentas(W, H - 4)
+        if vista == "avisos":
+            return self.dib_avisos(W, H - 4, interactivo)
+        if self._arbol is None:
+            try:
+                self._arbol = render(24, self.seg)[0].splitlines()
+            except Exception as error:  # lee por su cuenta: un archivo raro tampoco tumba el panel
+                self._arbol = [c("31", f"árbol ilegible: {type(error).__name__} {error}")]
+        return self._arbol[: H - 3]
+
+    def ayuda_visible(self):
+        if self.setup["delegador"]:
+            return AYUDA
+        return [("c", "copiar el id") if t == "r x c" else (t, d) for t, d in AYUDA]
+
+    def pantalla(self, W, H, interactivo=True):
+        ahora = time.time()
+        its = self.visibles()
+        self.rects, self.zonas = [], []
+        H_total = H
+        if interactivo:  # las vistas reservan 1 fila de barra: descontar las filas extra y el aviso
+            H -= len(self.filas_pie(W)) - 1 + (1 if self.aviso else 0)
+        bandeja = []
+        if not self.detalle and not self.ayuda and VISTAS[self.vista] in NAVEGABLES:
+            bandeja = self.dib_bandeja(W, 3)
+            H -= len(bandeja)
+        self._y0 = 3 + len(bandeja)  # las tarjetas empiezan después de cabecera, uso y bandeja
+        # compacto solo cuando caben menos de 4 tarjetas normales, salvo que ya hayas usado z
+        if interactivo and not self.z_usado and not self.detalle and VISTAS[self.vista] == "tarjetas":
+            alto = max(CARD_H + 2, int(H * 0.62)) if self.dividida else H
+            self.compacto = max(1, W // CARD_MIN_W) * max(0, (alto - 4) // CARD_H) < 4
+        if self.ayuda:
+            cuerpo = [c("1", "Teclas")] + [c("1;36", f"  {t:15}") + ajustar(d, max(10, W - 17)).rstrip() for t, d in self.ayuda_visible()]
+        else:
+            cuerpo = self.dib_cuerpo(its, W, H, interactivo, ahora)
+        if self.salto is not None and not self.ayuda and not self.detalle and VISTAS[self.vista] in SALTABLES:
+            if not self.etiquetas:  # se fijan al abrir el modo: cada letra sigue a su agente aunque cambie el orden
+                self.etiquetas = {letra: self.orden[i]["sid"] for letra, (*_, i) in zip(LETRAS, self.rects)}
+            cuerpo = self.dib_cuerpo(its, W, H, interactivo, ahora)  # segunda pasada, ya con las letras
+        lineas = [self.cabecera(its, W), self.linea_uso(W)] + bandeja + cuerpo
+        def acotar(visibles):  # una tarjeta cortada por el pie no puede dejar su zona de click sobre los botones
+            self.rects = [(x0, x1, y0, min(y1, visibles), i) for x0, x1, y0, y1, i in self.rects if y0 <= visibles]
+        if interactivo and self.prompt:
+            abajo = ([c("1;33", ajustar(self.aviso, W))] if self.aviso else []) + self.dib_prompt(W)
+            abajo = abajo[-H_total:]
+            lineas = lineas[: H_total - len(abajo)]
+            acotar(len(lineas))
+            lineas += [""] * (H_total - len(abajo) - len(lineas)) + abajo
+        elif interactivo:
+            filas = self.filas_pie(W)
+            lineas = lineas[: H_total - len(filas) - (1 if self.aviso else 0)]
+            acotar(len(lineas))
+            if self.aviso:
+                lineas.append(c("1;33", ajustar(self.aviso, W)))
+            for fila in filas:
+                lineas.append(self.pie(fila, len(lineas) + 1))
+        return [recortar(l, W) for l in lineas]
+
+    def vertical(self, paso):
+        """Adónde llevan ↑ (-1) y ↓ (+1). En familias las filas no miden lo mismo: misma columna de la de al lado."""
+        if not (VISTAS[self.vista] == "tarjetas" and self.agrupar and self._filas):
+            return self.sel + paso * self._cols
+        n = next((n for n, f in enumerate(self._filas) if self.sel in f), 0)
+        destino = self._filas[max(0, min(len(self._filas) - 1, n + paso))]
+        return destino[max(0, min(self.sel - self._filas[n][0], len(destino) - 1))]
+
+    def seguir_sel(self, orden):
+        """La selección es de un agente, no de una posición: si el orden cambió, sel va con él."""
+        self.sel = max(0, min(self.sel, len(orden) - 1))
+        if self.sel_sid and not (orden and orden[self.sel]["sid"] == self.sel_sid):
+            i = next((i for i, it in enumerate(orden) if it["sid"] == self.sel_sid), None)
+            if i is None:
+                self.sel_sid = None  # ya no está a la vista: no pasa a ser otro sin que lo elijas
+            else:
+                self.sel = i
+
+    def elegir(self, i):
+        """Mover la selección a la posición i: queda fijada al agente que hay ahí."""
+        self.sel = i
+        if VISTAS[self.vista] in NAVEGABLES and 0 <= i < len(self.orden):
+            self.sel_sid = self.orden[i]["sid"]
+
+    def fijada(self):
+        """Sobre quién actúan r y x: el abierto en detalle o el que elegiste; nunca «el de la posición N»."""
+        if not self.detalle and VISTAS[self.vista] not in NAVEGABLES:
+            return None
+        return next((x for x in self.items if x["sid"] == (self.detalle or self.sel_sid)), None)
+
+    def preguntar(self, texto, seguir, fd=None):
+        """Abre una línea de edición; el bucle sigue corriendo y seguir(respuesta) se llama con Enter."""
+        if fd is not None:
+            termios.tcflush(fd, termios.TCIFLUSH)  # lo tecleado antes de la pregunta no cuenta como respuesta
+        self.prompt = [texto, "", seguir]
+
+    def teclear(self, k):
+        if k.startswith("\x1b[M"):  # click X10: sus coordenadas no son texto
+            return
+        for ch in TECLA_ESPECIAL.sub("", k):
+            texto, escrito, seguir = self.prompt
+            if ch == "\x1b":
+                self.prompt, self.aviso = None, "Cancelado."
+            elif ch in "\r\n":
+                self.prompt, self.aviso = None, ""
+                seguir(escrito.strip())
+            else:
+                if ch in "\x7f\b":
+                    self.prompt[1] = escrito[:-1]
+                elif ch.isprintable():
+                    self.prompt[1] = escrito + ch
+                continue
+            return  # lo que venga detrás en la misma lectura (algo pegado) se descarta
+
+    def dib_prompt(self, W):
+        """La pregunta, con lo escrito en la última fila (si no cabe, se ve el final)."""
+        texto, escrito, _ = self.prompt
+        filas = envolver(texto.rstrip(), W)
+        ultima = f"{filas.pop()} {escrito}█"
+        if ancho(ultima) > W:
+            ultima = ultima[-max(1, W - 1):]
+            while ancho(ultima) > max(1, W - 1):
+                ultima = ultima[1:]
+            ultima = "…" + ultima
+        return [c("1", f) for f in filas] + [c("1;36", ultima)]
+
+    def lanzar_reply(self, it, msg):
+        sid = it["sid"]
+        log = ruta_run(f"reply-{sid}.log")
+        # delegate anota como padre a CLAUDE_CODE_SESSION_ID: el orquestador del worker, no "sin-padre"
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+        if it["padre"] and it["padre"] != "sin-padre":
+            env["CLAUDE_CODE_SESSION_ID"] = it["padre"]
+        if msg.startswith("-"):
+            msg = " " + msg  # claude -p lo leería como una opción
+        partes = {"sid": sid, "dir": it["dir"] or str(HOME), "mensaje": msg}
+        args = [re.sub(r"\{(sid|dir|mensaje)\}", lambda g: partes[g[1]], a) for a in self.setup["responder"]]
+        try:
+            with log.open("a") as salida:
+                proc = subprocess.Popen(args, stdout=salida,
+                                        stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        except OSError as error:
+            self.aviso = f"No se pudo lanzar {args[0]}: {error}"
+            return
+        self.replies[sid] = (proc, log)
+        self.aviso = f"Respuesta lanzada a {sid[:8]}; si falla lo verás aquí. Salida en {log}"
+
+    def revisar_replies(self):
+        for sid, (proc, log) in list(self.replies.items()):
+            rc = proc.poll()
+            if rc is None:
+                continue
+            del self.replies[sid]
+            if rc:
+                self.aviso = f"El reply a {sid[:8]} falló (código {rc}): mira {log}"
+
+    def elegida(self):
+        if self.detalle:
+            return next((x for x in self.items if x["sid"] == self.detalle), None)
+        if VISTAS[self.vista] not in NAVEGABLES or not self.orden:
+            return None
+        return self.orden[min(self.sel, len(self.orden) - 1)]
+
+    def en(self, x, y):
+        return next((i for x0, x1, y0, y1, i in self.rects if x0 <= x <= x1 and y0 <= y <= y1), None)
+
+
+def pids_worker(sid):
+    """Pids de los claude que corren esa sesión (lo normal: ninguno o uno)."""
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    filas = (ln.strip().partition(" ") for ln in ps.splitlines())
+    return [int(pid) for pid, _, args in filas if es_de_sesion(args.strip(), sid)]
+
+
+MOUSE_ON, MOUSE_OFF = "\033[?1000h\033[?1002h\033[?1006h", "\033[?1006l\033[?1002l\033[?1000l"
+
+
+SI = ("si", "sí")
+
+
+PORTAPAPELES = (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])
+
+
+def copiar(texto_):
+    for cmd in PORTAPAPELES:
+        try:
+            subprocess.run(cmd, input=texto_, text=True, check=True)
+            return True
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return False
+
+
+def accion(p, tecla, fd=None):
+    it = p.elegida() if tecla == "c" else p.fijada()
+    if not it:
+        p.aviso = "Elige una tarjeta primero (flechas o click, en tarjetas, mapa, carriles, prs o el detalle)."
+        return
+    quien = f"«{corto(titulo_de(it), 60)}» ({it['tipo']} · {it['sid'][:8]})"
+    sid = it["sid"]
+    if tecla == "c":
+        p.aviso = f"Copiado: {it['sid']}" if copiar(it["sid"]) else f"Sin portapapeles, copia a mano: {it['sid']}"
+    elif tecla == "r":
+        if not it["worker"]:
+            p.aviso = "Responder solo funciona con workers de delegate (los otros se contestan en su propia ventana)."
+            return
+        ocupado = f"{quien} sigue trabajando: espera a que termine o detenlo con x. No se envió nada."
+        if sid in p.replies or pids_worker(sid):  # dos claude sobre la misma sesión se pisan el transcript
+            p.aviso = ocupado
+            return
+        pide = f"{it['est']}: {corto(it['final'], 300)}\n" if it["final"] else ""
+
+        def confirmar(msg):
+            if not msg:
+                p.aviso = "Respuesta cancelada."
+                return
+
+            def enviar(ok):
+                if ok.lower() not in SI:
+                    p.aviso = "No se envió nada."
+                elif pids_worker(sid):
+                    p.aviso = ocupado
+                else:
+                    p.lanzar_reply(it, msg)
+            p.preguntar(f"¿Enviar «{corto(msg, 200)}» a {quien}? Escribe 'si' para confirmar:", enviar, fd)
+        p.preguntar(f"{quien} no está corriendo: responder arranca un turno nuevo.\n{pide}"
+                    "Mensaje (Enter envía, Esc cancela):", confirmar, fd)
+    elif tecla == "x":
+        pids = pids_worker(sid) if it["worker"] else []
+        if not pids:
+            p.aviso = "Detener solo funciona con workers de delegate que estén corriendo."
+            return
+        if len(pids) > 1:
+            p.aviso = f"Hay {len(pids)} procesos con la sesión {sid[:8]} (pids {', '.join(map(str, pids))}): no detengo ninguno."
+            return
+        pid = pids[0]
+
+        def detener(ok):
+            if ok.lower() not in SI:
+                p.aviso = "No se detuvo nada."
+            elif pids_worker(sid) != [pid]:  # la pregunta pudo estar abierta horas
+                p.aviso = f"El worker {sid[:8]} ya no corre con el pid {pid}: no se detuvo nada."
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError as error:
+                    p.aviso = f"No se pudo detener el pid {pid}: {error.strerror or error}"
+                else:
+                    p.aviso = f"Worker {sid[:8]} detenido (SIGTERM a {pid})."
+        p.preguntar(f"¿Detener a {quien}, pid {pid}? Escribe 'si' para confirmar:", detener, fd)
+
+
+MOUSE_RE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+MOUSE_PARTIDO = re.compile(rb"\x1b\[<[0-9;]*$")
+TECLA_ESPECIAL = re.compile(r"\x1b(?:\[[0-9;<]*[A-Za-z~]|O[A-Za-z])")  # flechas, mouse, F1…: no son texto ni Esc
+
+
+def leer_mouse(k):
+    """→ (botón, x, y, 'M' presionar | 'm' soltar) o None. Acepta SGR (1006) y el formato clásico X10."""
+    m = MOUSE_RE.match(k)
+    if m:
+        return int(m[1]), int(m[2]), int(m[3]), m[4]
+    if k.startswith("\x1b[M") and len(k) >= 6:
+        b = ord(k[3]) - 32
+        return (0, ord(k[4]) - 32, ord(k[5]) - 32, "m") if b & 3 == 3 and b < 64 else (b, ord(k[4]) - 32, ord(k[5]) - 32, "M")
+    return None
+
+
+def entrada(p, k, fd=None):
+    """Procesa una tecla o un evento de mouse; devuelve False si hay que salir."""
+    if p.prompt:
+        p.hubo_mouse = p.hubo_mouse or bool(leer_mouse(k))
+        p.teclear(k)
+        return True
+    p.aviso = ""
+    n = len(p.orden) if VISTAS[p.vista] in NAVEGABLES else 0
+    m = leer_mouse(k)
+    if m:
+        boton, x, y, tipo = m
+        z = p.zona(x, y) if (tipo == "M" and boton == 0) else None
+        if z:
+            k, m = z, None  # click en un botón o pestaña: se trata como su tecla
+        p.hubo_mouse = True
+    if m:
+        if tipo == "M":
+            p.cerrar_salto()
+        if tipo == "M" and boton == 0:
+            if p.detalle:
+                if time.time() - p.ultimo_click[0] < 0.4:
+                    p.detalle = None
+                p.ultimo_click = (time.time(), None)
+                return True
+            i = p.en(x, y)
+            if i is not None:
+                if p.ultimo_click[1] == i and time.time() - p.ultimo_click[0] < 0.4:
+                    if VISTAS[p.vista] == "avisos":
+                        p.abrir_aviso(i)
+                    else:
+                        p.detalle = p.orden[i]["sid"]
+                p.elegir(i)
+                p.ultimo_click = (time.time(), i)
+        elif tipo == "M" and boton in (64, 65) and not p.detalle and VISTAS[p.vista] == "avisos":
+            p.sel = max(0, min(len(p.avisos) - 1, p.sel + (1 if boton == 65 else -1)))
+        elif tipo == "M" and boton in (64, 65) and p.detalle:  # rueda dentro del detalle: desplazar
+            p.scroll = max(0, p.scroll + (3 if boton == 65 else -3))
+        elif tipo == "M" and boton in (64, 65):  # rueda
+            p.elegir(max(0, min(n - 1, p.vertical(1 if boton == 65 else -1))))
+        return True
+    if p.ayuda:  # cualquier tecla cierra la ayuda; q además sale
+        p.ayuda = False
+        return k not in ("q", "Q")
+    if p.salto is not None:
+        if k == "\x1b":
+            p.cerrar_salto()
+            return True
+        if p.salto and k in (p.salto, "\r", "\n"):
+            p.detalle, p.scroll = p.salto_sid, 0
+            p.cerrar_salto()
+            return True
+        if k in p.etiquetas:
+            p.salto, p.salto_sid, p.aviso = k, p.etiquetas[k], AVISO_SALTO
+            p.sel_sid = p.salto_sid
+            p.sel = next((i for i, it in enumerate(p.orden) if it["sid"] == p.salto_sid), p.sel)
+            return True
+        p.cerrar_salto()  # cualquier otra tecla sale del salto y hace lo suyo
+    if k in ("q", "Q"):
+        return False
+    elif k == ";" and not p.detalle and VISTAS[p.vista] in SALTABLES:
+        p.salto, p.aviso = "", AVISO_SALTO
+    elif k == "?":
+        p.ayuda = True
+    elif k == "u":
+        sid = next((a[3] for a in p.avisos if a[3]), None)
+        if sid:
+            p.abrir_agente(sid)
+        else:
+            p.aviso = "Todavía no hay avisos de agentes."
+    elif not p.detalle and VISTAS[p.vista] == "avisos" and k in ("\x1b[B", "j", "\x1b[A", "k"):
+        p.sel = max(0, min(len(p.avisos) - 1, p.sel + (1 if k in ("\x1b[B", "j") else -1)))
+    elif not p.detalle and VISTAS[p.vista] == "avisos" and k in ("\n", "\r"):
+        p.abrir_aviso(p.sel)
+    elif p.detalle and k in ("\t", "v", "\x1b[C", "l"):
+        p.tab, p.scroll = (p.tab + 1) % len(p.tabs()), 0
+    elif p.detalle and k in ("\x1b[D", "h"):
+        p.tab, p.scroll = (p.tab - 1) % len(p.tabs()), 0
+    elif not p.detalle and k in "123456789" and len(k) == 1:
+        p.saltar(int(k))
+    elif p.detalle and k in [str(i + 1) for i in range(len(p.tabs()))]:
+        p.tab, p.scroll = int(k) - 1, 0
+    elif p.detalle and k in ("\x1b[B", "j"):
+        p.scroll += 3
+    elif p.detalle and k in ("\x1b[A", "k"):
+        p.scroll = max(0, p.scroll - 3)
+    elif not p.detalle and VISTAS[p.vista] == "cuentas" and k in ("\x1b[B", "j", "\x1b[A", "k"):
+        p.cuenta_i = max(0, min(len(p.setup["cuentas"]) - 1, p.cuenta_i + (1 if k in ("\x1b[B", "j") else -1)))
+    elif k == "\x1b[C":
+        p.elegir(min(n - 1, p.sel + 1))
+    elif k in ("\x1b[D", "h"):
+        p.elegir(max(0, p.sel - 1))
+    elif k in ("\x1b[B", "j"):
+        p.elegir(min(n - 1, p.vertical(1)))
+    elif k in ("\x1b[A", "k"):
+        p.elegir(max(0, p.vertical(-1)))
+    elif k in ("\n", "\r"):
+        if p.detalle:
+            p.detalle = None
+        else:
+            it = p.elegida()
+            if it:
+                p.sel_sid = it["sid"]
+            p.detalle, p.scroll = (it["sid"] if it else None), 0
+    elif k == "\x1b":
+        p.detalle = None
+    elif k == "v":
+        it = p.elegida()
+        if it:
+            p.sel_sid = it["sid"]
+        p.detalle, p.tab, p.scroll = (it["sid"] if it else None), 0, 0
+    elif k == "f":
+        p.filtro, p.sel, p.sel_sid = (p.filtro + 1) % len(p.filtros()), 0, None
+    elif k == "o":
+        p.orden_i, p.sel, p.sel_sid = (p.orden_i + 1) % len(ORDENES), 0, None
+    elif k == "g":
+        p.agrupar, p.sel, p.sel_sid = not p.agrupar, 0, None
+    elif k == "z":
+        p.compacto, p.sel, p.sel_sid, p.z_usado = not p.compacto, 0, None, True
+    elif k == "s":
+        p.dividida = not p.dividida
+    elif k == "t":
+        p.vista, p.detalle = (p.vista + 1) % len(VISTAS), None
+    elif k == "a":
+        p.vista, p.detalle = VISTAS.index("cuentas"), None
+    elif k == "m":
+        p.vista, p.detalle, p.sel, p.sel_sid = VISTAS.index("mapa"), None, 0, None
+    elif k == "l":
+        p.vista, p.detalle, p.sel, p.sel_sid = VISTAS.index("carriles"), None, 0, None
+    elif k == "n":
+        p.vista, p.detalle, p.scroll, p.sel, p.sel_sid = VISTAS.index("avisos"), None, 0, 0, None
+    elif k in ("+", "-") and not p.detalle and VISTAS[p.vista] == "carriles":
+        p.zoom = max(0, min(len(ZOOMS) - 1, p.zoom + (1 if k == "-" else -1)))
+        p.recolectar()
+    elif k == "p":
+        p.vista, p.detalle, p.sel, p.sel_sid = VISTAS.index("prs"), None, 0, None
+    elif k == "/":
+        def buscar(q):
+            p.busqueda, p.sel, p.sel_sid = q, 0, None
+        p.preguntar("Buscar (título, repo, rama, id; Enter vacío limpia, Esc cancela):", buscar, fd)
+    elif k in ("c", "r", "x"):
+        accion(p, k, fd)
+    return True
+
+
+def panel(argv):
+    """delegate panel [-m minutos] [--una [-g] [-z]]: tarjetas en vivo de todas las sesiones de Claude."""
+    minutos = int(argv[argv.index("-m") + 1]) if "-m" in argv else 30
+    p = Panel(minutos)
+    p.uso.activo = p.uso.activo and "--sin-uso" not in argv
+    p.uso.cargar()
+    if "--una" in argv or not TTY or not sys.stdin.isatty():
+        W, _ = shutil.get_terminal_size((180, 60))
+        p.agrupar, p.compacto = "-g" in argv, "-z" in argv
+        if "-a" in argv:
+            p.vista = VISTAS.index("cuentas")
+        for bandera, vista in (("-M", "mapa"), ("-L", "carriles")):
+            if bandera in argv:
+                p.vista = VISTAS.index(vista)
+        if p.uso.activo:
+            p.uso.esperar()
+        p.memoria.esperar()
+        p.recolectar()
+        print("\n".join(p.pantalla(W, 10_000, interactivo=False)))
+        p.uso.cerrar()
+        return
+    fd = sys.stdin.fileno()
+    viejo = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sys.stdout.write(f"\033]2;{titulo_ventana()}\007\033[?25l" + MOUSE_ON)  # con ese título el click encuentra la ventana
+    ultimo = 0.0
+    utf8 = codecs.getincrementaldecoder("utf-8")("ignore")  # una ñ pegada puede quedar partida entre dos lecturas
+    try:
+        while True:
+            p.uso.tick()
+            p.memoria.tick()
+            p.revisar_replies()
+            p.revisar_mouse(time.time())
+            if time.time() - ultimo >= REFRESCO_S:
+                p.recolectar()
+                ultimo = time.time()
+                p.avisar()
+            p.atender_salto()
+            W, H = shutil.get_terminal_size()
+            sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in p.pantalla(W, H)) + "\033[J")
+            sys.stdout.flush()
+            listo, _, _ = select.select([fd], [], [], TICK_S)
+            if not listo:
+                continue
+            crudo = os.read(fd, 64)
+            # una ráfaga de mouse puede partirse a mitad de secuencia: juntarla, o su cola «m» abre el mapa
+            while MOUSE_PARTIDO.search(crudo) and select.select([fd], [], [], 0.05)[0]:
+                crudo += os.read(fd, 64)
+            # el click clásico X10 manda coordenadas >95 como bytes >127, que no son UTF-8: leerlos byte a byte
+            k = crudo.decode("latin-1") if crudo.startswith(b"\x1b[M") else utf8.decode(crudo)
+            if os.environ.get("JAIV_DEBUG"):
+                with open(HOME / ".local/state/jaiv-teclas.log", "a") as dbg:
+                    dbg.write(f"{time.strftime('%H:%M:%S')} {k!r}\n")
+            if not entrada(p, k, fd):
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        p.uso.cerrar()
+        termios.tcsetattr(fd, termios.TCSADRAIN, viejo)
+        sys.stdout.write(MOUSE_OFF + "\033]2;\007\033[?25h\033[2J\033[H")
+
+
+def texto_config(conf):
+    """La config con lo detectado. El correo va comentado: no se muestra si no lo activas."""
+    cadena = lambda v: json.dumps(v, ensure_ascii=False)
+    datos = {"cuenta": [{"nombre": x["nombre"], "config_dir": corta_home(x["dir"]), "color": x["color_nombre"]}
+                        | ({"comando": x["comando"]} if x["comando"] else {}) for x in conf["cuentas"]]}
+    if len(registros()) == 1:
+        datos["delegador"] = {"registro": corta_home(registros()[0])}
+    if not tomllib:
+        return json.dumps(datos, ensure_ascii=False, indent=2) + "\n"
+    bloques = []
+    for x, d in zip(datos["cuenta"], conf["cuentas"]):
+        correo = oauth_de(d["dir"]).get("emailAddress")
+        bloques.append("[[cuenta]]\n" + "".join(f"{k} = {cadena(v)}\n" for k, v in x.items())
+                       + (f"# alias = {cadena(correo)}\n" if correo else ""))
+    if "delegador" in datos:
+        bloques.append(f"[delegador]\nregistro = {cadena(datos['delegador']['registro'])}\n")
+    return "\n".join(bloques)
+
+
+def doctor(primer=False):
+    """Qué detecta jAIv en esta máquina; con terminal y sin config, ofrece guardarla."""
+    conf, destino = setup(), ruta_config()
+    fila = lambda nombre, valor: print(f"  {nombre:22} {valor}")
+    herramienta = lambda *n: next((x for x in n if shutil.which(x)), None)
+    print("jAIv · " + ("primer arranque" if primer else "doctor"))
+    fila(f"Python {sys.version_info[0]}.{sys.version_info[1]}", "✓")
+    claude = ejecutable("claude")
+    fila("claude en el PATH", f"✓ {claude}" if claude else "✗ no está")
+    fila("config", conf["error"] or (f"✓ {destino}" if destino.exists() else "no hay: autodetección"))
+    fila("cuentas detectadas", len(conf["cuentas"]))
+    for x in conf["cuentas"]:
+        d, o = x["dir"], oauth_de(x["dir"])
+        p = d / "projects"
+        if not p.is_dir():
+            proy = "sin projects"
+        elif p.is_symlink():
+            proy = f"projects → {corta_home(p.resolve()) if p.resolve().is_relative_to(HOME) else p.resolve()} (compartido)"
+        else:
+            proy = f"projects propio ({len(list(p.glob('*/*.jsonl')))} transcripts)"
+        print(f"    {corta_home(d):20} {'✓ sesión iniciada' if o else '✗ sin sesión'} · {proy}")
+        uso = " ".join(x["comando"]) if x["comando"] and ejecutable(x["comando"][0]) else None
+        falta = x["falta"] or (x["comando"][0] if x["comando"] else None)
+        print(f"      nombre: {x['nombre']} · " + (f"uso con: {uso}" if uso else
+              f"sin uso: no está {falta} en el PATH" if falta else "sin uso: no hay comando"))
+        if o.get("emailAddress") and x["nombre"] != o["emailAddress"]:
+            print(f'      si quieres ver el correo como nombre: alias = "{o["emailAddress"]}"')
+    tsv = [r / "padres.tsv" for r in registros() if (r / "padres.tsv").exists()]
+    workers = len({f[2] for f in filas_registro()})
+    fila("delegador", f"✓ {', '.join(map(str, tsv))} ({workers} workers)" if tsv else "no detectado (sin r ni x)")
+    aviso = herramienta("terminal-notifier", "osascript", "notify-send")
+    fila("avisos", f"✓ {aviso}" if aviso else "solo historial en pantalla y campana")
+    mem = "macOS" if shutil.which("vm_stat") else "Linux" if MEMINFO.exists() else None
+    fila("memoria", f"✓ {mem}" + (" · cola de mem-gate detectada" if conf["hay_cola"] else "") if mem else "no se puede medir")
+    porta = herramienta(*(cmd[0] for cmd in PORTAPAPELES))
+    fila("portapapeles", f"✓ {porta}" if porta else "✗ el id se muestra en pantalla")
+    if destino.exists() or not sys.stdin.isatty():
+        return
+    if input(f"¿Guardar en {destino}? [s/n] ").strip().lower() in ("s", *SI):
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(texto_config(conf))
+        print(f"Guardado en {destino}")
+
+
+def primer_arranque():
+    """Una sola vez, sin config y en una terminal."""
+    marca = ESTADO / "primer-arranque"
+    if not (TTY and sys.stdin.isatty()) or ruta_config().exists() or marca.exists():
+        return
+    try:
+        ESTADO.mkdir(parents=True, exist_ok=True)
+        marca.touch()
+        doctor(primer=True)
+        input("Enter para abrir el panel… ")
+    except (OSError, EOFError):
+        pass
+
+
+def main(argv):
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return
+    if argv[:1] == ["doctor"]:
+        try:
+            doctor()
+        except (KeyboardInterrupt, EOFError):  # Ctrl-C o Ctrl-D ante «¿Guardar?»: no se guarda nada
+            print()
+        return
+    if argv[:1] != ["arbol"]:  # jaiv = panel; "panel" se acepta por compatibilidad con delegate panel
+        if "--una" not in argv:
+            try:
+                primer_arranque()
+            except KeyboardInterrupt:  # quien corta el primer arranque no quiere el panel
+                print()
+                return
+        panel([x for x in argv if x != "panel"])
+        return
+    argv = argv[1:]
+    vivo = "-w" in argv
+    nums = [a for a in argv if a.isdigit()]
+    horas = int(nums[0]) if nums else 24
+    if not vivo:
+        print(render(horas)[0])
+        return
+    avisados = None  # en la primera vuelta solo registra lo que ya había, sin avisar
+    try:
+        while True:
+            txt, eventos = render(horas)
+            if avisados is None:
+                avisados = {k for k, _ in eventos}
+            for k, msg in eventos:
+                if k not in avisados:
+                    avisados.add(k)
+                    notificar(msg, k.rsplit(":", 1)[1] in ALERTA)  # colgado y loop, sin sonido
+            sys.stdout.write("\033[H\033[2J" + time.strftime("%H:%M:%S") +
+                             f"  últimas {horas} h  (Ctrl-C sale)\n\n" + txt + "\n")
+            sys.stdout.flush()
+            time.sleep(3)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

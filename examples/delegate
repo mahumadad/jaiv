@@ -1,0 +1,90 @@
+#!/bin/zsh
+# delegate — delega una tarea a un Claude headless en otra cuenta (gasta su cuota, no la de quien orquesta).
+# Ejemplo opcional de lanzador compatible con jAIv; jAIv funciona sin él.
+#
+#   delegate <rol> [-C <dir>] "<instrucción>"            tarea nueva
+#   delegate reply <session_id> [-C <dir>] "<mensaje>"   seguir la misma conversación (respuesta,
+#                                                      nuevas instrucciones); mismo -C que la tarea
+#
+# Roles → modelo:
+#   explorar    → haiku            buscar, leer, inventarios
+#   implementar → sonnet, high     ejecutar un plan ya especificado, tests de un plan claro
+#   planificar  → opus, medium     plan, arquitectura, síntesis
+#   checker     → opus, medium     revisión adversarial, debugging duro
+#   fable       → fable 5.2        cuando se pida Fable explícitamente
+#
+# Ping-pong: el worker responde con salida estructurada y declara su estado.
+# La salida dice ESTADO: terminado | pregunta | bloqueado | error, y SESSION para `delegate reply`.
+#
+# DELEGATE_CONFIG_DIR     carpeta de config de la cuenta del worker (default ~/.claude-work)
+# DELEGATE_PERMISSION_MODE  permisos del worker (default acceptEdits). Con bypassPermissions el worker
+#                         ejecuta sin preguntar: úsalo solo si tienes tus propios hooks de control.
+# Log completo de cada turno: $DELEGATE_CONFIG_DIR/runs/<session_id>.jsonl
+# Padre→worker: $DELEGATE_CONFIG_DIR/runs/padres.tsv (fecha, sesión padre, worker, rol, carpeta, config del worker)
+
+set -u
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ $# -lt 2 ]] && usage
+
+CFG=${DELEGATE_CONFIG_DIR:-$HOME/.claude-work}
+SCHEMA='{"type":"object","properties":{"estado":{"type":"string","enum":["terminado","pregunta","bloqueado"]},"respuesta":{"type":"string"}},"required":["estado","respuesta"]}'
+WORKER_PROMPT="Eres un worker delegado: otra sesión de Claude (el orquestador) te asignó esta tarea y lee tu respuesta final; no hay humano mirando esta sesión.
+- No uses AskUserQuestion ni esperes confirmación interactiva: nadie puede contestar.
+- Tu respuesta final es estructurada: estado + respuesta.
+  · estado=pregunta: necesitas una decisión, información que no tienes, o la tarea es ambigua. Detente, deja el trabajo en estado limpio y en respuesta pon la pregunta concreta (opciones y tu recomendación). El orquestador te contestará en esta misma sesión.
+  · estado=bloqueado: no puedes avanzar por algo externo (permiso rechazado, falla que no logras resolver tras 3 enfoques distintos). Explica con evidencia.
+  · estado=terminado: tarea completa. Responde breve y con evidencia: qué hiciste, archivos tocados, comandos de verificación con su resultado, y qué quedó pendiente.
+- Las reglas de CLAUDE.md siguen vigentes, salvo las que suponen un humano en el chat: esas decisiones se las preguntas al orquestador con estado=pregunta."
+
+cmd=$1; shift
+child=$(uuidgen | tr '[:upper:]' '[:lower:]')
+resume=(--session-id "$child")
+case $cmd in
+  explorar)    model=haiku;  effort=() ;;
+  implementar) model=sonnet; effort=(--effort high) ;;
+  planificar|checker) model=opus; effort=(--effort medium) ;;
+  fable)       model=claude-fable-5-2; effort=() ;;
+  reply)       child=$1; resume=(--resume "$1"); shift; model=""; effort=() ;;
+  *) echo "delegate: rol desconocido '$cmd'" >&2; usage ;;
+esac
+
+dir=$PWD
+if [[ ${1:-} == -C ]]; then dir=$2; shift 2; fi
+[[ $# -ne 1 ]] && usage
+cd "$dir" || exit 1
+
+args=(-p "$1" --output-format json --json-schema "$SCHEMA" --permission-mode "${DELEGATE_PERMISSION_MODE:-acceptEdits}"
+      --append-system-prompt "$WORKER_PROMPT" "${resume[@]}" "${effort[@]}")
+[[ -n $model ]] && args+=(--model "$model")
+
+# Liga worker → sesión que lo lanzó, antes de arrancar, para verlo en vivo.
+# Una fila por tarea o reply: fecha, padre, hijo, rol, carpeta, carpeta de config de la cuenta del worker.
+mkdir -p "$CFG/runs"
+print -r -- "$(date -u +%FT%TZ)	${CLAUDE_CODE_SESSION_ID:-sin-padre}	$child	$cmd	$dir	$CFG" >> "$CFG/runs/padres.tsv"
+
+# Sin las variables ANTHROPIC_*, el worker usa la suscripción de la cuenta, no créditos de API.
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+out=$(CLAUDE_CONFIG_DIR="$CFG" claude "${args[@]}" < /dev/null)
+rc=$?
+
+sid=$(jq -r '.session_id // empty' <<<"$out" 2>/dev/null)
+[[ -n $sid ]] && print -r -- "$out" >> "$CFG/runs/$sid.jsonl"
+
+if [[ -z $sid ]]; then
+  echo "ESTADO: error (claude salió con código $rc)"
+  print -r -- "$out"
+  exit 1
+fi
+
+if [[ $(jq -r '.is_error' <<<"$out") == true ]]; then
+  estado=error; respuesta=$(jq -r '.result // ""' <<<"$out")
+else
+  estado=$(jq -r '.structured_output.estado // "terminado"' <<<"$out")
+  respuesta=$(jq -r '.structured_output.respuesta // .result // ""' <<<"$out")
+fi
+
+echo "ESTADO: $estado"
+echo "SESSION: $sid"
+echo "MODELO: $(jq -r '(.modelUsage // {}) | keys | join(", ")' <<<"$out")  TURNOS: $(jq -r '.num_turns // "?"' <<<"$out")"
+echo "---"
+print -r -- "$respuesta"
