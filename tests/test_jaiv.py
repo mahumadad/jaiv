@@ -49,6 +49,18 @@ def texto(t, stop="end_turn", entry="cli", thinking=None):
     return {"type": "assistant", "entrypoint": entry, "message": {"model": "claude-opus-5-5", "stop_reason": stop, "content": content}}
 
 
+def con_uso(mid, ts, inp=0, cr=0, cc=0, out=0, stop="end_turn", entry="cli", **extra):
+    """Respuesta del asistente con su usage real (los cuatro contadores) y hora."""
+    return {"type": "assistant", "entrypoint": entry, "timestamp": ts, **extra,
+            "message": {"id": mid, "model": "claude-opus-5-5", "stop_reason": stop, "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input_tokens": inp, "cache_read_input_tokens": cr, "cache_creation_input_tokens": cc,
+                                  "output_tokens": out}}}
+
+
+def iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -65,11 +77,14 @@ class Base(unittest.TestCase):
         m.procesos_con_entorno = lambda: ""  # ni los claude reales de esta máquina
         self._vivos = getattr(m, "procesos_vivos", None)
         m.procesos_vivos = lambda: {}  # ni su árbol de procesos
+        self._gh = m.GH
+        m.GH = "gh-que-no-existe-en-tests"  # ni el gh real: un PR de prueba no se consulta en GitHub
 
     def tearDown(self):
         m.en_curso = self._en_curso
         m.procesos_con_entorno = self._entorno
         m.procesos_vivos = self._vivos
+        m.GH = self._gh
         shutil.rmtree(self.tmp)
 
     def sesion(self, sid, entradas, edad_s=0):
@@ -226,6 +241,75 @@ class Lectura(Base):
     def test_fallo_de_herramienta_queda_registrado(self):
         s = self.seguir("s1", [user("x"), tool("b1", "Bash", {"command": "false"}), resultado("b1", error=True)])
         self.assertEqual(len(s.fallos), 1)
+
+    def test_acumula_los_cuatro_tipos_de_tokens_sin_contar_dos_veces_una_respuesta(self):
+        # una respuesta llega en varias entradas con el mismo id y su usage crece: cuenta lo último, no la suma
+        s = self.seguir("s1", [user("x"), con_uso("m1", hace(50), inp=10, cr=1000, cc=200, out=5, stop="tool_use"),
+                              con_uso("m1", hace(49), inp=10, cr=1000, cc=200, out=40, stop="tool_use"),
+                              con_uso("m2", hace(10), inp=3, cr=2000, cc=0, out=60)])
+        self.assertEqual(s.tok, {"in": 13, "cr": 3000, "cc": 200, "out": 100})
+        self.assertEqual(s.out, 100)
+        self.assertEqual(sum(s.tok.values()), 3313)
+
+    def test_al_retomar_una_sesion_la_historia_re_copiada_no_se_cuenta_otra_vez(self):
+        base = time.time() - 3600
+        historia = [user("a", ts=iso(base)), con_uso("m1", iso(base + 10), cr=1000, out=50),
+                    {"type": "system", "subtype": "api_error", "timestamp": iso(base + 20)},
+                    {**con_uso("m2", iso(base + 30), out=7), "isApiErrorMessage": True},
+                    user("b", ts=iso(base + 330)), con_uso("m3", iso(base + 340), inp=10, out=70)]
+        historia = [{**e, "uuid": f"u{k}"} for k, e in enumerate(historia)]
+        f = self.sesion("s1", historia)
+        s = m.Seguidor(f)
+        s.actualizar({})
+        esperado = (dict(s.tok), s.api_reintentos, s.api_fallos, s.espera_humana, s.n_esperas, s.tokens_desde(0))
+        self.assertEqual(esperado[1:5], (1, 1, 320, 1))
+        with f.open("a") as fh:  # al retomar, Claude Code vuelve a escribir la historia con los mismos uuid e id
+            fh.write("".join(json.dumps(e) + "\n" for e in historia))
+        s.actualizar({})
+        self.assertEqual((dict(s.tok), s.api_reintentos, s.api_fallos, s.espera_humana, s.n_esperas, s.tokens_desde(0)), esperado)
+
+    def test_tokens_por_franja_de_tiempo_para_sumar_las_ultimas_24_horas(self):
+        s = self.seguir("s1", [user("x"), con_uso("m1", hace(30 * 3600), cr=1000, out=1), con_uso("m2", hace(3600), cr=500, out=2),
+                              con_uso("m3", hace(60), inp=7)])
+        self.assertEqual(s.tokens_desde(time.time() - 24 * 3600), 509)
+        self.assertEqual(s.tokens_desde(0), 1510)
+
+    def test_una_franja_que_termina_justo_en_el_limite_ya_no_cuenta(self):
+        base = 1_700_000_100  # múltiplo de 300: la franja va de base a base + 300
+        s = self.seguir("s1", [user("x"), con_uso("m1", iso(base + 10), out=500)])
+        self.assertEqual((s.tokens_desde(base + 299), s.tokens_desde(base + 300)), (500, 0))
+
+    def test_errores_de_api_distinguen_reintento_y_fallo_final(self):
+        s = self.seguir("s1", [user("x"), {"type": "system", "subtype": "api_error", "retryAttempt": 1, "maxRetries": 10},
+                              {"type": "system", "subtype": "api_error", "retryAttempt": 2, "maxRetries": 10},
+                              {**con_uso("m1", hace(5)), "isApiErrorMessage": True, "apiErrorStatus": 429}])
+        self.assertEqual((s.api_reintentos, s.api_fallos), (2, 1))
+        self.assertEqual(s.fase, "error_final")
+
+    def test_espera_humana_va_del_fin_de_turno_al_siguiente_pedido(self):
+        base = time.time() - 4 * 3600
+        s = self.seguir("s1", [user("a", ts=iso(base)), con_uso("m1", iso(base + 10)),
+                              user("b", ts=iso(base + 310)), con_uso("m2", iso(base + 320)),
+                              user("c", ts=iso(base + 320 + 100)), con_uso("m3", iso(base + 430))])
+        self.assertEqual((s.espera_humana, s.n_esperas), (400, 2))  # 300 + 100: el primer turno no esperó a nadie
+
+    def test_un_aviso_que_despierta_al_modelo_corta_la_espera_aunque_aun_no_termine_otro_turno(self):
+        base = time.time() - 3600
+        s = self.seguir("s1", [user("a", ts=iso(base)), con_uso("m1", iso(base + 10)),
+                              user("<task-notification><task-id>t1</task-id></task-notification>", ts=iso(base + 500)),
+                              tool("t2", "Bash", {"command": "ls"}), user("b", ts=iso(base + 600))])
+        self.assertEqual((s.espera_humana, s.n_esperas), (0, 0))  # entre el fin y tu pedido el modelo trabajó: nadie esperaba
+
+    def test_la_espera_humana_excluye_la_noche_y_lo_que_no_es_un_pedido_tuyo(self):
+        base = time.time() - 20 * 3600
+        s = self.seguir("s1", [user("a", ts=iso(base)), con_uso("m1", iso(base + 10)),
+                              # un aviso de tarea en segundo plano despierta al modelo: nadie le escribió
+                              user("<task-notification><task-id>t1</task-id></task-notification>", ts=iso(base + 500)),
+                              con_uso("m2", iso(base + 510)),
+                              user("b", ts=iso(base + 510 + 3 * 3600)), con_uso("m3", iso(base + 3 * 3600 + 520)),
+                              {"type": "system", "subtype": "turn_duration", "timestamp": iso(base + 3 * 3600 + 530), "durationMs": 20},
+                              user("c", ts=iso(base + 3 * 3600 + 530 + 60))])
+        self.assertEqual((s.espera_humana, s.n_esperas), (60, 1))  # 3 h pasan de 2 h; el aviso no cuenta como pedido
 
 
 class Recoleccion(Base):
@@ -497,6 +581,52 @@ class Bandeja(Base):
         for edad_s, dice in ((30, False), (1200, True)):
             (entrada,) = self.panel(uso={"principal": m.Uso._leer(Uso.SALIDA, time.time() - edad_s)}).bandeja()[:1]
             self.assertEqual("hace 20m" in entrada["texto"], dice, edad_s)
+
+    def estado_en_tarjeta(self, entradas):
+        self.sesion("s1", entradas)
+        p = self.panel()
+        return sin_color(p.lineas_de(p.items[0], time.time())[2][1][0])
+
+    def detalle_de(self, entradas):
+        self.sesion("s1", entradas)
+        p = self.panel()
+        p.detalle = "s1"
+        return p, "\n".join(sin_color(l) for l in p.dib_detalle(120, 40, time.time()))
+
+    def test_el_detalle_dice_cuanto_te_esperó_y_cuantas_veces_y_las_tarjetas_no(self):
+        base = time.time() - 3600
+        p, txt = self.detalle_de([user("a", ts=iso(base)), con_uso("m1", iso(base + 10)), user("b", ts=iso(base + 190)),
+                                  con_uso("m2", iso(base + 200)), user("c", ts=iso(base + 380)), con_uso("m3", iso(base + 390))])
+        self.assertIn("esperándote 6m · 2 veces", txt)
+        self.assertNotIn("esperándote", "\n".join(t for t, _ in p.lineas_de(p.items[0], time.time())[2]))
+        p, txt = self.detalle_de([user("a", ts=iso(base)), con_uso("m1", iso(base + 10)), user("b", ts=iso(base + 70)), con_uso("m2", iso(base + 80))])
+        self.assertIn("esperándote 1m · 1 vez", txt)
+
+    def test_sin_esperas_el_detalle_no_dice_nada(self):
+        _, txt = self.detalle_de([user("a"), tool("t1", "Read")])
+        self.assertNotIn("esperándote", txt)
+
+    def test_la_tarjeta_dice_desde_cuando_te_espera(self):
+        q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
+        casos = {"fin de turno": [user("x"), con_uso("m1", hace(180))],
+                 "pregunta": [user("x"), {**tool("q1", "AskUserQuestion", q), "timestamp": hace(300)}]}
+        for nombre, entradas in casos.items():
+            with self.subTest(nombre):
+                linea = self.estado_en_tarjeta(entradas)
+                self.assertRegex(linea, r"· esperando [35]m$")
+                self.assertNotIn("hace", linea)
+
+    def test_tras_contestar_la_tarjeta_ya_no_dice_que_esperas(self):
+        self.sesion("s1", [user("x"), con_uso("m1", hace(180))])
+        p = self.panel()
+        self.assertIn("esperando", sin_color(p.lineas_de(p.items[0], time.time())[2][1][0]))
+        p.replies["s1"] = (None, None)  # ya contestaste: el proceso todavía no se ve
+        self.assertNotIn("esperando", sin_color(p.lineas_de(p.items[0], time.time())[2][1][0]))
+
+    def test_lo_que_trabaja_no_dice_que_espera(self):
+        linea = self.estado_en_tarjeta([user("x"), {**tool("t1", "Read"), "timestamp": hace(180)}])
+        self.assertIn("hace", linea)
+        self.assertNotIn("esperando", linea)
 
     def test_salud_aparte_de_la_bandeja(self):
         ent = [user("x")]
@@ -835,6 +965,75 @@ class ContextoCostoUso(Base):
             self.assertIn("· pídele cierre o relévalo", t, compacto)
             self.assertNotIn("compacta ahora", t)
             self.assertNotIn("compactar", it["alarmas"])
+
+    def compacta(self, pre, trigger="auto"):
+        return {"type": "system", "subtype": "compact_boundary", "timestamp": hace(30),
+                "compactMetadata": {"trigger": trigger, "preTokens": pre, "postTokens": 12000, "durationMs": 1000}}
+
+    def test_una_compactacion_automatica_ensena_la_ventana_del_modelo_y_queda_guardada(self):
+        s = self.seguir("s1", [user("x"), con_uso("m1", hace(60), inp=150_000), self.compacta(190_000)])
+        self.assertEqual(s.ventana_ctx, 190_000)
+        self.assertEqual(json.loads((m.ESTADO / "ventanas.json").read_text()), {"opus-5-5": 190_000})
+        otra = self.seguir("s2", [user("y"), con_uso("m2", hace(20), inp=100_000)])  # sin compactar nunca: usa lo que se vio
+        self.assertEqual(otra.ventana_ctx, 190_000)
+        m._ventanas.clear()  # otro jAIv, o este tras reabrir: lo lee del archivo
+        self.assertEqual(self.seguir("s3", [user("z"), con_uso("m3", hace(10), inp=1000)]).ventana_ctx, 190_000)
+
+    def test_la_compactacion_manual_no_dice_nada_de_la_ventana(self):
+        s = self.seguir("s1", [user("x"), con_uso("m1", hace(60), inp=150_000), self.compacta(359_793, "manual")])
+        self.assertEqual(s.ventana_ctx, 1_000_000)
+        self.assertFalse((m.ESTADO / "ventanas.json").exists())
+
+    def test_la_ventana_observada_solo_sube_y_no_vale_si_el_contexto_ya_la_pasa(self):
+        base = [user("x"), con_uso("m1", hace(60), inp=150_000)]
+        self.assertEqual(self.seguir("a", base + [self.compacta(190_000)]).ventana_ctx, 190_000)
+        self.assertEqual(self.seguir("b", base + [self.compacta(150_000)]).ventana_ctx, 190_000)
+        self.assertEqual(self.seguir("c", base + [self.compacta(250_000)]).ventana_ctx, 250_000)
+        grande = self.seguir("d", [user("x"), con_uso("m1", hace(60), inp=600_000)])  # de otra ventana: la tabla
+        self.assertEqual((grande.ventana_ctx, grande.frac_ctx), (1_000_000, 0.6))
+
+    def turnos(self, *contextos):
+        return [e for k, ctx in enumerate(contextos) for e in (user(f"p{k}", ts=hace(1000 - 10 * k)), con_uso(f"m{k}", hace(995 - 10 * k), inp=ctx))]
+
+    def test_ritmo_de_llenado_con_lo_que_crece_el_contexto_por_turno(self):
+        m.anota_ventana("opus-5-5", 300_000)  # lo que ya vio una compactación automática
+        s = self.seguir("s1", self.turnos(100_000, 140_000, 180_000, 220_000))
+        por_turno, turnos = s.ritmo_ctx
+        self.assertEqual((por_turno, round(turnos, 1)), (40_000, 2.0))
+
+    def test_una_bajada_de_contexto_no_resta_al_ritmo(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        s = self.seguir("s1", self.turnos(100_000, 140_000, 120_000, 160_000))  # +40k, -20k sin compactar, +40k
+        self.assertEqual(s.ritmo_ctx[0], 40_000)
+
+    def test_sin_dos_turnos_no_hay_ritmo_y_una_compactacion_lo_reinicia(self):
+        self.assertIsNone(self.seguir("a", self.turnos(100_000)).ritmo_ctx)
+        s = self.seguir("b", self.turnos(100_000, 140_000) + [self.compacta(300_000, "manual")] + self.turnos(30_000))
+        self.assertIsNone(s.ritmo_ctx)
+
+    def test_la_tarjeta_pasada_la_zona_ambar_dice_cuanto_crece_y_en_cuantos_turnos_se_llena(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        self.sesion("s1", self.turnos(100_000, 140_000, 180_000, 220_000, 260_000))
+        p = m.Panel(30)
+        p.recolectar()
+        texto_ = sin_color("\n".join(p.card(p.items[0], 70, 0, False, time.time())))
+        self.assertIn("260k/≈300k", texto_)
+        self.assertIn("260k/≈300k · +40k/turno · ~1 turno · compacta ahora", texto_)
+
+    def test_lejos_de_llenarse_la_tarjeta_no_habla_del_ritmo(self):
+        self.sesion("s1", self.turnos(100_000, 140_000))
+        p = m.Panel(30)
+        p.recolectar()
+        self.assertNotIn("/turno", "\n".join(t for t, _ in p.lineas_de(p.items[0], time.time())[2]))
+
+    def test_el_tiempo_para_llenarse_se_dice_en_singular_y_menos_de_uno(self):
+        for ctx, esperado in ((260_000, "~1 turno"), (275_000, "~1 turno"), (290_000, "<1 turno"), (220_000, "~2 turnos")):
+            with self.subTest(ctx=ctx):
+                m.anota_ventana("opus-5-5", 300_000)
+                self.sesion("s1", self.turnos(ctx - 80_000, ctx - 40_000, ctx))
+                p = m.Panel(30)
+                p.recolectar()
+                self.assertIn(f"+40k/turno · {esperado}", "\n".join(t for t, _ in p.lineas_de(p.items[0], time.time())[2]))
 
     def test_contexto_normal_no_aconseja_nada(self):
         _, t = self.tarjeta_de("cli", 300_000)
@@ -1704,6 +1903,30 @@ class BucleAlSalir(Base):
         self.correr([b"/", b"a", enie[:1], enie[1:], b"o", b"\r", b"q"])
         self.assertEqual(vistas, [None, "", "a", "a", "añ", "año", None])
         self.assertEqual(paneles[-1].busqueda, "año")
+
+    def test_el_titulo_de_la_pestana_cuenta_a_los_que_te_esperan_y_se_restaura_al_salir(self):
+        q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
+        self.sesion("s1", [user("x"), tool("q1", "AskUserQuestion", q)])
+        self.sesion("s2", [user("x"), con_uso("m1", hace(30))])
+        self.correr([b"q"])
+        salida = self.salida.getvalue()
+        self.assertIn(f"\x1b]0;2 te esperan · jAIv-{os.getpid()}\x07", salida)
+        self.assertTrue(salida.endswith("\x1b]0;\x07\x1b]2;\x07\x1b[?25h\x1b[2J\x1b[H"), repr(salida[-40:]))
+
+    def test_el_titulo_se_escribe_solo_cuando_cambia_no_en_cada_cuadro(self):
+        self.sesion("s1", [user("x"), con_uso("m1", hace(30))])
+        self.correr([b"j", b"j", b"j", b"q"])
+        self.assertEqual(self.salida.getvalue().count(f"\x1b]0;1 te espera · jAIv-{os.getpid()}\x07"), 1)
+
+    def test_sin_nadie_esperando_el_titulo_no_cambia_ni_dice_cero(self):
+        self.sesion("s1", [user("x"), tool("t1", "Read")])
+        self.correr([b"q"])
+        self.assertNotIn("te esper", self.salida.getvalue())
+
+    def test_el_titulo_va_en_singular_con_uno_y_sin_numero_con_ninguno(self):
+        self.assertEqual(m.titulo_pestana(1), f"1 te espera · jAIv-{os.getpid()}")
+        self.assertEqual(m.titulo_pestana(3), f"3 te esperan · jAIv-{os.getpid()}")
+        self.assertEqual(m.titulo_pestana(0), f"jAIv-{os.getpid()}")  # el id único del que depende el click en una notificación
 
     def test_el_bucle_revisa_los_replies(self):
         self.correr([b"q"])
@@ -3673,6 +3896,83 @@ class UsoPorCuenta(Maquina):
         self.assertEqual(self.pasar(u, 61), ["claudetrabajo"])
         self.assertEqual(self.pasar(u, 61), [])
 
+    def historia(self, *lecturas, cuenta="principal", limite="semana", reset="Dec 20 9am"):
+        """Escribe uso.tsv como lo deja jAIv: (hace cuántos segundos, porcentaje) de cada lectura."""
+        m.ESTADO.mkdir(parents=True, exist_ok=True)
+        with (m.ESTADO / "uso.tsv").open("a") as fh:
+            fh.write("".join(f"{iso(time.time() - hace_s)}\t{cuenta}\t{limite}\t{pct}\t{reset}\n" for hace_s, pct in lecturas))
+
+    def test_proyecta_cuando_llega_a_100_con_el_ritmo_de_la_historia(self):
+        self.historia((7200, 60), (3600, 66), (0, 72))
+        ritmo, falta = m.Uso().proyeccion("principal", "semana")
+        self.assertAlmostEqual(ritmo, 6.0, places=1)  # 12 puntos en 2 h
+        self.assertAlmostEqual(falta, 28 / 6 * 3600, delta=5)
+
+    def test_sin_dos_lecturas_que_suban_no_hay_proyeccion(self):
+        for nombre, lecturas in {"una sola": [(0, 72)], "plana": [(7200, 72), (0, 72)], "muy juntas": [(60, 70), (0, 72)],
+                                 "ya agotada": [(7200, 98), (0, 100)]}.items():
+            with self.subTest(nombre):
+                shutil.rmtree(m.ESTADO, ignore_errors=True)
+                self.historia(*lecturas)
+                self.assertIsNone(m.Uso().proyeccion("principal", "semana"))
+
+    def test_tras_un_reinicio_del_limite_solo_cuenta_la_ventana_nueva(self):
+        self.historia((4 * 3600, 90), (3 * 3600, 95), (3600, 5), (0, 8))  # el 95 → 5 es el reinicio
+        ritmo, _ = m.Uso().proyeccion("principal", "semana")
+        self.assertAlmostEqual(ritmo, 3.0, places=1)
+
+    def test_cada_cuenta_y_cada_limite_tienen_su_historia(self):
+        self.historia((7200, 60), (0, 72))
+        self.historia((7200, 10), (0, 40), limite="5h")
+        self.historia((7200, 1), (0, 2), cuenta="delegate")
+        u = m.Uso()
+        self.assertAlmostEqual(u.proyeccion("principal", "5h")[0], 15.0, places=1)
+        self.assertAlmostEqual(u.proyeccion("delegate", "semana")[0], 0.5, places=1)
+        self.assertIsNone(u.proyeccion("principal", "Fable"))
+
+    def test_si_el_limite_se_reinicio_con_el_panel_cerrado_solo_cuenta_la_ventana_nueva(self):
+        casos = {"con fecha": (reset_en(-3 * 3600), reset_en(4.5 * 3600)), "solo la hora": ("1pm", "6pm")}
+        for nombre, (viejo, nuevo) in casos.items():
+            with self.subTest(nombre):
+                shutil.rmtree(m.ESTADO, ignore_errors=True)
+                self.historia((5.5 * 3600, 3), limite="5h", reset=viejo)  # antes del reinicio; el % nuevo ya no baja
+                self.historia((1800, 15), (0, 20), limite="5h", reset=nuevo)
+                ritmo, falta = m.Uso().proyeccion("principal", "5h")
+                self.assertAlmostEqual(ritmo, 10.0, places=1)
+                self.assertAlmostEqual(falta / 3600, 8.0, delta=0.05)
+
+    def test_el_ritmo_usa_solo_las_ultimas_6_horas_de_la_ventana(self):
+        self.historia((20 * 3600, 10), (7 * 3600, 11), (2 * 3600, 60), (0, 72), reset=reset_en(48 * 3600))
+        self.assertAlmostEqual(m.Uso().proyeccion("principal", "semana")[0], 6.0, places=1)  # no los 3 %/h de toda la semana
+
+    def test_el_texto_del_reinicio_redondeado_distinto_no_corta_la_ventana(self):
+        self.historia((7200, 50), reset="Dec 16 8:59am")
+        self.historia((3600, 66), (0, 72), reset="Dec 16 9am")
+        self.assertAlmostEqual(m.Uso().proyeccion("principal", "semana")[0], 11.0, places=1)  # los tres puntos, no solo los dos últimos
+
+    def linea(self, reinicio_s, W=250):
+        self.historia((7200, 60), (3600, 66), (0, 72), reset=reset_en(reinicio_s))
+        p = m.Panel(30)
+        p.uso.datos = {"principal": {"ts": time.time(), "limites": [("semana", 72, reset_en(reinicio_s))], "extra": ""}}
+        return sin_color(p.linea_uso(W))
+
+    def test_la_linea_de_uso_muestra_ritmo_y_cuando_llega_con_aviso_si_es_antes_del_reinicio(self):
+        antes = self.linea(10 * 3600)
+        self.assertRegex(antes, r"semana .*72% .*\+6 %/h · 100 % en ~4h(?:39|40) ⚠ antes del reinicio")
+        despues = self.linea(2 * 3600)
+        self.assertRegex(despues, r"\+6 %/h · 100 % en ~4h(?:39|40)")
+        self.assertNotIn("⚠", despues)
+
+    def test_angosta_la_linea_conserva_el_aviso_de_que_se_acaba_antes_del_reinicio(self):
+        self.assertIn("⚠", self.linea(10 * 3600, W=75))
+
+    def test_la_vista_de_cuentas_detalla_la_proyeccion(self):
+        self.historia((7200, 60), (3600, 66), (0, 72), reset=reset_en(10 * 3600))
+        p = m.Panel(30)
+        p.uso.datos = {"principal": {"ts": time.time(), "limites": [("semana", 72, reset_en(10 * 3600))], "extra": ""}}
+        txt = "\n".join(sin_color(l) for l in p.dib_cuentas(200, 60))
+        self.assertRegex(txt, r"semana .*72%.*\+6 %/h · 100 % en ~4h(?:39|40) ⚠ antes del reinicio \(en 9h")
+
     def test_sin_ejecutable_no_se_lanza_ni_se_promete(self):
         self.cuenta(".claudefalta", "uuid-f")
         p = m.Panel(30)
@@ -3886,6 +4186,83 @@ class MarcaYVistas(Maquina):
         linea = sin_color(self.poblar().linea_uso(200))
         self.assertRegex(linea, r"^uso  P AGOTADA en 2h0[01] · D semana 74% · T 5h 12%$")
 
+    def con_tokens(self):
+        """Principal gastó 600k en una sesión de ahora; delegate, 1k ahora y 50k hace 3 h (fuera de la ventana de 30 min) y
+        otros 900k hace 30 h (fuera de las 24 h)."""
+        self.sesion(RAIZ, [dueno(UUID_P), user("x"), con_uso("m1", hace(60), cr=500_000, out=100_000)])
+        self.sesion(HIJO, [dueno(UUID_S), user("y"), con_uso("m0", hace(30 * 3600), out=900_000), con_uso("m2", hace(30), inp=1_000)])
+        self.sesion(HIJO2, [dueno(UUID_S), user("z", ts=hace(3 * 3600)), con_uso("m3", hace(3 * 3600), out=50_000)], edad_s=3 * 3600)
+        self.sesion("d" * 8 + "-0000-0000-0000-000000000000", [dueno(UUID_S), user("w"), con_uso("m4", hace(30 * 3600), out=900_000)], edad_s=30 * 3600)
+        p = m.Panel(30)
+        p.recolectar()
+        p.vista = m.VISTAS.index("cuentas")
+        return p
+
+    def test_la_tabla_suma_los_tokens_de_las_ultimas_24_horas_por_cuenta_incluso_de_sesiones_fuera_de_la_ventana(self):
+        p = self.con_tokens()
+        p.una = True  # la captura de una vez lee todo sin presupuesto
+        txt = [sin_color(l) for l in p.pantalla(170, 80, interactivo=False)]
+        self.assertRegex(next(l for l in txt if l.startswith(" P ")), r"600k$")
+        self.assertRegex(next(l for l in txt if l.startswith(" D ")), r"51k$")
+        self.assertTrue(any("tokens 24 h 600k" in l for l in txt), txt)  # el detalle de la elegida (principal)
+
+    def test_con_presupuesto_la_carga_avanza_por_cuadros_y_mientras_tanto_lo_dice(self):
+        p = self.con_tokens()
+        p.presupuesto24 = 0
+        por_cuenta, completo = p.tokens_24h(presupuesto=0)
+        self.assertFalse(completo)
+        fila = lambda: next(sin_color(l) for l in p.tabla_cuentas() if l.startswith(" D "))
+        self.assertTrue(fila().endswith("…"), fila())
+        for _ in range(10):
+            por_cuenta, completo = p.tokens_24h(presupuesto=0)
+        self.assertTrue(completo)
+        self.assertEqual((por_cuenta["principal"], por_cuenta["delegate"]), (600_000, 51_000))
+        self.assertTrue(fila().endswith("51k"), fila())
+
+    def test_la_captura_de_una_vez_lee_todo_aunque_el_presupuesto_sea_cero(self):
+        self.con_tokens()
+        self.addCleanup(setattr, m, "TOKENS_PRESUPUESTO_S", m.TOKENS_PRESUPUESTO_S)
+        m.TOKENS_PRESUPUESTO_S = 0
+        salida = io.StringIO()
+        cambios = [(m.Memoria, "esperar", lambda mem: None), (m.Agentes, "esperar", lambda ag, c_: None), (m.sys, "stdout", salida)]
+        originales = [(obj, nombre, getattr(obj, nombre)) for obj, nombre, _ in cambios]
+        try:
+            for obj, nombre, valor in cambios:
+                setattr(obj, nombre, valor)
+            m.panel(["--una", "--sin-uso", "-a"])
+        finally:
+            for obj, nombre, valor in originales:
+                setattr(obj, nombre, valor)
+        txt = sin_color(salida.getvalue())
+        self.assertRegex(next(l for l in txt.splitlines() if l.startswith(" D ")), r"51k$")
+
+    def test_la_vista_de_cuentas_lee_las_24_horas_una_sola_vez_por_cuadro(self):
+        p = self.con_tokens()
+        llamadas = []
+        original = p.tokens_24h
+        p.tokens_24h = lambda *a, **k: (llamadas.append(1), original(*a, **k))[1]
+        p.pantalla(170, 80, interactivo=False)
+        self.assertEqual(len(llamadas), 1)
+        p.pantalla(170, 80, interactivo=False)
+        self.assertEqual(len(llamadas), 2)  # un cuadro nuevo vuelve a mirar
+
+    def test_los_tokens_de_un_subagente_van_a_la_cuenta_de_su_sesion(self):
+        p = self.con_tokens()
+        sub = self.proj / RAIZ / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-cafe.jsonl").write_text(json.dumps(con_uso("s1", hace(20), out=10_000)) + "\n")
+        p.recolectar()
+        self.assertEqual(p.tokens_24h(presupuesto=None)[0]["principal"], 610_000)
+
+    def test_lo_que_se_escribe_despues_entra_en_la_siguiente_pasada(self):
+        p = self.con_tokens()
+        p.tokens_24h(presupuesto=None)
+        with (self.proj / f"{RAIZ}.jsonl").open("a") as fh:
+            fh.write(json.dumps(con_uso("m9", hace(1), out=400_000)) + "\n")
+        p._lista24 = (0.0, [])  # vence el reconocimiento de archivos (cada 60 s)
+        por_cuenta, _ = p.tokens_24h(presupuesto=None)
+        self.assertEqual(por_cuenta["principal"], 1_000_000)
+
     def test_tabla_de_cuentas_con_detalle_de_la_elegida(self):
         p = self.poblar()
         p.vista = m.VISTAS.index("cuentas")
@@ -3897,7 +4274,7 @@ class MarcaYVistas(Maquina):
         self.assertIn("trabajo", fila("T"))
         self.assertRegex(fila("?"), r"sin cuenta +1 / 0 / 0")  # HIJO2: sin datos de cuenta y pensando
         self.assertIn("cruces: principal orquesta 1 en delegate", "\n".join(txt))
-        self.assertNotIn("tokens", "\n".join(txt))
+        self.assertIn("tokens 24 h", "\n".join(txt))
         self.assertTrue(any(l.startswith("━━ principal") for l in txt))
         self.assertFalse(any(l.startswith("━━ delegate") for l in txt))
         m.entrada(p, "\x1b[B")
@@ -3951,6 +4328,15 @@ class DoctorYDegradaciones(Maquina):
         for pieza in ("Python", "claude en el PATH", "avisos", "memoria", "portapapeles"):
             self.assertIn(pieza, txt)
         self.assertFalse(m.CONFIG.exists())
+
+    def test_doctor_dice_si_hay_gh_para_el_estado_de_los_pr(self):
+        m.GH = "gh-que-no-existe-en-tests"
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"gh \(estado de PR\) +no está: los PR salen sin estado")
+        self.programa("gh-de-prueba")
+        m.GH = "gh-de-prueba"
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"gh \(estado de PR\) +✓ \S+/gh-de-prueba")
 
     def test_doctor_guarda_una_config_que_se_lee_igual(self):
         antes = m.setup()["cuentas"]
@@ -4210,13 +4596,14 @@ class SextaColumna(Maquina):
 class FamiliasArbol(Base):
     """Vista familias (g): cada agente debajo de quien lo lanzó, nunca encadenado con su vecino."""
 
-    def armar(self, workers=(), subs=(), solos=()):
-        """workers y subs: (nombre, padre), en el orden en que deben verse los hermanos. «orq» es la raíz."""
+    def armar(self, workers=(), subs=(), solos=(), extra=None):
+        """workers y subs: (nombre, padre), en el orden en que deben verse los hermanos. «orq» es la raíz.
+        extra: nombre → entradas que se agregan al transcript de esa sesión."""
         sids = {"orq": RAIZ, "sin-padre": "sin-padre"}
         nombres = (["orq"] if any(p != "sin-padre" for _, p in workers) else []) + [n for n, _ in workers] + list(solos)
         for edad, n in enumerate(nombres, 1):
             sids.setdefault(n, f"{edad:08x}-1111-0000-0000-000000000000")
-            self.sesion(sids[n], [{"type": "ai-title", "aiTitle": n}, user("x")], edad_s=edad)
+            self.sesion(sids[n], [{"type": "ai-title", "aiTitle": n}, user("x")] + (extra or {}).get(n, []), edad_s=edad)
         (self.runs / "padres.tsv").write_text("".join(
             f"{hace(100)}\t{sids[p]}\t{sids[n]}\timplementar\t/r\n" for n, p in workers))
         for n, dueño in subs:
@@ -4301,6 +4688,108 @@ class FamiliasArbol(Base):
                 h = cajas["A"][2]
                 tronco = [l[1] for l in lineas[cajas["A"][1]:primeras[-1][1] + h // 2 + 1]]
                 self.assertLessEqual(set(tronco), set("│├└"))  # la vertical no se corta entre filas
+
+    def economia(self, orq, a, b, W=200):
+        """Familia con orquestador y dos workers (A abre un PR): los tokens de cada uno, en cualquier mezcla de tipos."""
+        p = self.armar([("A", "orq"), ("B", "orq")], extra={
+            "orq": [con_uso("o1", hace(50), cr=orq - 1000, out=1000)],
+            "A": [con_uso("a1", hace(50), inp=a), pr(7, hace(40))], "B": [con_uso("b1", hace(50), out=b)]})
+        return p, [sin_color(l) for l in p.dib_familias(p.visibles(), W, 500, True, time.time())]
+
+    def test_titulo_de_familia_dice_tokens_reparto_entre_orquestador_y_workers_y_prs(self):
+        _, lineas = self.economia(800_000, 150_000, 50_000)
+        self.assertEqual(lineas[0], "■ familia de aaaaaaaa · 3 agentes · 1.0M tokens · orquestador 80 % / workers 20 % · 1 PR")
+
+    def test_titulo_de_familia_suma_el_costo_de_los_miembros_que_lo_reportan(self):
+        p = self.armar([("A", "orq"), ("B", "orq")], extra={
+            "orq": [{"type": "cost-state", "totalCostUSD": 12.4}, con_uso("o1", hace(50), out=900)],
+            "A": [{"type": "cost-state", "totalCostUSD": 3.2}, con_uso("a1", hace(50), out=100)]})
+        titulo = sin_color(p.dib_familias(p.visibles(), 200, 500, True, time.time())[0])
+        self.assertEqual(titulo, "■ familia de aaaaaaaa · 3 agentes · 1k tokens · ≈$16 · orquestador 90 % / workers 10 %")
+
+    def test_el_reparto_se_pinta_ambar_solo_si_el_orquestador_pasa_del_60_por_ciento(self):
+        tty, m.TTY = m.TTY, True
+        try:
+            for orq, ambar in ((700_000, True), (600_000, False), (300_000, False)):
+                with self.subTest(orquestador=orq):
+                    p, _ = self.economia(orq, (1_000_000 - orq) // 2, (1_000_000 - orq) // 2)
+                    titulo = p.dib_familias(p.visibles(), 200, 500, True, time.time())[0]
+                    self.assertEqual("\x1b[33morquestador" in titulo, ambar, titulo)
+                    linea = p.lineas_de(p._por_sid[RAIZ], time.time())[2][-1]
+                    self.assertEqual(linea[1] == "33", ambar, linea)
+        finally:
+            m.TTY = tty
+
+    def test_la_tarjeta_del_orquestador_resume_sus_tokens_y_su_parte(self):
+        p, _ = self.economia(800_000, 150_000, 50_000)
+        texto_, _ = p.lineas_de(p._por_sid[RAIZ], time.time())[2][-1]
+        self.assertEqual(texto_, "orquesta 2: 0 trabajando · 2 quietos · 1.0M tok · orq 80 %")
+        hijo = p.lineas_de(next(it for it in p.items if it["sid"] != RAIZ), time.time())[2][-1][0]
+        self.assertNotIn("tok", hijo)  # el hijo solo dice de quién viene
+
+    def test_la_cabecera_suma_tokens_pr_y_parte_del_orquestador_de_las_familias(self):
+        p, _ = self.economia(800_000, 150_000, 50_000)
+        self.assertIn("1.0M tok · orq 80 % · 1 PR", sin_color(p.cabecera(p.visibles(), 250)))
+
+    def test_la_cabecera_pinta_ambar_el_reparto_solo_sobre_el_umbral(self):
+        tty, m.TTY = m.TTY, True
+        try:
+            for orq, ambar in ((800_000, True), (400_000, False)):
+                with self.subTest(orquestador=orq):
+                    p, _ = self.economia(orq, (1_000_000 - orq) // 2, (1_000_000 - orq) // 2)
+                    self.assertEqual("\x1b[33m1.0M tok" in p.cabecera(p.visibles(), 250), ambar)
+        finally:
+            m.TTY = tty
+
+    def test_el_costo_de_la_familia_no_cuenta_el_de_un_subagente(self):
+        p = self.armar([("A", "orq")], subs=[("S", "orq")], extra={"orq": [{"type": "cost-state", "totalCostUSD": 10}, con_uso("o1", hace(50), out=1000)]})
+        (self.proj / RAIZ / "subagents" / "agent-S.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in (user("busca"), {"type": "cost-state", "totalCostUSD": 7})))
+        p.recolectar()
+        titulo = sin_color(p.dib_familias(p.visibles(), 200, 500, True, time.time())[0])
+        self.assertIn("≈$10", titulo)
+
+    def test_sin_tokens_no_hay_nada_que_mostrar(self):
+        p = self.armar([("A", "orq"), ("B", "orq")])
+        lineas = [sin_color(l) for l in p.dib_familias(p.visibles(), 200, 500, True, time.time())]
+        self.assertEqual(lineas[0], "■ familia de aaaaaaaa · 3 agentes")
+        self.assertNotIn("tok", sin_color(p.cabecera(p.visibles(), 250)))
+
+    def salud(self, extra_orq=(), calls_a=(), turnos_a=(), replies=0, calls_b=()):
+        sa, sb = "00000002-1111-0000-0000-000000000000", "00000003-1111-0000-0000-000000000000"
+        p = self.armar([("A", "orq"), ("B", "orq")], extra={"orq": list(extra_orq), "A": list(calls_a), "B": list(calls_b)})
+        (self.runs / f"{sa}.jsonl").write_text("".join(json.dumps({"structured_output": {"estado": e}}) + "\n" for e in turnos_a))
+        with (self.runs / "padres.tsv").open("a") as fh:
+            fh.write(f"{hace(50)}\t{RAIZ}\t{sa}\treply\t/r\n" * replies)
+        p.recolectar()
+        return [sin_color(l) for l in p.dib_familias(p.visibles(), 200, 500, True, time.time())]
+
+    def test_bajo_el_titulo_van_los_fallos_de_herramienta_y_los_turnos_que_volvieron_con_pregunta_o_bloqueo(self):
+        llamadas = [e for k in range(4) for e in (tool(f"t{k}", "Bash", {"command": "x"}), resultado(f"t{k}", error=k == 0))]
+        lineas = self.salud(extra_orq=[{"type": "system", "subtype": "api_error"}, {"type": "system", "subtype": "api_error"},
+                                       {**con_uso("e1", hace(5)), "isApiErrorMessage": True}],
+                            calls_a=llamadas, turnos_a=["terminado", "pregunta", "bloqueado", "terminado"], replies=1)
+        self.assertEqual(lineas[1], "  fallos de herramienta 25 % · 50 % de los turnos volvió con pregunta o bloqueo · "
+                                    "0,5 replies por worker · 1 error de API (2 reintentos)")
+        self.assertTrue(lineas[2].startswith("╭"))
+
+    def test_los_reintentos_de_api_se_muestran_aunque_ningun_turno_haya_muerto(self):
+        lineas = self.salud(extra_orq=[{"type": "system", "subtype": "api_error"}, {"type": "system", "subtype": "api_error"}])
+        self.assertEqual(lineas[1], "  0,0 replies por worker · 2 reintentos de API")
+
+    def test_sin_nada_que_decir_de_fallos_el_titulo_no_trae_segunda_linea(self):
+        lineas = self.salud()
+        self.assertTrue(lineas[1].startswith("╭"), lineas[1])
+
+    def test_las_filas_con_segunda_linea_de_titulo_siguen_cabiendo_y_con_su_zona_de_click(self):
+        llamadas = [tool("t0", "Bash", {"command": "x"}), resultado("t0", error=True)]
+        p = self.armar([("A", "orq")], extra={"A": llamadas})
+        its = p.visibles()
+        for H in (14, 30):
+            lineas = p.dib_familias(its, 200, H, True, time.time())
+            self.assertLessEqual(len(lineas), H)
+            for x0, x1, y0, y1, i in p.rects:
+                self.assertEqual(sin_color(lineas[y0 - p._y0])[x0 - 1], "╭", (H, y0))
 
     def test_sin_familia_al_final_y_sin_conectores(self):
         p = self.armar([("A", "orq")], solos=["uno", "dos"])
@@ -5758,6 +6247,435 @@ HOME="{self.homes}/$host" ARBOL_PROJECTS="{self.homes}/$host/.claude/projects" A
         self.assertRegex(txt, r"⚠ config +\[\[maquina\]\].*ignoro")
         self.assertRegex(txt, r"máquinas +1")  # la bien escrita se prueba igual
         self.assertRegex(txt, rf"(?m)^ +ok +{self.HOST} · ")
+
+
+class FiltrosNombresYFijadas(Maquina):
+    """Búsqueda con prefijos a: s: n: o:, nombre local de cada agente y agentes fijados arriba; lo local persiste."""
+
+    S1, S2, S3 = "11111111-0000-0000-0000-000000000000", "22222222-0000-0000-0000-000000000000", "33333333-0000-0000-0000-000000000000"
+
+    def poblar(self):
+        q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
+        self.sesion(self.S1, [{"type": "ai-title", "aiTitle": "Arreglar login"}, dueno(UUID_P), user("x", cwd="/w/app"), texto("listo")], edad_s=30)
+        self.sesion(self.S2, [{"type": "ai-title", "aiTitle": "Migrar base"}, dueno(UUID_S), user("x", cwd="/w/api"), tool("t1", "Read", {"file_path": "/a"})], edad_s=20)
+        self.sesion(self.S3, [{"type": "ai-title", "aiTitle": "Revisar PR"}, dueno(UUID_P), user("x", cwd="/w/app"), tool("q1", "AskUserQuestion", q)], edad_s=10)
+        p = m.Panel(30)
+        p.recolectar()
+        return p
+
+    def busca(self, p, consulta):
+        p.busqueda = consulta
+        return sorted(it["sid"][0] for it in p.visibles())
+
+    def test_cada_prefijo_filtra_su_campo(self):
+        p = self.poblar()
+        casos = {"a:delegate": "2", "a:princ": "13", "s:input": "1", "s:ejecutando": "2", "s:pregunta": "3", "n:login": "1",
+                 "n:revisar": "3", "o:api": "2", "o:app": "13", "N:LOGIN": "1"}
+        for consulta, esperados in casos.items():
+            with self.subTest(consulta):
+                self.assertEqual("".join(self.busca(p, consulta)), esperados)
+
+    def test_los_prefijos_se_combinan_y_el_resto_es_la_busqueda_de_siempre(self):
+        p = self.poblar()
+        self.assertEqual(self.busca(p, "a:principal o:app s:input"), ["1"])
+        self.assertEqual(self.busca(p, "a:principal revisar"), ["3"])
+        self.assertEqual(self.busca(p, "a:delegate n:login"), [])
+        self.assertEqual(self.busca(p, "Migrar base"), ["2"])  # sin prefijos: el texto entero, con espacios
+        self.assertEqual(self.busca(p, "x:foo"), [])  # un prefijo que no existe es texto
+
+    def test_s_tambien_acepta_el_nombre_del_grupo_de_estado(self):
+        p = self.poblar()
+        self.assertEqual(self.busca(p, "s:atención"), ["3"])
+        self.assertEqual(self.busca(p, "s:trabajando"), ["2"])
+
+    def test_la_ayuda_explica_cada_prefijo(self):
+        p = m.Panel(30)
+        p.ayuda = True
+        txt = "\n".join(sin_color(l) for l in p.pantalla(120, 40))
+        for prefijo, significado in (("a:", "cuenta"), ("s:", "estado"), ("n:", "nombre"), ("o:", "origen")):
+            self.assertRegex(txt, rf"{prefijo}.*{significado}")
+
+    def teclear(self, p, *teclas):
+        for k in teclas:
+            m.entrada(p, k)
+
+    def test_renombrar_cambia_el_titulo_se_busca_por_el_y_persiste(self):
+        p = self.poblar()
+        p.pantalla(170, 40)
+        p.elegir(next(i for i, it in enumerate(p.orden) if it["sid"] == self.S2))
+        self.teclear(p, "e", *"Base de pagos", "\r")
+        it = p._por_sid[self.S2]
+        self.assertEqual(m.titulo_de(it), "Base de pagos")
+        self.assertIn("Base de pagos", sin_color("\n".join(p.card(it, 60, 0, False, time.time()))))
+        self.assertEqual(self.busca(p, "n:pagos"), ["2"])
+        otro = m.Panel(30)
+        otro.recolectar()
+        self.assertEqual(m.titulo_de(otro._por_sid[self.S2]), "Base de pagos")  # lo local se guardó
+        self.assertEqual(json.loads((m.ESTADO / "panel.json").read_text())["nombres"], {self.S2: "Base de pagos"})
+
+    def test_un_nombre_vacio_restaura_el_original(self):
+        p = self.poblar()
+        p.pantalla(170, 40)
+        p.elegir(0)
+        sid = p.orden[0]["sid"]
+        original = m.titulo_de(p._por_sid[sid])
+        self.teclear(p, "e", *"otro", "\r")
+        self.assertEqual(m.titulo_de(p._por_sid[sid]), "otro")
+        self.teclear(p, "e", "\r")
+        self.assertEqual(m.titulo_de(p._por_sid[sid]), original)
+        self.assertEqual(json.loads((m.ESTADO / "panel.json").read_text())["nombres"], {})
+
+    def test_fijar_sube_al_agente_y_no_se_mueve_aunque_cambie_de_estado(self):
+        p = self.poblar()
+        self.assertEqual([it["sid"][0] for it in p.visibles()], ["3", "2", "1"])  # orden por estado y actividad
+        p.pantalla(170, 40)
+        p.elegir(next(i for i, it in enumerate(p.orden) if it["sid"] == self.S1))
+        self.teclear(p, "*")
+        self.assertEqual([it["sid"][0] for it in p.visibles()], ["1", "3", "2"])
+        self.sesion(self.S1, [{"type": "ai-title", "aiTitle": "Arreglar login"}, dueno(UUID_P), user("x", cwd="/w/app"), texto("listo"),
+                              user("sigue"), tool("t9", "Read", {"file_path": "/a"})])
+        p.recolectar()
+        self.assertEqual(p.visibles()[0]["sid"], self.S1)  # cambió de estado, y sigue arriba
+        self.assertIn("★", sin_color("\n".join(p.card(p._por_sid[self.S1], 60, 0, False, time.time()))))
+        nuevo = m.Panel(30)
+        nuevo.recolectar()
+        self.assertEqual(nuevo.visibles()[0]["sid"], self.S1)
+        p.pantalla(170, 40)
+        p.elegir(0)
+        self.teclear(p, "*")
+        self.assertEqual(p.fijadas, [])
+        self.assertEqual(p.visibles()[0]["sid"], self.S3)  # soltada: vuelve el orden de siempre
+
+    def test_las_fijadas_van_en_el_orden_en_que_se_fijaron(self):
+        p = self.poblar()
+        for sid in (self.S1, self.S3):
+            p.pantalla(170, 40)
+            p.elegir(next(i for i, it in enumerate(p.orden) if it["sid"] == sid))
+            self.teclear(p, "*")
+        self.assertEqual([it["sid"][0] for it in p.visibles()], ["1", "3", "2"])
+
+    def test_un_estado_ilegible_no_tumba_el_panel(self):
+        m.ESTADO.mkdir(parents=True, exist_ok=True)
+        (m.ESTADO / "panel.json").write_text("{no es json")
+        p = self.poblar()
+        self.assertEqual((p.fijadas, p.nombres, p.agrupar_por), ([], {}, ""))
+        (m.ESTADO / "panel.json").write_text(json.dumps({"fijadas": "x", "nombres": [1], "agrupar_por": 5, "plegados": 3}))
+        self.assertEqual((m.Panel(30).fijadas, m.Panel(30).nombres, m.Panel(30).agrupar_por), ([], {}, ""))
+
+    def ver(self, p, H=80):
+        return [sin_color(l) for l in p.pantalla(170, H)]
+
+    def titulos(self, lineas):
+        """Encabezados de grupo y tarjetas, en el orden en que se dibujan."""
+        out = []
+        for l in lineas:
+            out += re.findall(r"^([▾▸] .*?)\s*$", l) + re.findall(r"╭─ ★? ?(Arreglar login|Migrar base|Revisar PR) ", l)
+            out += re.findall(r"^(  … \d+ más.*?)\s*$", l)
+        return out
+
+    def test_d_rota_sin_agrupar_por_estado_por_carpeta_y_lo_elegido_persiste(self):
+        p = self.poblar()
+        vistos = [p.agrupar_por]
+        for _ in range(3):
+            m.entrada(p, "d")
+            vistos.append(p.agrupar_por)
+        self.assertEqual(vistos, ["", "estado", "directorio", ""])
+        m.entrada(p, "d")
+        self.assertEqual(json.loads((m.ESTADO / "panel.json").read_text())["agrupar_por"], "estado")
+        otro = m.Panel(30)
+        self.assertEqual(otro.agrupar_por, "estado")
+
+    def test_por_estado_cada_tarjeta_va_bajo_el_titulo_de_su_grupo_con_su_conteo(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        self.assertEqual(self.titulos(self.ver(p)), ["▾ te necesitan (1)", "Revisar PR", "▾ trabajando (1)", "Migrar base",
+                                                     "▾ esperan tu input (1)", "Arreglar login"])
+
+    def test_por_estado_la_tarjeta_cambia_de_grupo_cuando_cambia_de_estado(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        self.sesion(self.S2, [{"type": "ai-title", "aiTitle": "Migrar base"}, dueno(UUID_S), user("x", cwd="/w/api"), texto("listo", entry="sdk-cli")])
+        p.recolectar()
+        self.assertEqual(self.titulos(self.ver(p))[2:4], ["▾ esperan tu input (1)", "Arreglar login"])
+        self.assertEqual(self.titulos(self.ver(p))[-2:], ["▾ terminadas (1)", "Migrar base"])
+
+    def test_por_estado_el_orden_dentro_del_grupo_es_el_de_nacimiento_no_el_de_actividad(self):
+        for nombre, nace, edad_s in (("Vieja", 600, 100), ("Nueva", 300, 10)):  # la nueva escribió más hace poco
+            self.sesion(f"{nombre[0].lower()}0000000-0000-0000-0000-000000000000",
+                        [{"type": "ai-title", "aiTitle": nombre}, dueno(UUID_P), user("x", ts=hace(nace)), tool("t1", "Read", {"file_path": "/a"})], edad_s=edad_s)
+        p = m.Panel(30)
+        p.recolectar()
+        m.entrada(p, "d")
+        lineas = self.ver(p)
+        y = next(k for k, l in enumerate(lineas) if l.startswith("▾ trabajando (2)"))
+        fila = lineas[y + 1]
+        self.assertLess(fila.index(" Vieja "), fila.index(" Nueva "))
+
+    def test_por_carpeta_el_orden_es_estable_aunque_cambie_el_estado(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        m.entrada(p, "d")
+        antes = self.titulos(self.ver(p))
+        self.assertEqual(antes, ["▾ /w/api (1)", "Migrar base", "▾ /w/app (2)", "Arreglar login", "Revisar PR"])
+        self.sesion(self.S3, [{"type": "ai-title", "aiTitle": "Revisar PR"}, dueno(UUID_P), user("x", cwd="/w/app"), texto("ya")])
+        self.sesion(self.S1, [{"type": "ai-title", "aiTitle": "Arreglar login"}, dueno(UUID_P), user("x", cwd="/w/app"), tool("t2", "Read", {"file_path": "/a"})])
+        p.recolectar()
+        self.assertEqual(self.titulos(self.ver(p)), antes)
+
+    def test_cada_zona_de_click_cae_sobre_su_tarjeta_en_vista_agrupada(self):
+        p = self.poblar()
+        for modo in ("estado", "directorio"):
+            p.agrupar_por = modo
+            lineas = self.ver(p)
+            for x0, x1, y0, y1, i in p.rects:
+                titulo = m.titulo_de(p.orden[i])
+                self.assertIn(f" {titulo} ", lineas[y0 - 1][x0 - 1:x1], (modo, titulo))
+
+    def test_espacio_pliega_los_grupos_menos_el_de_la_tarjeta_elegida_y_vuelve_a_desplegar(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        self.ver(p)
+        p.elegir(next(i for i, it in enumerate(p.orden) if it["sid"] == self.S2))
+        m.entrada(p, " ")
+        self.assertEqual(self.titulos(self.ver(p)), ["▸ te necesitan (1)", "▾ trabajando (1)", "Migrar base", "▸ esperan tu input (1)"])
+        self.assertEqual(p.elegida()["sid"], self.S2)
+        self.assertEqual(sorted(json.loads((m.ESTADO / "panel.json").read_text())["plegados"]), ["estado:0", "estado:2"])
+        m.entrada(p, " ")
+        self.assertEqual(len([t for t in self.titulos(self.ver(p)) if t.startswith("▾")]), 3)
+
+    def test_un_click_en_el_titulo_pliega_o_despliega_ese_grupo(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        lineas = self.ver(p)
+        y = next(k for k, l in enumerate(lineas, 1) if l.startswith("▾ trabajando"))
+        m.entrada(p, f"\x1b[<0;3;{y}M")
+        self.assertEqual(p.plegados, {"estado:1"})
+        self.assertIn("▸ trabajando (1)", self.titulos(self.ver(p)))
+        m.entrada(p, f"\x1b[<0;3;{y}M")
+        self.assertEqual(p.plegados, set())
+
+    def terminadas(self, n):
+        for k in range(n):
+            self.sesion(f"{k + 4:08x}-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": f"Hecha {k}"}, user("x", entry="sdk-cli", cwd="/w/z"),
+                                                                       texto("ok", entry="sdk-cli")], edad_s=100 + k)
+        p = m.Panel(30)
+        p.recolectar()
+        m.entrada(p, "d")
+        return p
+
+    def test_las_terminadas_muestran_pocas_y_un_mas_que_se_abre_con_mas_y_se_cierra_con_menos(self):
+        p = self.terminadas(6)
+        lineas = self.ver(p, 120)
+        self.assertIn("▾ terminadas (6)", lineas)
+        self.assertEqual(len(re.findall(r"╭─ Hecha \d", "\n".join(lineas))), 4)
+        self.assertTrue(any(l.startswith("  … 2 más") for l in lineas))
+        m.entrada(p, "+")
+        lineas = self.ver(p, 120)
+        self.assertEqual(len(re.findall(r"╭─ Hecha \d", "\n".join(lineas))), 6)
+        self.assertFalse(any("… " in l and "más" in l for l in lineas))
+        m.entrada(p, "-")
+        self.assertTrue(any(l.startswith("  … 2 más") for l in self.ver(p, 120)))
+
+    def test_un_click_en_el_mas_muestra_todas(self):
+        p = self.terminadas(6)
+        y = next(k for k, l in enumerate(self.ver(p, 120), 1) if l.startswith("  … 2 más"))
+        m.entrada(p, f"\x1b[<0;4;{y}M")
+        self.assertEqual(len(re.findall(r"╭─ Hecha \d", "\n".join(self.ver(p, 120)))), 6)
+
+    def test_las_fijadas_forman_su_propio_grupo_arriba_al_agrupar(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        self.ver(p)
+        p.elegir(next(i for i, it in enumerate(p.orden) if it["sid"] == self.S1))
+        m.entrada(p, "*")
+        self.assertEqual(self.titulos(self.ver(p))[:2], ["▾ ★ fijadas (1)", "Arreglar login"])
+        self.assertNotIn("▾ esperan tu input (1)", self.titulos(self.ver(p)))
+
+    def test_navegar_en_vista_agrupada_baja_por_filas_sin_perder_la_seleccion(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        self.ver(p)
+        visto = []
+        for _ in range(3):
+            visto.append(p.orden[p.sel]["sid"][0])
+            m.entrada(p, "j")
+            self.ver(p)
+        self.assertEqual(visto, ["3", "2", "1"])
+        m.entrada(p, "\r")
+        self.assertEqual(p.detalle, self.S1)
+
+    def test_un_agrupado_con_poco_alto_sigue_mostrando_la_tarjeta_elegida(self):
+        p = self.poblar()
+        m.entrada(p, "d")
+        for _ in range(2):
+            m.entrada(p, "j")
+        self.assertIn("Arreglar login", "\n".join(sin_color(l) for l in p.pantalla(170, 22)))
+
+
+class EstadoDePRs(Base):
+    """Estado de los PR con `gh pr view` (gh falso en el PATH): opcional, con caché y como mucho cada 60 s por PR."""
+
+    RESPUESTAS = {
+        1: {"state": "OPEN", "reviewDecision": "", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]},
+        2: {"state": "OPEN", "reviewDecision": "", "statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": ""},
+                                                                         {"status": "COMPLETED", "conclusion": "SUCCESS"}]},
+        3: {"state": "MERGED", "reviewDecision": "APPROVED", "statusCheckRollup": []},
+        4: {"state": "OPEN", "reviewDecision": "REVIEW_REQUIRED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"},
+                                                                                       {"state": "SUCCESS"}]},
+        5: {"state": "OPEN", "reviewDecision": "APPROVED", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SKIPPED"}]},
+        6: {"state": "OPEN", "reviewDecision": "CHANGES_REQUESTED", "statusCheckRollup": []},
+        8: {"state": "CLOSED", "reviewDecision": "", "statusCheckRollup": []},
+        9: {"state": "OPEN", "reviewDecision": "", "statusCheckRollup": [{"state": "PENDING"}]},
+    }
+    ESPERADO = {1: "fallando", 2: "esperando CI", 3: "mergeado", 4: "listo para revisar", 5: "aprobado", 6: "cambios pedidos",
+                7: None, 8: "cerrado", 9: "esperando CI"}
+
+    def setUp(self):
+        super().setUp()
+        self.gh = self.tmp / "gh-datos"
+        self.gh.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(
+            '#!/bin/sh\necho "$@" >> "$GH_DATOS/llamadas.log"\nn=${3##*/}\n'
+            '[ -f "$GH_DATOS/$n.json" ] || { echo "no encontrado" >&2; exit 1; }\ncat "$GH_DATOS/$n.json"\n')
+        (self.bin / "gh").chmod(0o755)
+        for n, d in self.RESPUESTAS.items():
+            (self.gh / f"{n}.json").write_text(json.dumps(d))
+        for nombre, valor in (("PATH", f"{self.bin}:{os.environ['PATH']}"), ("GH_DATOS", str(self.gh))):
+            self.addCleanup(lambda k=nombre, v=os.environ.get(nombre): os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v))
+            os.environ[nombre] = valor
+        m.GH = "gh"
+        self.sesion("s1", [{"type": "ai-title", "aiTitle": "maker bot"}, user("x")] + [pr(n, hace(100 - n)) for n in range(1, 10)] + [tool("t1", "Read")])
+        self.p = m.Panel(30)
+        self.p.recolectar()
+        self.addCleanup(self.p.prs.cerrar)
+
+    def llamadas(self):
+        f = self.gh / "llamadas.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def estados(self):
+        return {n: self.p.prs.estado(f"https://github.com/acme/app/pull/{n}") for n in range(1, 10)}
+
+    def test_cada_pr_queda_en_su_estado_y_un_gh_que_falla_no_dice_nada(self):
+        self.p.prs.esperar(self.p.urls_pr())
+        self.assertEqual(self.estados(), self.ESPERADO)
+
+    def test_con_checks_fallando_y_corriendo_a_la_vez_manda_el_fallo(self):
+        d = {"state": "OPEN", "reviewDecision": "APPROVED",
+             "statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": ""}, {"status": "COMPLETED", "conclusion": "FAILURE"}]}
+        self.assertEqual(m.estado_pr(d), "fallando")
+        d["statusCheckRollup"] = [{"state": "PENDING"}, {"state": "ERROR"}]
+        self.assertEqual(m.estado_pr(d), "fallando")
+
+    def test_un_borrador_no_esta_listo_para_revisar_y_un_check_esperado_es_espera(self):
+        ok = [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
+        self.assertEqual(m.estado_pr({"state": "OPEN", "isDraft": True, "reviewDecision": "REVIEW_REQUIRED", "statusCheckRollup": ok}), "borrador")
+        self.assertEqual(m.estado_pr({"state": "OPEN", "isDraft": False, "reviewDecision": "REVIEW_REQUIRED", "statusCheckRollup": ok}),
+                         "listo para revisar")
+        self.assertEqual(m.estado_pr({"state": "OPEN", "isDraft": True, "statusCheckRollup": [{"conclusion": "FAILURE"}]}), "fallando")
+        self.assertEqual(m.estado_pr({"state": "MERGED", "isDraft": True, "statusCheckRollup": []}), "mergeado")
+        self.assertEqual(m.estado_pr({"state": "OPEN", "statusCheckRollup": [{"state": "EXPECTED"}]}), "esperando CI")
+        self.assertIn("borrador", m.PR_COLOR)
+
+    def test_pide_solo_los_campos_que_usa_y_con_la_url_entera(self):
+        self.p.prs.esperar(self.p.urls_pr())
+        self.assertIn("pr view https://github.com/acme/app/pull/4 --json state,statusCheckRollup,reviewDecision,isDraft", self.llamadas())
+
+    def test_no_repite_un_pr_antes_de_60_s_y_uno_cerrado_o_mergeado_nunca(self):
+        urls = self.p.urls_pr()
+        self.p.prs.esperar(urls)
+        self.p.prs.tick(urls)
+        self.assertEqual(len(self.llamadas()), 9)
+        for u in urls:
+            ts, est = self.p.prs.datos[u]
+            self.p.prs.datos[u] = (ts - 61, est)
+        self.p.prs.esperar(urls)
+        self.assertEqual(len(self.llamadas()), 9 + 9 - 2)  # el mergeado (3) y el cerrado (8) no se vuelven a pedir
+
+    def test_un_gh_que_falla_se_reintenta_a_los_60_s_y_conserva_lo_ultimo_que_supo(self):
+        urls = self.p.urls_pr()
+        self.p.prs.esperar(urls)
+        self.assertEqual(self.p.prs.estado("https://github.com/acme/app/pull/4"), "listo para revisar")
+        (self.gh / "4.json").unlink()
+        u = "https://github.com/acme/app/pull/4"
+        self.p.prs.datos[u] = (self.p.prs.datos[u][0] - 61, self.p.prs.datos[u][1])
+        self.p.prs.esperar(urls)
+        self.assertEqual(self.p.prs.estado(u), "listo para revisar")
+        self.assertEqual(sum(1 for l in self.llamadas() if "/pull/4 " in l), 2)
+
+    def test_la_vista_de_prs_pinta_cada_estado_y_abre_con_los_listos_para_revisar(self):
+        tty, m.TTY = m.TTY, True
+        self.addCleanup(setattr, m, "TTY", tty)
+        self.p.prs.esperar(self.p.urls_pr())
+        m.entrada(self.p, "p")
+        crudas = self.p.pantalla(200, 60)
+        lineas = [sin_color(l) for l in crudas]
+        self.assertTrue(any(l.startswith("LISTO PARA REVISAR (1)") for l in lineas), lineas)
+        filas = [l for l in lineas if re.search(r"#\d ", l)]
+        self.assertEqual(re.search(r"#(\d)", filas[0])[1], "4")  # el listo, primero
+        for n, estado in ((1, "fallando"), (2, "esperando CI"), (3, "mergeado"), (5, "aprobado"), (6, "cambios pedidos"), (8, "cerrado")):
+            fila = next(l for l in filas if f"#{n} " in l)
+            self.assertIn(estado, fila)
+            cruda = next(c_ for c_ in crudas if f"#{n} " in sin_color(c_))
+            self.assertIn(f"\x1b[{m.PR_COLOR[estado]}m", cruda, estado)
+        self.assertNotIn("None", "\n".join(lineas))
+
+    def test_la_tarjeta_dice_como_va_su_ultimo_pr(self):
+        self.p.prs.esperar(self.p.urls_pr())
+        linea = self.p.lineas_de(self.p.items[0], time.time())[2][4][0]
+        self.assertRegex(linea, r"#9 app · esperando CI$")
+
+    def test_sin_gh_nada_se_consulta_y_nada_se_muestra(self):
+        m.GH = "gh-que-no-existe-en-tests"
+        p = m.Panel(30)
+        p.recolectar()
+        p.prs.esperar(p.urls_pr())
+        self.assertEqual(self.llamadas(), [])
+        m.entrada(p, "p")
+        lineas = [sin_color(l) for l in p.pantalla(200, 60)]
+        self.assertFalse(any("LISTO PARA REVISAR" in l for l in lineas))
+        self.assertFalse(any(e in l for l in lineas for e in ("fallando", "esperando CI", "aprobado")))
+        self.assertEqual(len([l for l in lineas if re.search(r"#\d ", l)]), 9)
+
+    def test_una_url_rara_no_se_le_pasa_a_gh(self):
+        self.p.prs.tick(["--web", "http://x", "https://github.com/acme/app/pull/4"])
+        self.p.prs.esperar(["--web", "https://github.com/acme/app/pull/4"])
+        self.assertEqual([l.split()[2] for l in self.llamadas()], ["https://github.com/acme/app/pull/4"])
+
+    def test_la_captura_de_una_vez_espera_a_gh_y_cierra(self):
+        salida = io.StringIO()
+        cambios = [(m.Uso, "esperar", lambda u: None), (m.Memoria, "esperar", lambda mem: None), (m.Agentes, "esperar", lambda ag, c_: None),
+                   (m.sys, "stdout", salida)]
+        originales = [(obj, nombre, getattr(obj, nombre)) for obj, nombre, _ in cambios]
+        try:
+            for obj, nombre, valor in cambios:
+                setattr(obj, nombre, valor)
+            m.panel(["--una", "--sin-uso", "-g"])
+        finally:
+            for obj, nombre, valor in originales:
+                setattr(obj, nombre, valor)
+        self.assertEqual(len(self.llamadas()), 9)
+
+
+    def test_con_un_gh_lento_la_captura_de_una_vez_no_espera_mas_de_unos_segundos(self):
+        (self.bin / "gh").write_text('#!/bin/sh\necho "$@" >> "$GH_DATOS/llamadas.log"\nexec sleep 30\n')
+        salida = io.StringIO()
+        cambios = [(m.Uso, "esperar", lambda u: None), (m.Memoria, "esperar", lambda mem: None), (m.Agentes, "esperar", lambda ag, c_: None),
+                   (m.sys, "stdout", salida)]
+        originales = [(obj, nombre, getattr(obj, nombre)) for obj, nombre, _ in cambios]
+        t0 = time.monotonic()
+        try:
+            for obj, nombre, valor in cambios:
+                setattr(obj, nombre, valor)
+            m.panel(["--una", "--sin-uso", "-g"])
+        finally:
+            for obj, nombre, valor in originales:
+                setattr(obj, nombre, valor)
+        self.assertLess(time.monotonic() - t0, 8)
+        self.assertGreaterEqual(len(self.llamadas()), 1)
+        self.assertIn("maker bot", sin_color(salida.getvalue()))  # la captura salió igual, sin estado de PR
 
 
 if __name__ == "__main__":

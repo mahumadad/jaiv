@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1368" height="790" viewBox="0 0 1368 790" font-family="Menlo, 'DejaVu Sans Mono', Consolas, 'Liberation Mono', monospace" font-size="14">
-<rect width="1368" height="790" rx="8" fill="#0d1117"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1368" height="808" viewBox="0 0 1368 808" font-family="Menlo, 'DejaVu Sans Mono', Consolas, 'Liberation Mono', monospace" font-size="14">
+<rect width="1368" height="808" rx="8" fill="#0d1117"/>
 <circle cx="18" cy="16" r="5.5" fill="#ff5f57"/>
 <circle cx="36" cy="16" r="5.5" fill="#febc2e"/>
 <circle cx="54" cy="16" r="5.5" fill="#28c840"/>
@@ -44,5 +44,6 @@
 <text x="62.4" y="719" fill="#c9d1d9">}</text>
 <text x="28.8 37.2 45.6 54.0 62.4 70.8 222.0 238.8 247.2 255.6 264.0 272.4 280.8 289.2 297.6 306.0 314.4 322.8 331.2 339.6 348.0 356.4 364.8 373.2" y="737" fill="#c9d1d9">avisos✓terminal-notifier</text>
 <text x="28.8 37.2 45.6 54.0 62.4 70.8 79.2 222.0 238.8 247.2 255.6 264.0 272.4" y="755" fill="#c9d1d9">memoria✓macOS</text>
-<text x="28.8 37.2 45.6 54.0 62.4 70.8 79.2 87.6 96.0 104.4 112.8 121.2 222.0 238.8 247.2 255.6 264.0 272.4 280.8" y="773" fill="#c9d1d9">portapapeles✓pbcopy</text>
+<text x="28.8 37.2 54.0 62.4 70.8 79.2 87.6 96.0 104.4 121.2 129.6 146.4 154.8 163.2 222.0 230.4 247.2 255.6 264.0 272.4 280.8 297.6 306.0 314.4 331.2 339.6 356.4 364.8 373.2 381.6 390.0 406.8 415.2 423.6 440.4 448.8 457.2 465.6 474.0 482.4" y="773" fill="#c9d1d9">gh(estadodePR)noestá:losPRsalensinestado</text>
+<text x="28.8 37.2 45.6 54.0 62.4 70.8 79.2 87.6 96.0 104.4 112.8 121.2 222.0 238.8 247.2 255.6 264.0 272.4 280.8" y="791" fill="#c9d1d9">portapapeles✓pbcopy</text>
 </svg>

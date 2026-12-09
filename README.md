@@ -41,6 +41,20 @@ limits, with reset time), who orchestrates whom across accounts, and memory use 
 
 ![Accounts](docs/screenshots/accounts.png)
 
+**Orchestration metrics.** The header and each family title show tokens (input, cache and output, counted once per
+response), the share spent by the orchestrator against its workers (amber above 60 %), cost and PRs. Under a family title:
+tool failure rate, share of worker turns that came back with `pregunta` or `bloqueado`, replies per worker and API
+errors. A card shows how long it has been waiting for you ("esperando 3m"), and the terminal tab title says
+"N te esperan" while something needs you. Usage limits show a pace and "100 % en ~4h40", with a warning when that comes
+before the reset (it uses the readings jAIv already keeps in `uso.tsv`). The context window is learned from automatic
+compactions (`ventanas.json`) instead of a fixed table, and cards past half of it say how many turns are left.
+
+**Order and groups.** `d` groups cards by state or by folder (inside a group nothing moves unless its state changes,
+and only in the state grouping that moves it to another group), `Space` folds every group but the selected one (or
+click a title), `+` / `-` show all or a few finished cards, `*` pins a card on top and `e` renames it (only inside
+jAIv). These choices are saved in `~/.local/state/jaiv/panel.json`. Search takes prefixes: `a:` account, `s:` state (or
+its group), `n:` name, `o:` origin (folder, branch, kind), e.g. `a:work s:input o:api`.
+
 **More.** PRs opened by your agents (`p`), an activity feed (`t`), a history of alerts (`n`), desktop notifications
 when something needs you, search and filters, and `jaiv arbol`, the orchestrator → worker → subagent tree for the last
 hours (`jaiv arbol -w` keeps it live).
@@ -192,7 +206,9 @@ With Python older than 3.11 there is no `tomllib`: use `~/.config/jaiv/config.js
 | `t` | cycle through all views |
 | `g` `z` `s` | families · compact cards · split with an activity feed |
 | `o` `f` `/` | sort · filter · search |
-| `+` `-` | in lanes: zoom (30 min, 2 h, 8 h) |
+| `+` `-` | in lanes: zoom (30 min, 2 h, 8 h); in grouped cards: all or a few finished cards |
+| `d` `Space` | group by state ↔ by folder ↔ none · fold groups |
+| `*` `e` | pin a card on top · rename it locally |
 | `u` | open the agent of the latest alert |
 | `r` `x` `c` | reply to a worker · stop a worker · copy the session id |
 | in the detail | `Tab` `v` `l` next tab, `h` previous, `1`–`6` pick one, `↑ ↓` scroll |
@@ -267,7 +283,7 @@ How a session is assigned to an account, in order: the `session-owner` line in i
 
 ## Privacy
 
-jAIv only reads local files and opens no network connection of its own. The only exception is the ssh you configure under `[[maquina]]` (see "Remote machines"); without it nothing is contacted.
+jAIv only reads local files and opens no network connection of its own. The exceptions are the ssh you configure under `[[maquina]]` (see "Remote machines") and, if `gh` is installed, `gh pr view` for the PRs your agents opened (at most once a minute per PR, never for merged or closed ones; without `gh` nothing is asked); without them nothing is contacted.
 
 - It reads each account's `projects/*/*.jsonl` transcripts (and their subagents), `sessions/*.json`, and
   `runs/` if you have a launcher. It lists processes with `ps` to know which sessions are alive and how much memory
@@ -279,7 +295,8 @@ jAIv only reads local files and opens no network connection of its own. The only
   call is made by Claude Code, not by jAIv, and it is the only thing that leaves your machine. Turn it off with
   `--sin-uso` or `activo = false` under `[uso]`. It also runs `claude agents --json` for each account (local, see
   above); that one is not turned off by `--sin-uso`.
-- It writes only to `~/.local/state/jaiv` (last usage reading, usage history, account history, a first-run marker)
+- It writes only to `~/.local/state/jaiv` (last usage reading, usage history, account history, observed context windows,
+  your pins, names, groups and folded groups in `panel.json`, a first-run marker)
   and, if you say yes, `~/.config/jaiv/config.toml`. If you activate `jaiv hook`, that command also appends to
   `~/.local/state/jaiv/eventos.jsonl`, which grows without limit (about 100 bytes per event; delete it whenever you
   like; the panel reads only its last 64 KB).

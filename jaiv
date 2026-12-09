@@ -6,6 +6,7 @@
                                 proceso vivo; uso del plan por cuenta; avisa lo que pide atención
   jaiv --una [-g] [-z] [-a]     una captura sin interacción (-g familias, -z compacto, -a cuentas)
   jaiv --sin-uso                no lanza /usage: muestra solo la lectura guardada si es reciente
+                                (el estado de los PR se pide con gh si está en el PATH; sin gh no se muestra)
   jaiv --json                   el estado de esta máquina en JSON (lo lee otro jAIv por ssh); no lanza /usage
   jaiv responder <id> <texto>   lo que hace la tecla r sobre un worker, sin preguntar (para otro jAIv por ssh)
   jaiv detener <id>             lo que hace la tecla x sobre un worker, sin preguntar (para otro jAIv por ssh)
@@ -742,6 +743,12 @@ def titulo_ventana():
     return f"jAIv-{os.getpid()}"  # único: otra ventana en ~/.local/share/jaiv no se confunde (ASCII: va en un comando)
 
 
+def titulo_pestana(n):
+    """«3 te esperan · jAIv-<pid>»: los asuntos de «Te necesitan». Sin ninguno queda el título único de siempre,
+    del que depende el click en una notificación."""
+    return (f"{n} te {'espera' if n == 1 else 'esperan'} · " if n else "") + titulo_ventana()
+
+
 def ruta_saltar():
     return SALTAR.with_name(f"{SALTAR.name}-{os.getpid()}")  # con dos jAIv abiertos, cada uno atiende el suyo
 
@@ -823,6 +830,14 @@ ESPERA_LARGA = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else)\s)\s*(?:watch|sleep
 SONDEO_S = 60        # un comando que declara más de esto, o que tardó más, repetido sin errores es un sondeo
 ERROR_ATENCION_S = 900  # un turno que terminó en error de API pide atención este rato
 ESPERA_MAX_S = 1200  # 2× el tiempo máximo de Bash: más allá, ni una espera explica el silencio
+GRUPO_TITULO = {0: "te necesitan", 1: "trabajando", 2: "esperan tu input", 3: "terminadas", 4: "quietas"}
+TERMINADAS_VISIBLES = 4  # agrupado por estado, las terminadas muestran estas y un «… N más»
+AGRUPADOS = ("", "estado", "directorio")  # tecla d: sin agrupar → por estado → por carpeta
+TOKENS_PRESUPUESTO_S = 0.2  # tiempo por cuadro para leer transcripts de las últimas 24 h al abrir la vista cuentas
+LLENA_MAX_TURNOS = 30  # más lejos que esto, decir «se llena en ~N turnos» es ruido
+ORQ_AMBAR = 60       # % de los tokens de una familia que, gastado por su orquestador, se marca ámbar
+ESPERA_HUMANA_MAX_S = 2 * 3600  # una espera humana más larga que esto (la noche, un fin de semana) no se acumula
+TOK_FRANJA_S = 300   # los tokens se guardan por franjas de 5 min: alcanza para sumar «las últimas 24 h»
 MODOS_QUE_PREGUNTAN = ("default", "acceptEdits", "plan")  # en bypass nunca hay diálogo de permiso
 # entradas "user" que no son un pedido escrito pero ponen al modelo a trabajar
 DESPIERTAN = ("<task-notification>", "<command-message>", "<bash-input>", "<ci-monitor-event>", "<system-reminder>")
@@ -869,6 +884,40 @@ def sparkline(tiempos, ahora, minutos=10):
     return "".join(" " if n == 0 else BLOQUES[min(7, (n * 8 - 1) // top)] for n in cubos)
 
 
+_ventanas = {}  # ruta de ventanas.json → (cuándo se leyó, datos): se relee cada 5 s por si otro jAIv aprendió algo
+
+
+def ventanas_vistas():
+    """modelo → el mayor contexto en que se disparó una compactación automática (ESTADO/ventanas.json): la ventana real
+    que el modelo mostró, en vez de la tabla fija."""
+    ruta, ahora = ESTADO / "ventanas.json", time.time()
+    leida = _ventanas.get(ruta)
+    if leida is None or ahora - leida[0] > 5:
+        try:
+            crudo = json.loads(ruta.read_text())
+        except (OSError, ValueError):
+            crudo = {}
+        datos = {k: v for k, v in crudo.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0} if isinstance(crudo, dict) else {}
+        leida = _ventanas[ruta] = (ahora, datos)
+    return leida[1]
+
+
+def anota_ventana(modelo, pre):
+    """Una compactación automática con `pre` tokens: si es más de lo visto de ese modelo, lo guarda."""
+    datos = ventanas_vistas()
+    if modelo == "?" or datos.get(modelo, 0) >= pre:
+        return
+    datos = {**datos, modelo: pre}
+    _ventanas[ESTADO / "ventanas.json"] = (time.time(), datos)
+    try:
+        ESTADO.mkdir(parents=True, exist_ok=True)
+        nuevo = ESTADO / f"ventanas.json.{os.getpid()}"
+        nuevo.write_text(json.dumps(datos))
+        os.replace(nuevo, ESTADO / "ventanas.json")
+    except OSError:
+        pass  # sin dónde escribir se pierde lo aprendido, no el panel
+
+
 class Seguidor:
     """Lee un transcript de forma incremental (solo lo nuevo en cada vuelta) y deduce su fase."""
 
@@ -882,7 +931,14 @@ class Seguidor:
         self.pend_cmd = {}    # tool_use_id → comando de Bash pendiente
         self.fase = "vacía"   # vacía | pensando | herramienta | fin | interrumpida | api_error | error_final
         self.mtime = 0.0
-        self.ctx, self.out, self.compactaciones, self._msg = 0, 0, 0, None
+        self.ctx, self.out, self.compactaciones = 0, 0, 0
+        self.tok = {"in": 0, "cr": 0, "cc": 0, "out": 0}     # tokens de la sesión entera (message.usage): entrada, caché leída, caché escrita, salida
+        self._uuids = set()                                  # hash de los uuid ya leídos: una entrada repetida no cuenta dos veces
+        self._tok_msg = (None, (0, 0, 0, 0))                 # id de la respuesta en curso y lo ya contado de ella
+        self.tok_franja = collections.Counter()              # franja de TOK_FRANJA_S → tokens
+        self.api_reintentos, self.api_fallos = 0, 0          # system.api_error (se reintenta) y assistant.isApiErrorMessage (el turno murió)
+        self.ctx_fin = collections.deque(maxlen=6)           # el contexto al final de cada turno: de ahí sale cuánto crece por turno
+        self.t_fin, self.espera_humana, self.n_esperas = 0.0, 0.0, 0  # fin del último turno; segundos acumulados esperando un pedido tuyo
         self.modo, self.effort, self.costo, self.inicio = "", "", None, 0.0
         self.nacio = 0.0  # la primera hora del transcript; inicio puede cambiar con cost-state y esto no
         self.mas, self.menos, self.prs = 0, 0, []
@@ -943,6 +999,11 @@ class Seguidor:
         return [(n["ts"], n["tipo"], n["texto"]) for n in self.nodos]
 
     def _entrada(self, e, mapa):
+        uid = e.get("uuid")
+        if isinstance(uid, str):  # al retomar una sesión Claude Code vuelve a escribir su historia con los mismos uuid
+            if hash(uid) in self._uuids:
+                return
+            self._uuids.add(hash(uid))
         t = e.get("type")
         ts = ts_epoch(e.get("timestamp"))
         if ts and not self.inicio:
@@ -970,13 +1031,18 @@ class Seguidor:
         elif t == "system":
             sub = e.get("subtype")
             if sub == "api_error":
+                self.api_reintentos += 1
                 self.fase = "api_error"
                 self._nodo(ts, "!", "error de API")
             elif sub == "compact_boundary":
                 self.compactaciones += 1
+                self.ctx_fin.clear()  # el contexto vuelve a empezar: el ritmo de antes ya no sirve
+                meta = e.get("compactMetadata") if isinstance(e.get("compactMetadata"), dict) else {}
+                if meta.get("trigger") == "auto" and isinstance(meta.get("preTokens"), int):
+                    anota_ventana(self.modelo, meta["preTokens"])
                 self._nodo(ts, "~", "compactó el contexto")
             elif sub == "turn_duration" and not self.pendientes and self.fase not in ("vacía", "error_final"):
-                self.fase = "fin"
+                self._cierra_turno(ts)
         elif t == "attachment":  # a mitad de turno el fin de una tarea no llega como "user", sino por aquí
             self._terminadas((e.get("attachment") or {}).get("prompt"))
         elif t == "queue-operation":
@@ -1024,19 +1090,23 @@ class Seguidor:
             if not txt:
                 if self.fase in ("fin", "interrumpida", "error_final") and not e.get("isMeta") \
                         and texto_crudo(content).lstrip().startswith(DESPIERTAN):
-                    self.fase, self.t_turno = "pensando", ts or time.time()
+                    self.fase, self.t_turno, self.t_fin = "pensando", ts or time.time(), 0.0  # se despertó solo: nadie lo hizo esperar
                 return
             if e.get("isMeta") or txt.startswith("[structured-output-enforce]"):
-                self.fase = "pensando"  # recordatorio interno: el modelo sigue, pero no es un pedido tuyo
+                self.fase, self.t_fin = "pensando", 0.0  # recordatorio interno: el modelo sigue, pero no es un pedido tuyo
                 return
             self.pendientes.clear()
             self.pend_cmd.clear()
             self.pend_info.clear()
             self.pregunta = self.texto_entero = ""
             if txt.startswith("[Request interrupted"):
-                self.fase = "interrumpida"
+                self.fase, self.t_fin = "interrumpida", 0.0
                 self._nodo(ts, "⏹", "interrumpida")
                 return
+            if self.t_fin and ts and 0 < ts - self.t_fin <= ESPERA_HUMANA_MAX_S:
+                self.espera_humana += ts - self.t_fin
+                self.n_esperas += 1
+            self.t_fin = 0.0
             self.input = self.input or corto(txt, 300)
             self.primer = self.primer or txt[:2000]
             self.prompts.append((ts or self.mtime, txt[:8000]))
@@ -1051,9 +1121,17 @@ class Seguidor:
         u = msg.get("usage") or {}
         if u:
             self.ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
-            if msg.get("id") != self._msg:  # una respuesta llega en varias entradas con el mismo id
-                self.out += u.get("output_tokens") or 0
-                self._msg = msg.get("id")
+            # una respuesta llega en varias entradas con el mismo id y su usage crece: se cuenta lo que sube, no cada entrada
+            nuevo = tuple(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+            mid, visto = self._tok_msg
+            visto = visto if mid and mid == msg.get("id") else (0, 0, 0, 0)
+            sube = tuple(max(0, n - v) for n, v in zip(nuevo, visto))
+            self._tok_msg = (msg.get("id"), tuple(max(n, v) for n, v in zip(nuevo, visto)))
+            for k, d in zip(self.tok, sube):
+                self.tok[k] += d
+            self.out = self.tok["out"]
+            if ts and any(sube):
+                self.tok_franja[int(ts // TOK_FRANJA_S)] += sum(sube)
         cierre = False
         for b in content if isinstance(content, list) else ():
             if b.get("type") == "text" and (b.get("text") or "").strip() not in ("", RUIDO):
@@ -1109,6 +1187,7 @@ class Seguidor:
                 paso["declara"] = paso["comando"] and isinstance(maximo, (int, float)) and maximo > SONDEO_S * 1000
         stop = msg.get("stop_reason")
         if e.get("isApiErrorMessage"):  # el turno murió: lo que estuviera pendiente ya no llega
+            self.api_fallos += 1
             self.pendientes.clear()
             self.pend_cmd.clear()
             self.pend_info.clear()
@@ -1116,7 +1195,7 @@ class Seguidor:
         elif self.pendientes:
             self.fase = "herramienta"
         elif cierre or stop in ("end_turn", "stop_sequence", "max_tokens", "refusal"):
-            self.fase = "fin"
+            self._cierra_turno(ts)
         elif self.fase in ("vacía", "api_error", "error_final", "interrumpida", "fin"):
             self.fase = "pensando"
 
@@ -1140,6 +1219,20 @@ class Seguidor:
         # el que está en curso todavía no tiene duración: se juzga por los anteriores
         return any(sondea) and all(s or n["fin"] is None for s, n in zip(sondea, racha))
 
+    def _cierra_turno(self, ts):
+        self.fase, self.t_fin = "fin", ts or self.t_fin
+        if self.ctx and (not self.ctx_fin or self.ctx_fin[-1] != self.ctx):  # el fin llega dos veces (respuesta y turn_duration)
+            self.ctx_fin.append(self.ctx)
+
+    @property
+    def ritmo_ctx(self):
+        """(tokens que crece el contexto por turno, turnos hasta llenar la ventana) según los últimos turnos; None sin dos."""
+        subidas = [b - a for a, b in zip(self.ctx_fin, list(self.ctx_fin)[1:]) if b > a]
+        if not subidas:
+            return None
+        por_turno = sum(subidas) / len(subidas)
+        return por_turno, max(0.0, (self.ventana_ctx - self.ctx) / por_turno)
+
     def _terminadas(self, content):
         for bg in re.findall(r"<task-id>(\w+)</task-id>", texto_crudo(content)):
             self.bg.pop(bg, None)
@@ -1150,8 +1243,15 @@ class Seguidor:
             return 0
         return sum(1 for t in self.bg.values() if ahora - t < BG_MAX_S)
 
+    def tokens_desde(self, desde):
+        """Tokens de la sesión (los cuatro tipos) desde el instante `desde`, a franjas de TOK_FRANJA_S."""
+        return sum(n for franja, n in self.tok_franja.items() if (franja + 1) * TOK_FRANJA_S > desde)
+
     @property
     def ventana_ctx(self):
+        visto = ventanas_vistas().get(self.modelo)
+        if visto and self.ctx <= visto:  # con más contexto que eso, lo visto era de otra ventana
+            return visto
         return 200_000 if any(m in self.modelo for m in VENTANA_200K) else 1_000_000
 
     @property
@@ -1317,6 +1417,8 @@ def titulo_local(it):
     """Nombre legible: ai-title; si no, la descripción del subagente; si no, el primer pedido sin prefijos de brief; y solo
     sin nada de eso el name del agent view (autogenerado: <carpeta>-<2 hex>)."""
     s = it["s"]
+    if it.get("alias"):  # el nombre que le pusiste solo en jAIv
+        return it["alias"]
     if s.titulo:
         return s.titulo
     if it.get("desc"):
@@ -1347,6 +1449,26 @@ def segundos_hasta(reset, ahora):
     return None
 
 
+def reinicio_epoch(reset, ts):
+    """Cuándo es el reinicio que /usage dijo en el instante ts («Dec 9 10:59pm», «Dec 9 11pm» o solo «6pm»), o None."""
+    anio = time.localtime(ts).tm_year
+    for fmt in ("%b %d %I:%M%p %Y", "%b %d %I%p %Y"):
+        try:
+            t = time.mktime(time.strptime(f"{reset} {anio}", fmt))
+        except ValueError:
+            continue
+        return t if t >= ts - 86400 else time.mktime(time.strptime(f"{reset} {anio + 1}", fmt))
+    for fmt in ("%I:%M%p", "%I%p"):
+        try:
+            h = time.strptime(reset, fmt)
+        except ValueError:
+            continue
+        d = time.localtime(ts)
+        t = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, h.tm_hour, h.tm_min, 0, 0, 0, -1))
+        return t if t >= ts else t + 86400
+    return None
+
+
 def marca_cuenta(x):
     return c("7;" + x["color"], f" {x['letra']} ")
 
@@ -1371,6 +1493,26 @@ def tarjeta(w, h, color, titulo, marca, lineas, seleccionada, parpadeo, derecha=
         filas.append(c(borde, "│") + " " * (iw + 2) + c(borde, "│"))
     filas.append(c(borde, "╰" + "─" * (w - 2) + "╯"))
     return filas
+
+
+GRUPO_NOMBRE = {0: "atención", 1: "trabajando", 2: "tu input", 3: "terminado", 4: "quieto"}
+PREFIJO_BUSQUEDA = re.compile(r"(?:^|(?<=\s))([asno]):(\S+)", re.I)
+
+
+def busqueda_con_prefijos(q):
+    """«a:cuenta s:estado n:nombre o:origen texto» → ({prefijo: valor}, texto suelto). Un prefijo repetido deja el último."""
+    prefijos = {m_[1].lower(): m_[2].lower() for m_ in PREFIJO_BUSQUEDA.finditer(q)}
+    return prefijos, " ".join(PREFIJO_BUSQUEDA.sub("", q).split()).lower() if prefijos else q.lower()
+
+
+def coincide(it, prefijos, resto):
+    """a: cuenta · s: estado (o el nombre de su grupo) · n: nombre (o id) · o: origen (carpeta, rama, tipo); el resto, como siempre."""
+    s = it["s"]
+    campos = {"a": it["cuenta"], "s": f"{it['est']} {GRUPO_NOMBRE.get(it['grupo'], '')}", "n": f"{titulo_de(it)} {it['sid']}",
+              "o": f"{s.cwd} {s.rama} {it['tipo']}"}
+    if any(v not in campos[k].lower() for k, v in prefijos.items()):
+        return False
+    return not resto or resto in " ".join((it["sid"], s.titulo, s.cwd, s.rama, it["tipo"], it["desc"], s.input, it.get("alias", ""))).lower()
 
 
 FILTROS = [
@@ -1402,9 +1544,13 @@ AYUDA = [("↑ ↓ ← → h j k", "mover la selección (la rueda también)"),
          ("m l p n a", "mapa · carriles · PRs · avisos · cuentas y memoria"),
          ("t", "rotar todas las vistas"),
          ("u", "abrir el agente del último aviso (en avisos: flechas y Enter)"),
-         ("+ -", "en carriles: acercar o alejar (30 min, 2 h, 8 h)"),
+         ("+ -", "en carriles: acercar o alejar (30 min, 2 h, 8 h); agrupadas: todas las terminadas o pocas"),
+         ("d Espacio", "agrupar por estado ↔ por carpeta ↔ sin agrupar · plegar los grupos menos el elegido (o click en el título)"),
          ("g z s", "familias (en orden de lanzamiento, no de estado) · compacto · dividir con actividad"),
          ("o f /", "orden · filtro · buscar"),
+         ("a: s: n: o:", "en la búsqueda (/): a: cuenta · s: estado (o su grupo)"),
+         ("", "n: nombre (o el que le pusiste) · o: origen (carpeta, rama, tipo)"),
+         ("* e", "fijar arriba o soltar · renombrar la tarjeta elegida (solo en jAIv)"),
          ("r x c", "responder o detener un worker · copiar el id"),
          ("en el detalle", "Tab v l → pestaña siguiente · h ← anterior · 1-6 pestaña"),
          ("", "↑ ↓ j k desplazar · Enter Esc volver"),
@@ -1419,6 +1565,8 @@ USO_MAX_S = 60     # un /usage que tarda más se mata; se reintenta en el ciclo 
 USO_VIEJO_S = 600  # sobre esto, el porcentaje muestra su edad
 ESTADO = HOME / ".local/state/jaiv"  # lo único que jAIv escribe: uso.json (última lectura) y uso.tsv (historia)
 USO_HISTORIA_MAX_B = 1_000_000  # uso.tsv pasa a uso.tsv.1 al llegar a este tamaño
+RITMO_S = 6 * 3600    # la proyección usa el ritmo de las últimas 6 h de la ventana del límite
+RITMO_MIN_S = 900     # con lecturas más juntas que esto, un punto de diferencia daría un ritmo absurdo
 USO_RE = re.compile(r"^Current ([^:]+): (\d+)% used(?: · resets (.+?))?(?: \([^)]*\))?$")
 
 
@@ -1428,6 +1576,7 @@ class Uso:
     def __init__(self, conf=None):
         self.datos, self.procs, self.ultimo, self.gastado = {}, {}, 0.0, 0.0  # gastado: lo que llevan los escalones del ciclo
         self.cola, self.fallos = [], collections.Counter()  # refrescos pendientes; lecturas sin datos seguidas
+        self._hist = (None, {})  # (tamaño y fecha de uso.tsv, (etiqueta, límite) → [(ts, %)]): se relee solo si el archivo cambió
         self.cuentas, self.comandos, self.carpetas, self.activo, self._activo_conf, self.cada = [], {}, {}, True, None, USO_CADA_S
         self.configurar(conf or setup())
 
@@ -1505,8 +1654,7 @@ class Uso:
             nuevo.write_text(json.dumps(self._migrado() | {self.carpetas[cuenta]: leido}, ensure_ascii=False))
             os.replace(nuevo, ESTADO / "uso.json")
             hora = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(leido["ts"]))
-            d = next(x["dir"] for x in self.cuentas if x["nombre"] == cuenta)
-            etiqueta = nombre_auto(d) if d.parent == HOME else str(d)  # de la carpeta: un alias no parte la historia
+            etiqueta = self._etiqueta(cuenta)
             historia = ESTADO / "uso.tsv"
             if historia.exists() and historia.stat().st_size > USO_HISTORIA_MAX_B:
                 os.replace(historia, ESTADO / "uso.tsv.1")
@@ -1514,6 +1662,68 @@ class Uso:
                 fh.write("".join(f"{hora}\t{etiqueta}\t{n}\t{pct}\t{reset}\n" for n, pct, reset in leido["limites"]))
         except OSError:
             pass  # sin dónde escribir se pierde la historia, no el panel
+
+    def _etiqueta(self, cuenta):
+        """Cómo se llama la cuenta en uso.tsv: sale de la carpeta, así un alias no parte la historia."""
+        d = next(x["dir"] for x in self.cuentas if x["nombre"] == cuenta)
+        return nombre_auto(d) if d.parent == HOME else str(d)
+
+    def _historia(self):
+        try:
+            st = (ESTADO / "uso.tsv").stat()
+            firma = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return {}
+        if self._hist[0] != firma:
+            puntos = collections.defaultdict(list)
+            try:
+                filas = (ESTADO / "uso.tsv").read_text().splitlines()
+            except OSError:
+                filas = []
+            for ln in filas:
+                hora, _, resto = ln.partition("\t")
+                campos = resto.split("\t")
+                if len(campos) >= 3 and campos[2].isdigit() and ts_epoch(hora):
+                    puntos[campos[0], campos[1]].append((ts_epoch(hora), int(campos[2]), campos[3] if len(campos) > 3 else ""))
+            self._hist = (firma, puntos)
+        return self._hist[1]
+
+    def proyeccion(self, cuenta, limite, ahora=None):
+        """(% por hora, segundos hasta el 100 %) con las lecturas de la ventana actual del límite; None si no hay
+        dos lecturas separadas que suban. Un porcentaje que baja es el reinicio del límite: lo anterior no cuenta."""
+        ahora = ahora or time.time()
+        try:
+            puntos = self._historia().get((self._etiqueta(cuenta), limite), [])
+        except StopIteration:  # una cuenta que ya no está en la config
+            return None
+        ventana = []
+        for ts, pct, reset in reversed(puntos):
+            if ventana and pct > ventana[-1][1]:
+                break
+            # con el panel cerrado el reinicio puede pasar sin que se vea bajar el %: cambió el reinicio que se anunciaba
+            # (más de una hora de diferencia: «8:59am» y «9am» son el mismo)
+            nuevo, este = reinicio_epoch(ventana[-1][2], ventana[-1][0]) if ventana else None, reinicio_epoch(reset, ts)
+            if nuevo is not None and este is not None and abs(nuevo - este) > 3600:
+                break
+            ventana.append((ts, pct, reset))
+        ventana = [x[:2] for x in reversed(ventana) if x[0] >= ahora - RITMO_S]
+        if len(ventana) < 2:
+            return None
+        (t0, p0), (t1, p1) = ventana[0], ventana[-1]
+        if t1 - t0 < RITMO_MIN_S or p1 <= p0 or p1 >= 100:
+            return None
+        ritmo = (p1 - p0) / (t1 - t0) * 3600
+        return ritmo, max(0.0, (100 - p1) / ritmo * 3600 - (ahora - t1))
+
+    def ritmo_txt(self, cuenta, limite, reset, ahora):
+        """(«+6 %/h», «100 % en ~4h40», llega antes del reinicio, «en 9h30») o None."""
+        proy = self.proyeccion(cuenta, limite, ahora)
+        if not proy:
+            return None
+        ritmo, falta = proy
+        hasta_reset = segundos_hasta(reset, ahora) if reset else None
+        return (f"+{round(ritmo, 1):g} %/h", f"100 % en ~{dur(falta)}", hasta_reset is not None and falta < hasta_reset,
+                f"en {dur(hasta_reset)}" if hasta_reset is not None else "")
 
     def tick(self):
         ahora = time.time()
@@ -1607,6 +1817,15 @@ class Uso:
         return ev
 
 
+GH = "gh"            # el estado de los PR se consulta solo si hay gh
+PR_CADA_S = 60       # un PR se consulta a lo más cada tanto
+PR_MAX_S = 20        # un gh que tarda más se corta
+PR_UNA_MAX_S = 3     # la captura de una vez no espera a gh más que esto en total (el panel en vivo sigue en segundo plano)
+PR_EN_PARALELO = 3
+PR_FALLA = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR")
+PR_ESPERA = ("IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED", "EXPECTED")
+PR_COLOR = {"fallando": "1;31", "esperando CI": "33", "cambios pedidos": "31", "listo para revisar": "1;36",
+            "aprobado": "1;32", "borrador": "90", "mergeado": "35", "cerrado": "90"}
 MEM_CADA_S = 10
 MEM_SWAP_MAX = 8  # GB: mismo umbral que mem-gate, desde aquí cuenta como crítica
 MEMINFO = Path("/proc/meminfo")  # Linux
@@ -1615,6 +1834,87 @@ CLAUDE_ARGS = re.compile(r"^(?:/[^ ]*(?: [^ /-][^ ]*)*/)?claude(?: |$)")  # el e
 SID_ARGS = re.compile(r"--(?:session-id|resume) ([0-9a-f-]{36})")
 FLAG_SESION = re.compile(r"--(?:session-id|resume) (\S+)")
 SOLO_FLAGS = re.compile(r"(?: --[a-z-]+(?: [^ -]\S*)?)*\s*$")
+
+
+def estado_pr(d):
+    """`gh pr view --json state,statusCheckRollup,reviewDecision` → fallando · esperando CI · borrador · cambios pedidos ·
+    aprobado · listo para revisar · mergeado · cerrado."""
+    if d.get("state") in ("MERGED", "CLOSED"):
+        return "mergeado" if d["state"] == "MERGED" else "cerrado"
+    rollup = d.get("statusCheckRollup") if isinstance(d.get("statusCheckRollup"), list) else []
+    # un CheckRun trae conclusion (o status si sigue corriendo); un StatusContext, state
+    estados = [str(x.get("conclusion") or x.get("state") or x.get("status") or "").upper() for x in rollup if isinstance(x, dict)]
+    if any(e in PR_FALLA for e in estados):
+        return "fallando"
+    if any(e in PR_ESPERA for e in estados):
+        return "esperando CI"
+    if d.get("isDraft") is True:
+        return "borrador"
+    return {"CHANGES_REQUESTED": "cambios pedidos", "APPROVED": "aprobado"}.get(d.get("reviewDecision"), "listo para revisar")
+
+
+class EstadoPR:
+    """Estado de los PR con `gh pr view`, en segundo plano. Sin gh en el PATH no hace nada."""
+
+    def __init__(self):
+        self.datos = {}  # url → (cuándo se pidió, último estado conocido o None)
+        self.procs = {}  # url → (proceso, archivo con su salida, cuándo arrancó)
+
+    def estado(self, url):
+        return self.datos.get(url, (0, None))[1]
+
+    def _termina(self, url, ok_salida, ahora):
+        previo = self.estado(url)  # una lectura que falla no borra lo último que se supo
+        try:
+            d = json.loads(ok_salida) if ok_salida else None
+        except ValueError:
+            d = None
+        self.datos[url] = (ahora, estado_pr(d) if isinstance(d, dict) else previo)
+
+    def tick(self, urls):
+        binario = ejecutable(GH)
+        if not binario:
+            return
+        ahora = time.time()
+        for url, (p, f, t0) in list(self.procs.items()):
+            if p.poll() is None and ahora - t0 <= PR_MAX_S:
+                continue
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            f.seek(0)
+            self._termina(url, f.read() if p.returncode == 0 else "", ahora)
+            f.close()
+            del self.procs[url]
+        for url in urls:
+            if len(self.procs) >= PR_EN_PARALELO:
+                break
+            ts, est = self.datos.get(url, (0, None))
+            if url in self.procs or est in ("mergeado", "cerrado") or ahora - ts < PR_CADA_S or not re.fullmatch(r"https://\S+", url):
+                continue
+            salida = tempfile.TemporaryFile(mode="w+")  # por archivo: un JSON grande no llena el pipe y bloquea a gh
+            try:
+                self.procs[url] = (subprocess.Popen([binario, "pr", "view", url, "--json", "state,statusCheckRollup,reviewDecision,isDraft"],
+                                                    stdout=salida, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True,
+                                                    start_new_session=True), salida, ahora)
+            except OSError:
+                salida.close()
+                self.datos[url] = (ahora, est)
+
+    def esperar(self, urls, max_s=20):
+        fin = time.time() + max_s
+        self.tick(urls)
+        while self.procs and time.time() < fin:
+            time.sleep(0.1)
+            self.tick(urls)
+
+    def cerrar(self):
+        for p, f, _ in self.procs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            f.close()
+        self.procs = {}
 
 
 class Memoria:
@@ -2022,6 +2322,7 @@ class Panel:
         self.hist_costo = collections.deque(maxlen=400)  # (t, $ total) para el gasto por hora
         self.setup = setup()
         self.uso, self.memoria, self.agentes = Uso(self.setup), Memoria(self.setup), Agentes()
+        self.prs = EstadoPR()
         self.maquinas, self.maq_armadas = Maquinas(self.setup), set()  # máquinas ya vistas: lo que traen al llegar no se avisa
         self.detenciones = {}  # sid → (proceso de ssh jaiv detener, su log)
         self.aviso = self.setup["error"] or "; ".join(self.setup["avisos"])
@@ -2033,6 +2334,38 @@ class Panel:
         self.fue_familia = set()  # raíces que ya fueron familia: en la vista familias no vuelven a «sin familia» al quedarse solas
         self._por_sid = {}
         self.ultimo_click = (0.0, None)  # (cuándo, índice), para el doble click
+        self.agrupar_por, self.plegados, self.fijadas, self.nombres = "", set(), [], {}  # preferencias que persisten (panel.json)
+        self.presupuesto24 = TOKENS_PRESUPUESTO_S
+        self._tok24 = None  # tokens_24h del cuadro en curso de la vista cuentas
+        self.una = False  # la captura de una vez no tiene cuadros: lee las 24 h sin presupuesto
+        self._lista24, self._visto24, self._ident24, self._mapa24 = (0.0, []), set(), None, {}
+        self.ver_todas = False  # agrupado: mostrar todas las terminadas (+) o solo TERMINADAS_VISIBLES (-)
+        self.cargar_preferencias()
+
+    def cargar_preferencias(self):
+        """panel.json de ESTADO: agrupado, grupos plegados, agentes fijados y nombres locales. Lo que no tiene la forma se ignora."""
+        try:
+            d = json.loads((ESTADO / "panel.json").read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(d, dict):
+            return
+        lista = lambda v: [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+        if d.get("agrupar_por") in AGRUPADOS:
+            self.agrupar_por = d["agrupar_por"]
+        self.plegados, self.fijadas = set(lista(d.get("plegados"))), lista(d.get("fijadas"))
+        if isinstance(d.get("nombres"), dict):
+            self.nombres = {k: v for k, v in d["nombres"].items() if isinstance(k, str) and isinstance(v, str) and v}
+
+    def guardar_preferencias(self):
+        try:
+            ESTADO.mkdir(parents=True, exist_ok=True)
+            nuevo = ESTADO / f"panel.json.{os.getpid()}"
+            nuevo.write_text(json.dumps({"agrupar_por": self.agrupar_por, "plegados": sorted(self.plegados),
+                                         "fijadas": self.fijadas, "nombres": self.nombres}, ensure_ascii=False))
+            os.replace(nuevo, ESTADO / "panel.json")
+        except OSError:
+            self.aviso = "No pude guardar tus preferencias (fijadas, nombres, agrupado)."
 
     def seguidor(self, ruta, mapa):
         s = self.seg.get(ruta)
@@ -2206,6 +2539,8 @@ class Panel:
             while x in padre_de and it["prof"] < 5:
                 it["prof"] += 1
                 x = padre_de[x]
+        for it in items:
+            it["alias"] = self.nombres.get(it["sid"], "")
         self.items, self._arbol = items, None
         self._por_sid = {it["sid"]: it for it in items}
         self.fue_familia |= {it["fam"] for it in items if it["fam"]}
@@ -2234,16 +2569,26 @@ class Panel:
     def visibles(self):
         self.filtro %= len(self.filtros())
         _, fn = self.filtros()[self.filtro]
-        q = self.busqueda.lower()
-        its = [it for it in self.items if fn(it) and (not q or q in " ".join(
-            (it["sid"], it["s"].titulo, it["s"].cwd, it["s"].rama, it["tipo"], it["desc"], it["s"].input)).lower())]
+        prefijos, resto = busqueda_con_prefijos(self.busqueda)
+        its = [it for it in self.items if fn(it) and coincide(it, prefijos, resto)]
         its.sort(key=ORDENES[self.orden_i][1])
         # las locales primero; cada máquina en su bloque y en el orden en que las lee: el estado se ve en la tarjeta, no en la posición
         rango = {x["nombre"]: i for i, x in enumerate(self.setup["maquinas"], 1)}
         its.sort(key=lambda it: (rango.get(it["maquina"], len(rango) + 1), it["pos"]) if "maquina" in it else (0, 0))
+        puestos = {sid: i for i, sid in enumerate(self.fijadas)}  # lo fijado arriba, en el orden en que se fijó; el resto como estaba
+        its.sort(key=lambda it: puestos.get(it["sid"], len(puestos)))
         return its
 
     # ── contenido de una tarjeta ──
+    @staticmethod
+    def llenado(s):
+        """«· +40k/turno · ~4 turnos» cuando el contexto pasa de la mitad y se llena en pocos turnos; si no, nada."""
+        ritmo = s.ritmo_ctx
+        if not ritmo or s.frac_ctx <= 0.5 or ritmo[1] > LLENA_MAX_TURNOS:
+            return ""
+        n = round(ritmo[1])
+        return f" · +{miles(int(ritmo[0]))}/turno · " + ("<1 turno" if ritmo[1] < 0.5 else "~1 turno" if n == 1 else f"~{n} turnos")
+
     def consejo_ctx(self, it):
         """Qué hacer con el contexto alto: a un headless no se le puede pedir /compact."""
         if "compactar" in it["alarmas"]:
@@ -2260,6 +2605,57 @@ class Panel:
         """La cuenta (con su letra y color) de un agente, si hay varias y se sabe."""
         nombre = it["cuenta"].rstrip("?")
         return next((x for x in self.setup["cuentas"] if x["nombre"] == nombre), None) if self.varias() else None
+
+    def urls_pr(self):
+        return sorted({it["s"].pr_url[n] for it in self.items if "maquina" not in it for n in it["s"].prs if it["s"].pr_url.get(n)})
+
+    def estado_de_pr(self, it, n):
+        return self.prs.estado(it["s"].pr_url.get(n, ""))
+
+    def economia(self, fam):
+        """Tokens y PR de una familia, y qué parte de los tokens gastó el orquestador (la raíz); None si aún no hay tokens."""
+        miembros = [it for it in self.items if it["fam"] == fam and "maquina" not in it]
+        tok = lambda its: sum(sum(it["s"].tok.values()) for it in its)
+        total, orq = tok(miembros), tok([it for it in miembros if it["sid"] == fam])
+        prs = {(it["s"].pr_repo.get(n, ""), n) for it in miembros for n in it["s"].prs}
+        costo = sum(it["s"].costo or 0 for it in miembros if not it["tipo"].startswith("⤷"))  # un subagente no trae cost-state propio
+        return dict(n=len(miembros), total=total, orq=orq, prs=len(prs), costo=costo, ambar=orq * 100 > total * ORQ_AMBAR)
+
+    def salud_familia(self, fam):
+        """Una línea con lo que falla en la familia: herramientas, turnos que volvieron con pregunta o bloqueo, replies, API."""
+        miembros = [it for it in self.items if it["fam"] == fam and "maquina" not in it]
+        workers = {it["sid"] for it in miembros if it["worker"]}
+        llamadas, fallos = sum(it["s"].n_tools for it in miembros), sum(it["s"].n_fallos for it in miembros)
+        turnos = [e for sid in workers for e in self.estados_runs.get(sid, [])]
+        replies = sum(1 for _, _, hijo, rol, _ in self.filas_padres if rol == "reply" and hijo in workers)
+        api, reintentos = sum(it["s"].api_fallos for it in miembros), sum(it["s"].api_reintentos for it in miembros)
+        partes = ([f"fallos de herramienta {round(fallos * 100 / llamadas)} %"] if llamadas else []) \
+            + ([f"{round(sum(e in ('pregunta', 'bloqueado') for e in turnos) * 100 / len(turnos))} % de los turnos volvió con pregunta o bloqueo"]
+               if turnos else []) \
+            + ([f"{replies / len(workers):.1f} replies por worker".replace(".", ",")] if workers else []) \
+            + ([f"{api} error{'es' if api > 1 else ''} de API" + (f" ({reintentos} reintentos)" if reintentos else "")] if api
+               else [f"{reintentos} reintentos de API"] if reintentos else [])
+        return " · ".join(partes) if fallos or turnos or replies or api or reintentos else ""
+
+    @staticmethod
+    def reparto(e):
+        """«orquestador 80 % / workers 20 %»; el porcentaje del orquestador, redondeado, y el resto para los workers."""
+        pct = round(e["orq"] * 100 / e["total"])
+        return f"orquestador {pct} % / workers {100 - pct} %"
+
+    def pieza_tokens(self):
+        """Cabecera: tokens de lo que se ve, parte del orquestador en las familias (ámbar sobre ORQ_AMBAR %) y PR abiertos."""
+        its = [it for it in self.items if "maquina" not in it and not it["extra"]]
+        tok = lambda xs: sum(sum(it["s"].tok.values()) for it in xs)
+        total = tok(its)
+        if not total:
+            return []
+        en_fam = [it for it in its if it["fam"]]
+        de_fam, orq = tok(en_fam), tok([it for it in en_fam if it["sid"] == it["fam"]])
+        prs = len({(it["s"].pr_repo.get(n, ""), n) for it in its for n in it["s"].prs})
+        texto_ = f"{miles(total)} tok" + (f" · orq {round(orq * 100 / de_fam)} %" if de_fam else "") \
+            + (f" · {prs} PR" + ("s" if prs > 1 else "") if prs else "") + "  "
+        return [(2, texto_, "33" if de_fam and orq * 100 > de_fam * ORQ_AMBAR else "0")]
 
     def borde_derecho(self, it):
         rol = it["tipo"].removeprefix("worker ")
@@ -2281,6 +2677,9 @@ class Panel:
         partes = [f"{g[1]} trabajando"] + ([f"{g[3]} entregaron"] if g[3] else []) + \
                  ([f"{sin_res} sin resultado"] if sin_res else []) + \
                  ([f"{g[0]} te necesitan"] if g[0] else []) + ([f"{g[2] + g[4]} quietos"] if g[2] + g[4] else [])
+        e = self.economia(it["fam"]) if it["fam"] else None
+        if e and e["total"]:
+            partes += [f"{miles(e['total'])} tok", f"orq {round(e['orq'] * 100 / e['total'])} %"]
         return f"orquesta {len(hijos)}: " + " · ".join(partes)
 
     def por_responder(self, it):
@@ -2301,6 +2700,17 @@ class Panel:
         if it["est"] == "espera tu input" and termina_en_pregunta(it["s"].texto_entero):  # un turno terminado no pregunta nada
             return it["s"].texto_entero
         return None
+
+    def espera_de(self, it):
+        """Desde cuándo (epoch) la sesión espera algo de ti; None si no te espera o ya le contestaste."""
+        s, est = it["s"], it["est"]
+        if it["sid"] in self.replies:
+            return None
+        if est in ("te pregunta", "plan: espera OK") or est.startswith("te necesita") or pide_permiso(est, s.modo):
+            return s.t_tool or s.mtime
+        if it["worker"] and est in ("pregunta", "bloqueado", "error"):
+            return s.mtime
+        return (s.t_fin or s.mtime) if est == "espera tu input" else None
 
     def lineas_de(self, it, ahora):
         s = it["s"]
@@ -2326,7 +2736,7 @@ class Panel:
         else:
             col = "1;31" if s.frac_ctx > CTX_ALTO else "33" if s.frac_ctx > 0.6 else "90"
             aviso = self.consejo_ctx(it)  # va antes de "out" y con barra corta, para que no se corte
-            medio = (f"ctx {barra(s.frac_ctx, 4 if aviso else 10)} {miles(s.ctx)}/{ventana_txt(s.ventana_ctx)}{aviso}"
+            medio = (f"ctx {barra(s.frac_ctx, 4 if aviso else 10)} {miles(s.ctx)}/{ventana_txt(s.ventana_ctx)}{self.llenado(s)}{aviso}"
                      f" · out {miles(s.out)}" + (f" · {s.compactaciones} compact." if s.compactaciones else ""), col)
         ritmo = (f"{sparkline(s.t_tools, ahora)} │ últimas: {' '.join(s.recientes) or '—'}", "36")
         tiempos = [f"⏱ sesión {dur((ahora if activo else s.mtime) - s.inicio)}" if s.inicio else "⏱ —"]
@@ -2339,17 +2749,21 @@ class Panel:
         if it["subs"]:
             tiempos.append(f"{it['subs']} subag.")
         # el pedido sobra si el título ya sale de él; su lugar lo ocupa el PR con su repo
-        titulo = titulo_de(it)
+        titulo = ("★ " if it["sid"] in self.fijadas else "") + titulo_de(it)
         if s.prs:
-            cuarta = ("⇪ " + "  ".join(f"#{n} {s.pr_repo.get(n, '')}".rstrip() for n in s.prs[-3:]), "1;32")
+            est_pr = self.estado_de_pr(it, s.prs[-1])
+            cuarta = ("⇪ " + "  ".join(f"#{n} {s.pr_repo.get(n, '')}".rstrip() for n in s.prs[-3:]) + (f" · {est_pr}" if est_pr else ""),
+                      PR_COLOR.get(est_pr, "1;32"))
         elif (s.titulo or it["desc"]) and s.input:
             cuarta = (f"» {s.input}", "90")
         else:
             cuarta = ("", "90")
-        estado = (f"{icono} {it['est']} · hace {edad(s.mtime)}{alarmas}", color)
+        desde = self.espera_de(it)
+        cuanto = f"esperando {dur(ahora - desde)}" if desde else f"hace {edad(s.mtime)}"
+        estado = (f"{icono} {it['est']} · {cuanto}{alarmas}", color)
         pide = self.por_responder(it)
         if pide is not None:
-            estado = (f"? falta tu respuesta · {it['est']} · hace {edad(s.mtime)}{alarmas}", "1;31" if it["alarmas"] else "1;33")
+            estado = (f"? falta tu respuesta · {it['est']} · {cuanto}{alarmas}", "1;31" if it["alarmas"] else "1;33")
             if pide:
                 hacer = (f"? {corto(pide, 400)}", "1;33")
         lineas = [
@@ -2361,9 +2775,13 @@ class Panel:
             medio,
             ritmo,
             (" · ".join(tiempos), "90"),
-            (self.linea_familia(it, ahora), color_familia(it["fam"]) if it["fam"] else "90"),
+            (self.linea_familia(it, ahora), "33" if self.ambar_familia(it) else color_familia(it["fam"]) if it["fam"] else "90"),
         ]
         return color, titulo, lineas, icono
+
+    def ambar_familia(self, it):
+        """La tarjeta del orquestador se pinta ámbar si él gastó más del ORQ_AMBAR % de los tokens de su familia."""
+        return bool(it["fam"] == it["sid"] and (e := self.economia(it["fam"]))["total"] and e["ambar"])
 
     def letra_de(self, it):
         return next((letra for letra, sid in self.etiquetas.items() if sid == it["sid"]), None)
@@ -2416,6 +2834,7 @@ class Panel:
                   (0, f"{len(its)}/{len(self.items)} agentes · ", "0"),
                   # precio de API (no gasto de la suscripción) y solo de sesiones que ya escribieron cost-state
                   (1, f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") + "  ", "0"),
+                  *self.pieza_tokens(),
                   *self.pieza_memoria(),
                   (5, actividad + "  ", "36"), (0, f"te necesitan {len(self.bandeja())} ", "33"), (2, f"trabajando {n[1]} ", "36"),
                   (1, f"tu input {n[2]} ", "35"), (4, f"terminados {n[3]} ", "32"), (6, f"quietos {n[4]}", "90")]
@@ -2584,6 +3003,11 @@ class Panel:
                     col = "1;31" if pct >= 90 else "33" if pct >= 70 else "32"
                     b = "" if nivel == 3 else barra(pct / 100, 8 if nivel < 2 else 4) + " "
                     reinicio = c("90", f" (reinicia {reset})") if nivel == 0 and reset else ""
+                    ritmo = self.uso.ritmo_txt(cuenta, n, reset, ahora)
+                    if ritmo and nivel == 0:  # completo; más angosto, solo el aviso
+                        reinicio += c("90", f" · {ritmo[0]} · {ritmo[1]}") + (c("1;33", " ⚠ antes del reinicio") if ritmo[2] else "")
+                    elif ritmo and ritmo[2]:
+                        reinicio += c("1;33", f" ⚠~{ritmo[1].split('~')[1]}")
                     segs.append(f"{n} " + c(col, f"{b}{pct}%") + reinicio)
                 partes.append(c("1", cuenta) + c("33", Uso.edad(d, ahora)) + " " + " · ".join(segs))
             linea = "uso  " + ("   │   " if nivel < 2 else " │ ").join(partes)
@@ -2616,12 +3040,54 @@ class Panel:
             partes.append(c("1;" + x["color"], x["letra"]) + " " + texto_)
         return recortar("uso  " + " · ".join(partes), W)
 
+    def tokens_24h(self, presupuesto=TOKENS_PRESUPUESTO_S):
+        """(cuenta → tokens de las últimas 24 h, ¿completo?). Lee con los seguidores de siempre los transcripts de las últimas
+        24 h, también los que salieron de la ventana, a lo más `presupuesto` segundos por llamada (siempre uno, así avanza);
+        None = sin límite. Cada 60 s se vuelve a reconocer qué archivos hay."""
+        ahora = time.time()
+        if ahora - self._lista24[0] >= 60:
+            archivos = []
+            for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir() if d.is_dir()):
+                for patron in ("*.jsonl", "*/subagents/agent-*.jsonl"):
+                    for f in d.glob(patron):
+                        try:
+                            if ahora - f.stat().st_mtime < 86400:
+                                archivos.append(f)
+                        except OSError:
+                            pass
+            self._lista24, self._visto24 = (ahora, archivos), set()
+            self._ident24 = Identidad(en_curso(), self.setup["cuentas"], filas_registro())
+            self._mapa24 = cuentas(self.setup["cuentas"])
+        fin = None if presupuesto is None else time.perf_counter() + presupuesto
+        for f in self._lista24[1]:
+            if f in self._visto24:
+                continue
+            try:
+                self.seguidor(f, self._mapa24)
+            except Exception:  # un archivo raro no tumba la vista
+                pass
+            self._visto24.add(f)
+            if fin is not None and time.perf_counter() >= fin:
+                break
+        total = collections.Counter()
+        for f in self._visto24:
+            s = self.seg.get(f)
+            if s is None:
+                continue
+            sid = f.stem.removeprefix("agent-")
+            it = self._por_sid.get(sid)
+            cuenta = it["cuenta"] if it else self._ident24.de(f.stem, s)
+            total[cuenta.rstrip("?")] += s.tokens_desde(ahora - 86400)
+        return total, len(self._visto24) >= len(self._lista24[1])
+
     def tabla_cuentas(self):
         """Una fila por cuenta, la fila de los agentes sin cuenta y los cruces entre cuentas."""
         lista, ahora = self.setup["cuentas"], time.time()
         w = max([10] + [len(x["nombre"]) for x in lista])
         out = [c("90", f"    {'cuenta':{w}}  {'plan':8}  {'semana':12}  {'5h':4}  {'reinicia':14}  "
-                       f"{'agentes (trab./te nec./entreg.)':31}  orquesta")]
+                       f"{'agentes (trab./te nec./entreg.)':31}  {'orquesta':24}  tokens 24 h")]
+        tok, completo = self._tok24 or self.tokens_24h(None if self.una else self.presupuesto24)
+        cuanto = lambda n: miles(n) + ("" if completo else "…")
         agentes = lambda its: (f"{sum(i['grupo'] == 1 for i in its)} / {sum(i['grupo'] == 0 for i in its)} / "
                                f"{sum(i['grupo'] == 3 for i in its)}")
         de = lambda n: [i for i in self.items if i["cuenta"].rstrip("?") == n]
@@ -2639,7 +3105,7 @@ class Panel:
             nombre = c("7;1" if k == self.cuenta_i else "0", f"{x['nombre']:{w}}")
             out.append(f"{marca_cuenta(x)} {nombre}  {ajustar(x['plan'] or '—', 8)}  {ajustar(sem, 12)}  "
                        f"{ajustar(f'{cinco[0]}%' if cinco else '—', 4)}  {ajustar(reinicia, 14)}  "
-                       f"{agentes(de(x['nombre'])):31}  {orquesta}")
+                       f"{agentes(de(x['nombre'])):31}  {ajustar(orquesta, 24)}  {cuanto(tok[x['nombre']])}")
         nombres = {x["nombre"] for x in lista}
         sin = [i for i in self.items if i["cuenta"].rstrip("?") not in nombres and "maquina" not in i]
         out.append(f" ?  {'sin cuenta':{w}}  {'':8}  {'':12}  {'':4}  {'':14}  {agentes(sin)}")
@@ -2654,6 +3120,13 @@ class Panel:
         return out + [""]
 
     def dib_cuentas(self, W, H):
+        self._tok24 = self.tokens_24h(None if self.una else self.presupuesto24)  # una lectura por cuadro, para la tabla y el detalle
+        try:
+            return self._dib_cuentas(W, H)
+        finally:
+            self._tok24 = None
+
+    def _dib_cuentas(self, W, H):
         lista = self.setup["cuentas"]
         self.cuenta_i = max(0, min(self.cuenta_i, len(lista) - 1))
         out = [recortar(l, W) for l in self.tabla_cuentas()]
@@ -2665,7 +3138,10 @@ class Panel:
             out.append(c("1", f"━━ {nombre} " + "━" * max(0, W - len(nombre) - 4)))
             for n, pct, reset in (d or {}).get("limites", []):
                 col = "1;31" if pct >= 90 else "33" if pct >= 70 else "32"
-                out.append(f"  {n:7} " + c(col, f"{barra(pct / 100, 30)} {pct:3}%") + c("90", f"   reinicia {reset}"))
+                ritmo = self.uso.ritmo_txt(cuenta, n, reset, time.time())
+                out.append(f"  {n:7} " + c(col, f"{barra(pct / 100, 30)} {pct:3}%") + c("90", f"   reinicia {reset}")
+                           + (c("90", f"   {ritmo[0]} · {ritmo[1]}") + (c("1;33", f" ⚠ antes del reinicio ({ritmo[3]})") if ritmo[2] else "")
+                              if ritmo else ""))
             if not x["comando"]:
                 out.append(c("90", "  uso no disponible: no hay comando para /usage (ver jaiv doctor)"))
             elif not d:
@@ -2673,7 +3149,8 @@ class Panel:
             g = collections.Counter(it["grupo"] for it in its)
             costo = sum(it["s"].costo or 0 for it in its if not it["tipo"].startswith("⤷"))
             out.append(f"  agentes {len(its)}: " + c("33", f"atención {g[0]}") + " · " + c("36", f"trabajando {g[1]}")
-                       + " · " + c("35", f"tu input {g[2]}") + " · " + c("32", f"terminados {g[3]}") + f" · ${costo:.2f} en la ventana")
+                       + " · " + c("35", f"tu input {g[2]}") + " · " + c("32", f"terminados {g[3]}") + f" · ${costo:.2f} en la ventana"
+                       + f" · tokens 24 h {miles(self._tok24[0][cuenta])}")
             # qué orquesta esta cuenta: familias cuya raíz es de esta cuenta, con sus miembros por cuenta
             raices = {it["fam"] for it in self.items if it["fam"] and it["sid"] == it["fam"] and it["cuenta"].rstrip("?") == cuenta}
             for r in sorted(raices):
@@ -2747,6 +3224,69 @@ class Panel:
             out.append(c("90", f"tarjetas {desde + 1}–{desde + len(bloque)} de {len(its)} (flechas o rueda)"))
         return out
 
+    def grupos(self, its):
+        """[(clave, título, color, agentes)] del agrupado por estado o por carpeta, con las fijadas aparte y arriba.
+        Dentro de cada grupo el orden es el de nacimiento (estable): un agente cambia de lugar solo si cambia de grupo."""
+        estable = lambda it: (it["s"].nacio, it["sid"])
+        fijas = [it for it in its if it["sid"] in self.fijadas]
+        resto = [it for it in its if it["sid"] not in self.fijadas]
+        grupos = [("fijadas", "★ fijadas", "1;33", fijas)] if fijas else []
+        if self.agrupar_por == "estado":
+            grupos += [(f"estado:{g}", GRUPO_TITULO[g], GRUPO_COLOR[g], sorted((it for it in resto if it["grupo"] == g), key=estable))
+                       for g in GRUPO_COLOR]
+        else:
+            por = {}
+            for it in sorted(resto, key=estable):
+                por.setdefault(it["s"].cwd_inicial or it["s"].cwd or "?", []).append(it)
+            grupos += [(f"dir:{k}", corta_home(Path(k)) if k != "?" else "sin carpeta", "1", por[k])
+                       for k in sorted(por, key=lambda k: (k == "?", k))]
+        return [g for g in grupos if g[3]]
+
+    def dib_grupos(self, its, W, H, interactivo, ahora):
+        """Tarjetas en rejilla bajo un título por grupo (por estado o por carpeta); los grupos se pliegan."""
+        h = self._alto()
+        cols = max(1, W // self._minw())
+        w = W // cols
+        orden, filas = [], []  # fila: ("t", clave, texto, color) | ("c", posiciones en orden) | ("m", cuántas más)
+        for clave, titulo, color, miembros in self.grupos(its):
+            plegado = clave in self.plegados
+            filas.append(("t", clave, f"{'▸' if plegado else '▾'} {titulo} ({len(miembros)})", color))
+            if plegado:
+                continue
+            ver = miembros if clave != "estado:3" or self.ver_todas else miembros[:TERMINADAS_VISIBLES]
+            for r in range(0, len(ver), cols):
+                filas.append(("c", range(len(orden), len(orden) + len(ver[r:r + cols]))))
+                orden.extend(ver[r:r + cols])
+            if len(ver) < len(miembros):
+                filas.append(("m", len(miembros) - len(ver)))
+        self.orden, self._cols, self.rects, self._filas = orden, cols, [], [f[1] for f in filas if f[0] == "c"]
+        self.seguir_sel(orden)
+        if not filas:
+            return []
+        alto = lambda a, b: sum(h if filas[n][0] == "c" else 1 for n in range(a, b + 1))
+        primera = ultima = next((n for n, f in enumerate(filas) if f[0] == "c" and self.sel in f[1]), 0)
+        while primera and alto(primera - 1, ultima) <= H - 4:
+            primera -= 1
+        while ultima + 1 < len(filas) and alto(primera, ultima + 1) <= H - 4:
+            ultima += 1
+        out = []
+        for f in filas[primera:ultima + 1]:
+            y = self._y0 + len(out)
+            if f[0] == "t":
+                self.zonas.append((1, W, y, "\x00g:" + f[1]))
+                out.append(c(f[3], f[2]))
+            elif f[0] == "m":
+                self.zonas.append((1, W, y, "+"))
+                out.append(c("90", f"  … {f[1]} más (click o + para ver todas)"))
+            else:
+                cards = [self.card(orden[i], w, i, interactivo, ahora) for i in f[1]]
+                for k, i in enumerate(f[1]):
+                    self.rects.append((k * w + 1, (k + 1) * w, y, y + h - 1, i))
+                out.extend("".join(card[k] for card in cards) for k in range(h))
+        if (primera, ultima) != (0, len(filas) - 1):
+            out.append(c("90", f"grupos: filas {primera + 1}–{ultima + 1} de {len(filas)} (flechas o rueda)"))
+        return out
+
     def dib_familias(self, its, W, H, interactivo, ahora):
         """Un árbol por familia: cada agente debajo de quien lo lanzó. Los hermanos sin hijos comparten fila."""
         h = self._alto()
@@ -2803,8 +3343,11 @@ class Panel:
         if not filas:
             return []
 
-        def alto(a, b):  # las filas a..b, más el título de cada familia
-            return sum(h + (n == a or filas[n][1] != filas[n - 1][1]) for n in range(a, b + 1))
+        salud = {fam: self.salud_familia(fam) for fam in {f[1] for f in filas if f[1]}}
+
+        def alto(a, b):  # las filas a..b, más el título de cada familia (y su línea de fallos si la tiene)
+            return sum(h + (n == a or filas[n][1] != filas[n - 1][1]) * (1 + bool(salud.get(filas[n][1])))
+                       for n in range(a, b + 1))
         primera = ultima = next((n for n, f in enumerate(filas) if self.sel in f[0]), 0)
         while primera and alto(primera - 1, ultima) <= H - 4:
             primera -= 1
@@ -2816,8 +3359,16 @@ class Panel:
             col_fam = color_familia(fam) if fam else "90"
             sigue = n > 0 and fam == filas[n - 1][1]
             if n == primera or not sigue:
-                titulo = f"■ familia de {fam[:8]}" + (" (sigue)" if sigue else "") if fam else "sin familia"
-                out.append(c(col_fam, titulo))
+                if fam and not sigue:
+                    e = self.economia(fam)
+                    base = f"■ familia de {fam[:8]} · {e['n']} agente{'s' if e['n'] != 1 else ''}" + (f" · {miles(e['total'])} tokens · " + (f"≈${e['costo']:.0f} · " if e["costo"] else "") if e["total"] else "")
+                    pr = f" · {e['prs']} PR" + ("s" if e["prs"] > 1 else "") if e["prs"] else ""
+                    out.append(c(col_fam, base) + (c("33" if e["ambar"] else col_fam, self.reparto(e)) if e["total"] else "")
+                               + c(col_fam, pr))
+                    if salud[fam]:
+                        out.append(c("90", "  " + salud[fam]))
+                else:
+                    out.append(c(col_fam, f"■ familia de {fam[:8]} (sigue)" if fam else "sin familia"))
             cards = [self.card(orden[i], ancho_c, i, interactivo, ahora) for i in celdas]
             y0 = self._y0 + len(out)
             for j, i in enumerate(celdas):
@@ -2838,21 +3389,27 @@ class Panel:
     def dib_prs(self, its, W, H, interactivo):
         """Los PR de los agentes visibles, lo más nuevo arriba."""
         filas = sorted(((it["s"].pr_ts[n], n, it) for it in its for n in it["s"].prs), key=lambda f: f[0], reverse=True)
+        listo = lambda f: self.estado_de_pr(f[2], f[1]) == "listo para revisar"
+        filas = [f for f in filas if listo(f)] + [f for f in filas if not listo(f)]  # sin gh no hay listos y el orden no cambia
         self.orden, self._cols, self.rects = [it for _, _, it in filas], 1, []
         self.seguir_sel(self.orden)
         if not filas:
             return [c("90", "Sin PRs en los agentes visibles.")]
         repo_w, titulo_w = min(24, max(10, W // 6)), min(36, max(12, W // 4))
         out, rects = [c("1", f"PRs de los agentes visibles ({len(filas)})")], []
+        n_listos = sum(1 for f in filas if listo(f))
         for idx, (ts, n, it) in enumerate(filas):
             s = it["s"]
+            if n_listos and idx in (0, n_listos):
+                out.append(c(PR_COLOR["listo para revisar"], f"LISTO PARA REVISAR ({n_listos})") if idx == 0 else c("90", "los demás"))
+            est_pr = self.estado_de_pr(it, n)
             fila = (f"{time.strftime('%H:%M', time.localtime(ts))}  {f'#{n}':<7}{ajustar(s.pr_repo.get(n, ''), repo_w)}  "
-                    f"{ajustar(titulo_de(it), titulo_w)}  {ajustar(it['est'], 22)}")
+                    f"{ajustar(titulo_de(it), titulo_w)}  {ajustar(it['est'], 22)}" + (f"  {ajustar(est_pr, 18)}" if est_pr else ""))
             url = s.pr_url.get(n, "")
             if url and ancho(fila) + 2 + len(url) <= W:  # una URL cortada no sirve: entera o nada
                 fila += "  " + url
             fila = ajustar(fila, W).rstrip()
-            col = "7;1" if interactivo and idx == self.sel else "1;31" if it["alarmas"] else GRUPO_COLOR[it["grupo"]]
+            col = "7;1" if interactivo and idx == self.sel else PR_COLOR.get(est_pr) or ("1;31" if it["alarmas"] else GRUPO_COLOR[it["grupo"]])
             rects.append((1, W, len(out), len(out), idx))
             out.append(c(col, fila))
         return self._ventana(out, rects, H)
@@ -2990,6 +3547,8 @@ class Panel:
         lugar += ([it["cuenta"]] if self.varias() else []) + [it["sid"][:8], f"archivos {len(s.archivos)}", f"fallos {s.n_fallos}"]
         if s.prs:
             lugar.append("PR " + " ".join(f"#{n}" for n in s.prs))
+        if s.n_esperas:
+            lugar.append(f"esperándote {dur(s.espera_humana)} · {s.n_esperas} {'vez' if s.n_esperas == 1 else 'veces'}")
         estado = ajustar(estado, W).rstrip()
         bloque, saltado = [], 0
         pide = self.por_responder(it)
@@ -3461,7 +4020,7 @@ class Panel:
         if self.detalle:
             return self.dib_detalle(W, H - 2, ahora)
         if vista == "tarjetas":
-            dib = self.dib_familias if self.agrupar else self.dib_grilla
+            dib = self.dib_familias if self.agrupar else self.dib_grupos if self.agrupar_por else self.dib_grilla
             if not self.dividida:
                 return dib(its, W, H, interactivo, ahora)
             cuerpo = dib(its, W, max(self._alto() + 2, int(H * 0.62)), interactivo, ahora)
@@ -3538,7 +4097,7 @@ class Panel:
 
     def vertical(self, paso):
         """Adónde llevan ↑ (-1) y ↓ (+1). En familias las filas no miden lo mismo: misma columna de la de al lado."""
-        if not (VISTAS[self.vista] == "tarjetas" and self.agrupar and self._filas):
+        if not (VISTAS[self.vista] == "tarjetas" and (self.agrupar or self.agrupar_por) and self._filas):
             return self.sel + paso * self._cols
         n = next((n for n, f in enumerate(self._filas) if self.sel in f), 0)
         destino = self._filas[max(0, min(len(self._filas) - 1, n + paso))]
@@ -4004,6 +4563,44 @@ def entrada(p, k, fd=None):
         p.orden_i, p.sel, p.sel_sid = (p.orden_i + 1) % len(ORDENES), 0, None
     elif k == "g":
         p.agrupar, p.sel, p.sel_sid = not p.agrupar, 0, None
+    elif k == "d" and not p.detalle and VISTAS[p.vista] == "tarjetas":
+        p.agrupar_por, p.agrupar = AGRUPADOS[(AGRUPADOS.index(p.agrupar_por) + 1) % len(AGRUPADOS)], False
+        p.guardar_preferencias()
+    elif k == " " and not p.detalle and VISTAS[p.vista] == "tarjetas" and p.agrupar_por and not p.agrupar:
+        if p.plegados:
+            p.plegados = set()
+        else:  # plegar todos menos el grupo de la tarjeta elegida
+            it, grupos = p.fijada() or p.elegida(), p.grupos(p.visibles())
+            propio = next((g[0] for g in grupos if it and any(x["sid"] == it["sid"] for x in g[3])), None)
+            p.plegados = {g[0] for g in grupos} - {propio}
+        p.guardar_preferencias()
+    elif k.startswith("\x00g:") and p.agrupar_por:
+        p.plegados ^= {k[3:]}
+        p.guardar_preferencias()
+    elif k in ("+", "-") and not p.detalle and VISTAS[p.vista] == "tarjetas" and p.agrupar_por and not p.agrupar:
+        p.ver_todas = k == "+"
+    elif k == "*" and not p.detalle and VISTAS[p.vista] in NAVEGABLES:
+        it = p.fijada()
+        if not it:
+            p.aviso = "Elige una tarjeta primero (flechas o click)."
+        else:
+            suelta = it["sid"] in p.fijadas
+            p.fijadas = [x for x in p.fijadas if x != it["sid"]] if suelta else p.fijadas + [it["sid"]]
+            p.aviso = f"{'Soltada' if suelta else 'Fijada arriba'}: «{corto(titulo_de(it), 60)}»"
+            p.guardar_preferencias()
+    elif k == "e" and not p.detalle and VISTAS[p.vista] in NAVEGABLES:
+        it = p.fijada()
+        if not it:
+            p.aviso = "Elige una tarjeta primero (flechas o click)."
+        else:
+            def renombrar(nombre):
+                if nombre:
+                    p.nombres[it["sid"]] = nombre
+                else:
+                    p.nombres.pop(it["sid"], None)
+                it["alias"] = nombre
+                p.guardar_preferencias()
+            p.preguntar(f"Nombre para «{corto(titulo_de(it), 60)}» (solo en jAIv; Enter vacío restaura el original, Esc cancela):", renombrar, fd)
     elif k == "z":
         p.compacto, p.sel, p.sel_sid, p.z_usado = not p.compacto, 0, None, True
     elif k == "s":
@@ -4045,6 +4642,7 @@ def panel(argv):
         return
     if "--una" in argv or not TTY or not sys.stdin.isatty():
         W, _ = shutil.get_terminal_size((180, 60))
+        p.una = True
         p.agrupar, p.compacto = "-g" in argv, "-z" in argv
         if "-a" in argv:
             p.vista = VISTAS.index("cuentas")
@@ -4057,15 +4655,17 @@ def panel(argv):
         p.agentes.esperar(p.setup["cuentas"])
         p.maquinas.esperar()
         p.recolectar()
+        p.prs.esperar(p.urls_pr(), PR_UNA_MAX_S)
         print("\n".join(p.pantalla(W, 10_000, interactivo=False)))
         p.uso.cerrar()
+        p.prs.cerrar()
         p.maquinas.cerrar()
         return
     fd = sys.stdin.fileno()
     viejo = termios.tcgetattr(fd)
     tty.setcbreak(fd)
     sys.stdout.write(f"\033]2;{titulo_ventana()}\007\033[?25l" + MOUSE_ON)  # con ese título el click encuentra la ventana
-    ultimo = 0.0
+    ultimo, titulo_puesto = 0.0, titulo_ventana()
     utf8 = codecs.getincrementaldecoder("utf-8")("ignore")  # una ñ pegada puede quedar partida entre dos lecturas
     try:
         while True:
@@ -4073,6 +4673,7 @@ def panel(argv):
             p.memoria.tick()
             p.agentes.tick(p.setup["cuentas"])
             p.maquinas.tick()
+            p.prs.tick(p.urls_pr())
             p.revisar_replies()
             p.revisar_mouse(time.time())
             if time.time() - ultimo >= REFRESCO_S:
@@ -4082,6 +4683,10 @@ def panel(argv):
             p.atender_salto()
             W, H = shutil.get_terminal_size()
             sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in p.pantalla(W, H)) + "\033[J")
+            titulo = titulo_pestana(len(p.bandeja()))
+            if titulo != titulo_puesto:  # OSC 0: título de ventana y de pestaña
+                sys.stdout.write(f"\033]0;{titulo}\007")
+                titulo_puesto = titulo
             sys.stdout.flush()
             listo, _, _ = select.select([fd], [], [], TICK_S)
             if not listo:
@@ -4101,9 +4706,10 @@ def panel(argv):
         pass
     finally:
         p.uso.cerrar()
+        p.prs.cerrar()
         p.maquinas.cerrar()
         termios.tcsetattr(fd, termios.TCSADRAIN, viejo)
-        sys.stdout.write(MOUSE_OFF + "\033]2;\007\033[?25h\033[2J\033[H")
+        sys.stdout.write(MOUSE_OFF + "\033]0;\007\033]2;\007\033[?25h\033[2J\033[H")
 
 
 def hook():
@@ -4193,6 +4799,7 @@ def doctor(primer=False):
     fila("avisos", f"✓ {aviso}" if aviso else "solo historial en pantalla y campana")
     mem = "macOS" if shutil.which("vm_stat") else "Linux" if MEMINFO.exists() else None
     fila("memoria", f"✓ {mem}" + (" · cola de mem-gate detectada" if conf["hay_cola"] else "") if mem else "no se puede medir")
+    fila("gh (estado de PR)", f"✓ {ejecutable(GH)}" if ejecutable(GH) else "no está: los PR salen sin estado")
     porta = herramienta(*(cmd[0] for cmd in PORTAPAPELES))
     fila("portapapeles", f"✓ {porta}" if porta else "✗ el id se muestra en pantalla")
     if destino.exists() or not sys.stdin.isatty():
