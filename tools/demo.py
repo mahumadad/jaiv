@@ -2,7 +2,8 @@
 """Synthetic data for jAIv: a throwaway HOME with two accounts and made-up sessions.
 
   python3 tools/demo.py                  build it, open the panel on it, delete it on exit
-  python3 tools/demo.py --screenshots    regenerate docs/screenshots/*.svg: English (*-en) and Spanish (and *.png if Chrome is installed)
+  python3 tools/demo.py --screenshots    regenerate docs/screenshots/*.svg, with the animated demo*.svg: English (*-en) and Spanish
+                                         (and *.png if Chrome is installed)
 
 Nothing is read from your own sessions: HOME points to a temporary folder, and ps, claude and the
 memory commands are replaced by stubs, so no real process shows up.
@@ -12,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
-from ansi2svg import to_svg  # noqa: E402
+from ansi2svg import to_animated_svg, to_svg  # noqa: E402
 
 W, H = 160, 45
 NOW = time.time()
@@ -342,6 +343,106 @@ SCREENSHOTS = (  # name, jaiv arguments, keys, title in English, title in Spanis
 )
 LANGUAGES = (("en", "-en", "en_US.UTF-8"), ("es", "", "es_CL.UTF-8"))  # code, file suffix, locale
 
+# What a screen reader says about each capture, in its own language: (<title>, <desc>)
+DESCRIPCIONES = {
+    "cards": {
+        "en": ("jAIv cards view with one card per agent",
+               "A grid of cards, one per Claude Code agent, each with its repo and branch, state, last message, context "
+               "use and cost. A tray at the top lists the one worker that needs the user, with its question, and a line "
+               "below flags an agent stuck in a loop. The header shows plan usage for two accounts."),
+        "es": ("Vista de tarjetas de jAIv, una por agente",
+               "Una grilla de tarjetas, una por agente de Claude Code, cada una con su repo y rama, estado, último mensaje, "
+               "uso de contexto y costo. Una bandeja arriba lista el único worker que necesita al usuario, con su pregunta, "
+               "y una línea debajo avisa de un agente atrapado en un bucle. El encabezado muestra el uso del plan de dos cuentas.")},
+    "families": {
+        "en": ("jAIv families view, compact cards grouped under their orchestrator",
+               "Compact cards grouped as a tree: an orchestrator session with its subagent and four headless workers "
+               "under it, and two unrelated sessions in a separate group. Each compact card shows state, role, model and account."),
+        "es": ("Vista de familias de jAIv, tarjetas compactas bajo su orquestador",
+               "Tarjetas compactas agrupadas como un árbol: una sesión orquestadora con su subagente y cuatro workers "
+               "headless debajo, y dos sesiones sin relación en un grupo aparte. Cada tarjeta compacta muestra estado, rol, modelo y cuenta.")},
+    "map": {
+        "en": ("jAIv swarm map of an orchestrator and its agents",
+               "A diagram with the orchestrator at the top and its four workers and one subagent in a row below, "
+               "connected by lines. Each box shows the agent's state: working, waiting with a question, looping, done. "
+               "Two sessions with no family sit in a separate group underneath."),
+        "es": ("Mapa del enjambre de jAIv, un orquestador y sus agentes",
+               "Un diagrama con el orquestador arriba y, en una fila debajo, sus cuatro workers y un subagente, unidos por "
+               "líneas. Cada caja muestra el estado del agente: trabajando, esperando con una pregunta, en bucle, terminado. "
+               "Dos sesiones sin familia quedan en un grupo aparte, más abajo.")},
+    "lanes": {
+        "en": ("jAIv lanes view, a timeline per agent",
+               "One horizontal lane per agent over a 30-minute window ending at a vertical rule marked now. Markers on the "
+               "lanes show tools, requests, launches by the orchestrator, a question, failed commands, a delivered result "
+               "and opened pull requests. A legend runs along the bottom."),
+        "es": ("Vista de carriles de jAIv, una línea de tiempo por agente",
+               "Un carril horizontal por agente en una ventana de 30 minutos que termina en una regla vertical marcada «ahora». "
+               "Los marcadores de los carriles muestran herramientas, peticiones, lanzamientos del orquestador, una pregunta, "
+               "comandos fallidos, un resultado entregado y PRs abiertos. Una leyenda recorre la parte de abajo.")},
+    "prs": {
+        "en": ("jAIv list of pull requests opened by the agents",
+               "A table of the two pull requests that the visible agents opened, with time, number, repository, the agent "
+               "that opened each one, that agent's current state and the PR link."),
+        "es": ("Lista de PRs que abrieron los agentes en jAIv",
+               "Una tabla con los dos pull requests que abrieron los agentes visibles: hora, número, repositorio, el agente "
+               "que abrió cada uno, el estado actual de ese agente y el enlace al PR.")},
+    "activity": {
+        "en": ("jAIv activity feed of every agent, newest first",
+               "A single list of recent events from all agents, newest at the top: tool calls, prompts, assistant messages, "
+               "a final answer and opened pull requests. Each line has the time, the agent's short id and its kind."),
+        "es": ("Registro de actividad de todos los agentes en jAIv, lo más nuevo primero",
+               "Una sola lista con los eventos recientes de todos los agentes, lo más nuevo arriba: llamadas a herramientas, "
+               "prompts, mensajes del asistente, una respuesta final y PRs abiertos. Cada línea trae la hora, el id corto del agente y su tipo.")},
+    "accounts": {
+        "en": ("jAIv accounts view with plan usage and memory",
+               "A table with one row per account: plan, weekly and 5-hour usage with reset times, agents by state, how many "
+               "workers each account orchestrates and tokens in the last 24 hours. Below, per-account detail and the memory "
+               "used by each running Claude process."),
+        "es": ("Vista de cuentas de jAIv con uso del plan y memoria",
+               "Una tabla con una fila por cuenta: plan, uso semanal y de 5 horas con sus reinicios, agentes por estado, "
+               "cuántos workers orquesta cada cuenta y tokens de las últimas 24 horas. Debajo, el detalle por cuenta y la "
+               "memoria que usa cada proceso de Claude en ejecución.")},
+    "detail-question": {
+        "en": ("jAIv detail of a worker that asked a question",
+               "The detail of one worker whose final answer is a question: the question comes first, in full, with two "
+               "options and a recommendation, followed by tabs (steps, turns, conversation, prompt, command) and the list of the "
+               "worker's steps with their duration. A column of compact cards sits at the right."),
+        "es": ("Detalle en jAIv de un worker que hizo una pregunta",
+               "El detalle de un worker cuya respuesta final es una pregunta: la pregunta va primero, completa, con dos "
+               "opciones y una recomendación, y después las pestañas (pasos, turnos, conversación, prompt, comando) y la lista de "
+               "pasos del worker con su duración. Una columna de tarjetas compactas queda a la derecha.")},
+    "quick-view": {
+        "en": ("jAIv quick view under the cards",
+               "The cards grid with a panel at the bottom previewing the selected worker: its role, short id, account, "
+               "state, last message and the keys to reply, stop, relaunch its brief or copy the resume command."),
+        "es": ("Vista rápida de jAIv bajo las tarjetas",
+               "La grilla de tarjetas con un panel abajo que previsualiza al worker seleccionado: su rol, id corto, cuenta, "
+               "estado, último mensaje y las teclas para responder, detenerlo, relanzar su brief o copiar el comando de reanudar.")},
+    "tree": {
+        "en": ("Output of jaiv arbol, a tree of orchestrator, workers and subagents",
+               "Plain text tree. The orchestrator is at the top with its first prompt; below, indented, its subagent and "
+               "its four workers, each with account, model, state, time since its last activity and its latest tool call."),
+        "es": ("Salida de jaiv arbol, un árbol de orquestador, workers y subagentes",
+               "Árbol en texto plano. El orquestador va arriba con su primer prompt; debajo, con sangría, su subagente y sus "
+               "cuatro workers, cada uno con cuenta, modelo, estado, tiempo desde su última actividad y su última herramienta.")},
+    "doctor": {
+        "en": ("Output of jaiv doctor, a check of what jAIv detects on this machine",
+               "A checklist: Python version, claude on the PATH, the config file, the two signed-in accounts with their "
+               "transcripts and guard hooks, the delegator log, and the settings snippet that enables the alerts hook."),
+        "es": ("Salida de jaiv doctor, un chequeo de lo que jAIv detecta en esta máquina",
+               "Una lista de verificación: versión de Python, claude en el PATH, el archivo de configuración, las dos cuentas "
+               "con sesión iniciada con sus transcripts y hooks de guarda, el registro del delegador y el fragmento de "
+               "settings que activa el hook de alertas.")},
+}
+ANIMACION = ("cards", "families", "map", "lanes", "detail-question")  # frames of the animated demo, in order
+ANIMACION_TEXTOS = {
+    "en": ("jAIv animated demo: cards, families, swarm map, lanes and the detail of a worker's question",
+           "A loop through five jAIv views on made-up data: the card grid with the things that need the user, the "
+           "families tree, the swarm map, the lanes timeline and the detail of a worker that asked a question."),
+    "es": ("Demo animada de jAIv: tarjetas, familias, mapa del enjambre, carriles y el detalle de una pregunta de un worker",
+           "Un ciclo por cinco vistas de jAIv con datos inventados: la grilla de tarjetas con lo que necesita al usuario, "
+           "el árbol de familias, el mapa del enjambre, la línea de tiempo de carriles y el detalle de un worker que hizo una pregunta.")}
+
 
 def chrome():
     """A Chrome or Chromium to rasterise the SVGs with, if there is one (optional)."""
@@ -357,10 +458,21 @@ def to_png(browser, svg):
                         svg.resolve().as_uri()], capture_output=True, timeout=60)
 
 
+def captura(name, lang, text, rows, title):
+    """The SVG of one capture: `title` on the window bar, its description for screen readers."""
+    return to_svg(text, W, rows, title, *DESCRIPCIONES[name][lang])
+
+
+def animacion(lang, frames):
+    """The animated SVG: frames is name → (text, window title), shown in the order of ANIMACION."""
+    return to_animated_svg([frames[n] for n in ANIMACION], W, H, *ANIMACION_TEXTOS[lang])
+
+
 def screenshots():
     out_dir = REPO / "docs/screenshots"
     out_dir.mkdir(parents=True, exist_ok=True)
     browser = chrome()
+    frames = {lang: {} for lang, _, _ in LANGUAGES}  # idioma → nombre → (texto, título de la ventana)
     for (name, args, keys, *titles), (lang, suffix, locale) in ((s, l) for s in SCREENSHOTS for l in LANGUAGES):
         title = titles[0] if lang == "en" else titles[1]
         with tempfile.TemporaryDirectory(prefix="jaiv-demo-") as tmp:
@@ -376,10 +488,14 @@ def screenshots():
             text = text.replace(str(home), "~")
             if name == "doctor":
                 text = text.replace("~/bin/", "/usr/local/bin/")
-            (out_dir / f"{name}{suffix}.svg").write_text(to_svg(text, W, rows, title))
+            (out_dir / f"{name}{suffix}.svg").write_text(captura(name, lang, text, rows, title))
+            frames[lang][name] = (text, title)
             if browser:
                 to_png(browser, out_dir / f"{name}{suffix}.svg")
             print(f"docs/screenshots/{name}{suffix}.svg")
+    for lang, suffix, _ in LANGUAGES:
+        (out_dir / f"demo{suffix}.svg").write_text(animacion(lang, frames[lang]))
+        print(f"docs/screenshots/demo{suffix}.svg")
 
 
 def main(argv):

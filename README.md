@@ -1,11 +1,14 @@
 # jAIv
 
-*Pronounced "hive".* A terminal viewer for [Claude Code](https://claude.com/claude-code) sessions: every agent, worker and account in one live panel.
+A TUI dashboard for [Claude Code](https://claude.com/claude-code): watch every session, its subagents and your headless workers, across multiple accounts, in one live panel.
+*Pronounced "hive".*
+
+[![Tests](../../actions/workflows/tests.yml/badge.svg)](../../actions/workflows/tests.yml)
 
 > The interface is available in English and Spanish (`idioma` in the config, or your `LANG`). This README is in English; the
 > screenshots show the English interface.
 
-![Cards view: one card per agent, with a tray of things that need you](docs/screenshots/cards-en.png)
+![Animated demo that loops through jAIv's views on made-up data: the cards, the families tree, the swarm map, the lanes timeline and a worker's question](docs/screenshots/demo-en.svg)
 
 ## Why
 
@@ -24,28 +27,30 @@ question, a worker that answered `pregunta`, `bloqueado` or `error`. A session t
 (also when it has shell commands running in the background): it does not go to the tray. An exhausted account is flagged on the usage line.
 Health alarms (loops, stalled sessions, high context) go on a separate line.
 
+![Cards view: one card per agent with its repo, state and last message, and a tray at the top listing the worker that needs you](docs/screenshots/cards-en.png)
+
 **Families.** When an orchestrator launches workers or subagents, jAIv groups them: `g` draws each family as a tree.
 
-![Families as a tree, compact cards](docs/screenshots/families-en.png)
+![Families view: an orchestrator with its subagent and four workers drawn as a tree of compact cards, and two loose sessions apart](docs/screenshots/families-en.png)
 
 **Swarm map** (`m`) and **lanes** (`l`). The map shows each orchestrator over its children; lanes put every agent on a
 timeline (tools, waits, questions, failures, PRs) that you can zoom from 30 minutes to 8 hours (jAIv remembers the zoom).
 A vertical rule marks "now" at the right edge, and the empty part of the night (22:00–07:00, local time) is lightly shaded.
 
-![Swarm map](docs/screenshots/map-en.png)
-![Lanes](docs/screenshots/lanes-en.png)
+![Swarm map: the orchestrator on top and its workers and subagent below, each box showing its state](docs/screenshots/map-en.png)
+![Lanes view: one timeline per agent over 30 minutes, with markers for tools, questions, failures and pull requests](docs/screenshots/lanes-en.png)
 
 **Detail with the pending question.** Open any agent to see its steps, turns, conversation with its orchestrator,
 prompts and the exact command running. If it is waiting for you, the question comes first, in full. On a terminal of 160
 columns or more, a column of compact cards sits to the right of the detail, in the same order as the grid; click one to
 open that agent.
 
-![Detail of a worker that asked a question](docs/screenshots/detail-question-en.png)
+![Detail of a worker that asked a question: the question comes first, in full, with two options, then the steps and tabs](docs/screenshots/detail-question-en.png)
 
 **Accounts** (`a`). Any number of accounts, each with a letter and a color. Plan usage per account (5-hour and weekly
 limits, with reset time), who orchestrates whom across accounts, and memory use of the Claude processes.
 
-![Accounts](docs/screenshots/accounts-en.png)
+![Accounts view: a table with plan, weekly and 5-hour usage, agents by state and tokens for each account, with memory use below](docs/screenshots/accounts-en.png)
 
 **Orchestration metrics.** The header and each family title show tokens (input, cache and output, counted once per
 response), the share spent by the orchestrator against its workers (amber above 60 %), cost and PRs. Under a family title:
@@ -84,7 +89,7 @@ send that option as the reply, `r` types a free reply and `x` pressed twice with
 to resume the session (in its folder, with its account), `w` opens its last PR and, on a worker of a registered
 launcher, `b` re-sends its original brief, the worker's first request, never a later reply (read from its transcript; the action is not offered when there is none).
 
-![Quick view under the cards](docs/screenshots/quick-view-en.png)
+![Quick view: the cards grid with a panel below previewing the selected worker's state and last message](docs/screenshots/quick-view-en.png)
 
 **One line per session.** With `[resumen] cuenta = "work"` (a `[[cuenta]]` name) jAIv asks that account's `claude -p
 --model haiku` for a one-line summary of each session, in the background, at most every 30 s per session and only if
@@ -106,9 +111,9 @@ hours (`jaiv arbol -w` keeps it live).
 
 | | |
 |---|---|
-| ![PRs](docs/screenshots/prs-en.png) | ![Tree](docs/screenshots/tree-en.png) |
+| ![PRs view: a table of the pull requests the agents opened, with the agent that opened each](docs/screenshots/prs-en.png) | ![Output of jaiv arbol: a text tree of an orchestrator, its subagent and its workers](docs/screenshots/tree-en.png) |
 
-SVG versions of every screenshot are in [docs/screenshots](docs/screenshots). They are generated from synthetic data
+SVG versions of every screenshot, with a title and a description for screen readers, are in [docs/screenshots](docs/screenshots). They are generated from synthetic data
 (see [Tests and demo](#tests-and-demo)), never from real sessions.
 
 ## Install
@@ -342,11 +347,32 @@ One tab-separated line per task or reply, appended **before** the worker starts 
 | 6 | Optional: config folder of the worker's account | `/home/alice/.claude-work` |
 
 Lines with other column counts are ignored, and a row whose parent and worker are the same id is dropped.
+The full specification (versions, how jAIv reads it, how to extend it) is in [`docs/padres-tsv.md`](docs/padres-tsv.md);
 [`examples/README.md`](examples/README.md) has the details of the result files.
 
 How a session is assigned to an account, in order: the `session-owner` line in its transcript, the live
 `<config_dir>/sessions/<pid>.json`, the `CLAUDE_CONFIG_DIR` of its running process, the config folder in
 `padres.tsv`, and the `projects/` folder it lives in (shown as `name?`). If none of those tells, it shows `?`.
+
+## Similar tools
+
+Other tools look at Claude Code sessions too. In short:
+
+- **Agent view in Claude Code** (`claude agents`). Anthropic's own screen, built into Claude Code: it lists your
+  background sessions by state and lets you reply to them. Per its documentation it does not list the subagents a
+  session spawns as separate rows, nor interactive sessions open in other terminals until you background them.
+  jAIv is read-only on your transcripts, draws subagents and headless workers in their orchestrator's family and spans
+  several accounts. If you only use background sessions of one account, the built-in view may be all you need.
+- **claudectl** ([docs.rs](https://docs.rs/crate/claudectl/latest)). A third-party terminal dashboard for several
+  Claude Code sessions: it reads the same local files and `ps`, and offers actions from the dashboard such as
+  jumping to a session's terminal. Its newer versions add features (approvals, budgets) that jAIv does not have.
+- **ccmon**. The name is shared by several unrelated projects: some show usage and cost from session files or
+  OpenTelemetry, others live session and subagent status. None of those listed groups headless workers launched from
+  another account under their orchestrator.
+
+What jAIv is for: many agents, with workers delegated to a second account, seen as families, and what needs a human
+pulled to the top. This comparison rests on the other tools' public descriptions, not on running them side by side:
+check their pages for what they do today.
 
 ## Needs-you signals and alerts
 
@@ -440,9 +466,9 @@ jAIv only reads local files and opens no network connection of its own. The exce
 ## Tests and demo
 
 ```sh
-python3 -m unittest discover -s tests          # hundreds of tests, about 30 seconds
+python3 -m unittest discover -s tests          # hundreds of tests, about 30 seconds (also run by CI on Ubuntu and macOS)
 python3 tools/demo.py                          # the panel on synthetic data, in a throwaway HOME
-python3 tools/demo.py --screenshots            # regenerate docs/screenshots: English (*-en) and Spanish (SVG, and PNG if Chrome is installed)
+python3 tools/demo.py --screenshots            # regenerate docs/screenshots: English (*-en) and Spanish (SVG, the animated demo*.svg, and PNG if Chrome is installed)
 ```
 
 The tests build their own transcripts in temporary folders: they do not read your sessions or run `/usage`. The demo

@@ -3,11 +3,14 @@
 Usan transcripts armados en carpetas temporales: no leen tus sesiones reales ni ejecutan /usage.
 """
 import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, time, types, unittest, uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = os.environ.get("JAIV_SCRIPT", str(REPO / "jaiv"))
+sys.path.insert(0, str(REPO / "tools"))
+import ansi2svg, demo  # noqa: E402
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -74,6 +77,11 @@ def en(entrada, ts):
     return entrada | {"timestamp": ts}
 
 
+SOLO_MACOS_PS_E = unittest.skipUnless(sys.platform == "darwin", "el entorno de un proceso se lee con `ps -E`, que solo tiene macOS")
+CON_ZSH = unittest.skipUnless(shutil.which("zsh"), "sin zsh")
+PATH_DE_DELEGATE = f"{os.environ['PATH']}:/opt/homebrew/bin"  # el que usa la prueba de delegate
+CON_DELEGATE = unittest.skipUnless(all(shutil.which(x, path=PATH_DE_DELEGATE) for x in ("zsh", "jq", "uuidgen")), "delegate necesita zsh, jq y uuidgen")
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -92,6 +100,19 @@ class Base(unittest.TestCase):
         m.procesos_vivos = lambda: {}  # ni su árbol de procesos
         self._gh = m.GH
         m.GH = "gh-que-no-existe-en-tests"  # ni el gh real: un PR de prueba no se consulta en GitHub
+        # ni tus cuentas ni tu claude: dos cuentas con sesión iniciada en un HOME propio (las de ConCuentas) y un claude por cuenta que no hace nada
+        home = self.tmp / "home"
+        for carpeta, uid, identidad in ((".claude", UUID_P, home / ".claude.json"), (".claudedelegate", UUID_S, None)):
+            (home / carpeta).mkdir(parents=True)
+            (identidad or home / carpeta / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": uid}}))
+        self.addCleanup(setattr, m, "HOME", m.HOME)
+        m.HOME = home
+        (self.tmp / "claude-bin").mkdir()
+        for nombre in ("claude", "claudedelegate"):
+            (self.tmp / "claude-bin" / nombre).write_text("#!/bin/sh\nexit 0\n")
+            (self.tmp / "claude-bin" / nombre).chmod(0o755)
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ["PATH"])
+        os.environ["PATH"] = f"{self.tmp / 'claude-bin'}:{os.environ['PATH']}"
 
     def tearDown(self):
         m.en_curso = self._en_curso
@@ -1149,7 +1170,8 @@ class MetricasDeSesion(Base):
 
     def tarjeta(self, entradas, W=90):
         p = self.panel(entradas)
-        return sin_color("\n".join(p.card(p.items[0], W, 0, False, time.time())))
+        s1 = next(it for it in p.items if it["sid"] == "s1")  # con otras sesiones de la prueba, el empate de hora decide quién va primero
+        return sin_color("\n".join(p.card(s1, W, 0, False, time.time())))
 
     # 1. velocidad de contexto
     def crece(self, *puntos):
@@ -4361,6 +4383,7 @@ class IdentidadDeCuenta(ConCuentas):
         self.viva(self.s_dir, RAIZ)
         self.assertEqual(self.cuentas_de()[1], {RAIZ: "principal"})
 
+    @SOLO_MACOS_PS_E
     def test_la_config_del_proceso_vivo_de_verdad(self):
         sids = {str(uuid.uuid4()): str(self.s_dir), str(uuid.uuid4()): None}  # sin la variable: ~/.claude
         for sid, carpeta in sids.items():
@@ -5094,7 +5117,10 @@ class UsoPorCuenta(Maquina):
         self.assertIsNone(u.proyeccion("principal", "Fable"))
 
     def test_si_el_limite_se_reinicio_con_el_panel_cerrado_solo_cuenta_la_ventana_nueva(self):
-        casos = {"con fecha": (reset_en(-3 * 3600), reset_en(4.5 * 3600)), "solo la hora": ("1pm", "6pm")}
+        def solo_la_hora(segundos):  # «6pm», como lo escribe /usage: la hora entera, a `segundos` desde ahora
+            h = time.localtime(time.time() + segundos).tm_hour
+            return f"{h % 12 or 12}{'am' if h < 12 else 'pm'}"
+        casos = {"con fecha": (reset_en(-3 * 3600), reset_en(4.5 * 3600)), "solo la hora": (solo_la_hora(-5 * 3600), solo_la_hora(5 * 3600))}
         for nombre, (viejo, nuevo) in casos.items():
             with self.subTest(nombre):
                 shutil.rmtree(m.ESTADO, ignore_errors=True)
@@ -6011,9 +6037,10 @@ class SextaColumna(Maquina):
                          [("delegate", RAIZ, "/r"), ("?", RAIZ, "/r")])
         self.assertRegex(sin_color(m.render(24)[0]), r"bbbbbbbb implementar r \[delegate·")
 
+    @CON_DELEGATE
     def test_delegate_escribe_la_sexta_columna(self):
         self.programa("claude", """echo '{"session_id":"abc","structured_output":{"estado":"terminado","respuesta":"ok"}}'""")
-        env = os.environ | {"HOME": str(self.home), "DELEGATE_CONFIG_DIR": str(self.s_dir), "PATH": f"{self.bin}:{os.environ['PATH']}:/opt/homebrew/bin"}
+        env = os.environ | {"HOME": str(self.home), "DELEGATE_CONFIG_DIR": str(self.s_dir), "PATH": f"{self.bin}:{PATH_DE_DELEGATE}"}
         r = subprocess.run([DELEGATE, "explorar", "-C", str(self.tmp), "hola"], capture_output=True, text=True, env=env, timeout=60)
         self.assertIn("ESTADO: terminado", r.stdout, r.stderr)
         (fila,) = (self.runs / "padres.tsv").read_text().splitlines()
@@ -6611,7 +6638,7 @@ class PadreDeProceso(Maquina):
             "time.sleep(20)\n")
         (self.scripts / "padre.py").write_text(
             "import subprocess, sys, time\n"
-            f"subprocess.Popen([sys.executable, '-I', {str(self.scripts / 'intermedio.py')!r}, sys.argv[1], sys.argv[2]])\n"
+            f"subprocess.Popen([{sys.executable!r}, '-I', {str(self.scripts / 'intermedio.py')!r}, sys.argv[1], sys.argv[2]])\n"
             "time.sleep(20)\n")
         self.addCleanup(self.matar)
 
@@ -6644,11 +6671,12 @@ class PadreDeProceso(Maquina):
         self.sesion(RAIZ, [user("orquesta")])
         self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
         self.lanzar("padre.py", HIJO, HIJO2, "--resume", RAIZ)  # el entorno del hijo apunta a otra sesión: manda el árbol
-        self.esperar(RAIZ, HIJO)
+        self.esperar("espera.py")  # el hijo, que nace después que su padre (la línea del padre ya trae ambos ids)
         its = self.items()
         self.assertEqual((its[HIJO]["padre"], its[HIJO]["fam"], its[RAIZ]["fam"], its[RAIZ]["padre"]), (RAIZ, RAIZ, RAIZ, None))
         self.assertEqual((its[HIJO]["worker"], its[HIJO]["tipo"]), (False, "headless"))  # sin padres.tsv no hay resultados de delegate
 
+    @SOLO_MACOS_PS_E
     def test_el_hijo_con_session_id_en_el_entorno_cuelga_de_esa_sesion(self):
         self.sesion(RAIZ, [user("orquesta")])
         self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
@@ -6657,6 +6685,7 @@ class PadreDeProceso(Maquina):
         its = self.items()
         self.assertEqual((its[HIJO]["padre"], its[HIJO]["fam"]), (RAIZ, RAIZ))
 
+    @SOLO_MACOS_PS_E
     def test_el_id_del_hijo_sale_de_sessions_pid_json_si_no_trae_flag(self):
         self.sesion(RAIZ, [user("orquesta")])
         self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
@@ -9005,8 +9034,11 @@ class Distribucion(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stdout.strip(), "complete -F _jaiv jaiv")
 
-    def test_las_completions_son_sintaxis_valida(self):
+    def test_la_completion_de_bash_es_sintaxis_valida(self):
         self.assertEqual(subprocess.run(["/bin/bash", "-n", str(self.COMPLETIONS / "jaiv.bash")]).returncode, 0)
+
+    @CON_ZSH
+    def test_la_completion_de_zsh_es_sintaxis_valida(self):
         zsh = shutil.which("zsh")
         self.assertIsNotNone(zsh)
         r = subprocess.run([zsh, "-n", str(self.COMPLETIONS / "jaiv.zsh")], capture_output=True, text=True)
@@ -9024,10 +9056,12 @@ class Distribucion(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         return r.stdout.strip()
 
+    @CON_ZSH
     def test_zsh_registra_la_completion_con_source_tras_compinit(self):
         prog = 'autoload -U compinit; compinit -u -D; source "$1"; print -r -- "$_comps[jaiv]"'
         self.assertEqual(self.zsh(prog, str(self.COMPLETIONS / "jaiv.zsh")), "_jaiv")
 
+    @CON_ZSH
     def test_zsh_registra_la_completion_desde_el_fpath(self):
         with tempfile.TemporaryDirectory() as d:
             shutil.copy(self.COMPLETIONS / "jaiv.zsh", Path(d) / "_jaiv")
@@ -9059,6 +9093,7 @@ class Distribucion(unittest.TestCase):
             os.write(fd, b"\x03exit\n")
             return salida
 
+    @CON_ZSH
     def test_zsh_ofrece_los_subcomandos_solo_en_la_primera_posicion(self):
         primera = self.tabular_en_zsh("jaiv ")
         for sub in self.subcomandos():
@@ -9103,6 +9138,167 @@ class Distribucion(unittest.TestCase):
     def test_la_man_page_pasa_el_lint_de_mandoc(self):
         r = subprocess.run(["mandoc", "-T", "lint", str(self.MAN)], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
+class CapturasYDocumentacion(Base):
+    """Lo que viaja con el repo para quien lo encuentra: SVG accesibles, demo animada, CI, spec de padres.tsv y README."""
+    SVG = "{http://www.w3.org/2000/svg}"
+    SHOTS, README = REPO / "docs/screenshots", REPO / "README.md"
+    SPEC, CI = REPO / "docs/padres-tsv.md", REPO / ".github/workflows/tests.yml"
+    IDIOMAS = (("en", "-en"), ("es", ""))
+
+    def raiz(self, archivo):
+        return ET.parse(archivo).getroot()
+
+    def hijo(self, raiz, nombre):
+        encontrados = raiz.findall(self.SVG + nombre)
+        self.assertEqual(len(encontrados), 1, f"{nombre} directo bajo <svg>")
+        return encontrados[0]
+
+    def test_el_svg_lleva_title_y_desc_enlazados_y_escapados(self):
+        raiz = ET.fromstring(ansi2svg.to_svg("hola", 20, 2, "jaiv", label="Cards <view> & more", desc="One card per agent."))
+        titulo, desc = self.hijo(raiz, "title"), self.hijo(raiz, "desc")
+        self.assertEqual((titulo.text, desc.text), ("Cards <view> & more", "One card per agent."))
+        self.assertEqual(raiz.get("role"), "img")
+        self.assertEqual((raiz.get("aria-labelledby"), raiz.get("aria-describedby")), (titulo.get("id"), desc.get("id")))
+
+    def animada(self, **kw):
+        cuadros = [("uno", "jaiv — uno"), ("dos", "jaiv — dos"), ("tres", "jaiv — tres")]
+        return ET.fromstring(ansi2svg.to_animated_svg(cuadros, 20, 2, label="Demo", desc="Tres vistas.", **kw))
+
+    def test_la_animacion_es_xml_con_un_grupo_por_cuadro_y_su_title_y_desc(self):
+        raiz = self.animada()
+        self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), ("Demo", "Tres vistas."))
+        grupos = [g for g in raiz.findall(self.SVG + "g") if "f" in g.get("class", "").split()]
+        self.assertEqual(len(grupos), 3)
+        for grupo, palabra in zip(grupos, ("uno", "dos", "tres")):
+            self.assertIn(palabra, "".join(grupo.itertext()))
+
+    def test_la_animacion_pasa_un_cuadro_tras_otro_y_se_queda_quieta_si_se_pide_menos_movimiento(self):
+        css = self.hijo(self.animada(seconds=2), "style").text
+        for n in range(3):
+            self.assertRegex(css, rf"@keyframes f{n}\b")
+            self.assertRegex(css, rf"\.f{n}\s*\{{[^}}]*animation:\s*f{n} 6(\.0)?s ")  # 3 cuadros × 2 s
+        reducido = re.search(r"@media \(prefers-reduced-motion: reduce\)\s*\{(.*)\}\s*$", css, re.S)
+        self.assertIsNotNone(reducido)
+        self.assertIn("animation: none", reducido[1])
+        self.assertRegex(reducido[1], r"\.f0\s*\{[^}]*opacity: 1")
+
+    def test_en_cada_instante_del_ciclo_se_ve_un_solo_cuadro_y_en_orden(self):
+        css = self.hijo(self.animada(), "style").text
+        def opacidad(n, pct):  # la última parada de @keyframes fN que no pasa de pct (los saltos son bruscos)
+            paradas = re.search(rf"@keyframes f{n} \{{(.*?)\}} \}}", css, re.S)[1]
+            vistas = [(float(p), float(o)) for p, o in re.findall(r"([\d.]+)%\{opacity:([\d.]+)\}", paradas) if float(p) <= pct]
+            return vistas[-1][1]
+        for pct in (0, 10, 33.3, 33.34, 50, 66.66, 66.7, 90, 100):
+            self.assertEqual([opacidad(n, pct) for n in range(3)], [1.0 * (n == min(int(pct * 3 // 100), 2)) for n in range(3)], pct)
+
+    def test_el_demo_arma_cada_svg_con_su_descripcion_y_la_animacion_con_los_cuadros_pedidos(self):
+        for idioma, _ in self.IDIOMAS:
+            raiz = ET.fromstring(demo.captura("map", idioma, "hola", 3, "jaiv — map"))
+            self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), demo.DESCRIPCIONES["map"][idioma])
+            cuadros = {n: (f"texto-{n}", f"jaiv — {n}") for n in demo.ANIMACION}
+            raiz = ET.fromstring(demo.animacion(idioma, cuadros))
+            self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), demo.ANIMACION_TEXTOS[idioma])
+            grupos = [g for g in raiz.findall(self.SVG + "g") if "f" in g.get("class", "").split()]
+            self.assertEqual(len(grupos), len(demo.ANIMACION))
+            for g, n in zip(grupos, demo.ANIMACION):
+                self.assertIn(f"texto-{n}", "".join(g.itertext()))
+
+    def test_cada_captura_del_demo_se_describe_en_los_dos_idiomas(self):
+        nombres = [s[0] for s in demo.SCREENSHOTS]
+        self.assertEqual(sorted(demo.DESCRIPCIONES), sorted(nombres))
+        for nombre, textos in demo.DESCRIPCIONES.items():
+            for idioma, _ in self.IDIOMAS:
+                with self.subTest(nombre, idioma=idioma):
+                    titulo, desc = textos[idioma]
+                    self.assertGreaterEqual(len(titulo.split()), 3)
+                    self.assertGreaterEqual(len(desc.split()), 12)
+            self.assertNotEqual(textos["en"], textos["es"])
+        self.assertTrue(set(demo.ANIMACION) <= set(nombres))
+
+    def test_las_capturas_del_repo_traen_el_title_y_desc_del_generador(self):
+        for nombre, textos in demo.DESCRIPCIONES.items():
+            for idioma, sufijo in self.IDIOMAS:
+                with self.subTest(nombre, idioma=idioma):
+                    raiz = self.raiz(self.SHOTS / f"{nombre}{sufijo}.svg")
+                    self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), textos[idioma])
+
+    def test_la_demo_animada_del_repo_es_xml_liviana_y_trae_todos_los_cuadros(self):
+        for idioma, sufijo in self.IDIOMAS:
+            with self.subTest(idioma):
+                archivo = self.SHOTS / f"demo{sufijo}.svg"
+                self.assertLess(archivo.stat().st_size, 1_000_000)
+                raiz = self.raiz(archivo)
+                self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), demo.ANIMACION_TEXTOS[idioma])
+                grupos = [g for g in raiz.findall(self.SVG + "g") if "f" in g.get("class", "").split()]
+                self.assertEqual(len(grupos), len(demo.ANIMACION))
+
+    def imagenes_del_readme(self):
+        texto = self.README.read_text()
+        return re.findall(r"!\[([^\]]*)\]\(([^)]+)\)", texto) + [(a, s) for s, a in re.findall(r'<img src="([^"]+)" alt="([^"]*)"', texto)]
+
+    def test_cada_imagen_del_readme_existe_y_tiene_un_alt_descriptivo_y_unico(self):
+        insignia = "[![Tests](../../actions/workflows/tests.yml/badge.svg)](../../actions/workflows/tests.yml)"
+        self.assertIn(insignia, self.README.read_text())  # relativa al repo: no lleva el nombre de nadie
+        imagenes = [i for i in self.imagenes_del_readme() if not i[1].startswith("../../")]
+        self.assertGreaterEqual(len(imagenes), 8)
+        self.assertIn("docs/screenshots/demo-en.svg", [ruta for _, ruta in imagenes])
+        self.assertEqual(len({alt for alt, _ in imagenes}), len(imagenes))
+        for alt, ruta in imagenes:
+            with self.subTest(ruta):
+                self.assertTrue((REPO / ruta).is_file())
+                self.assertGreaterEqual(len(alt.split()), 5, alt)
+
+    def test_el_readme_abre_con_las_palabras_que_se_buscan_y_compara_con_herramientas_parecidas(self):
+        lineas = self.README.read_text().splitlines()
+        self.assertEqual(lineas[0], "# jAIv")
+        primera = next(ln for ln in lineas[1:] if ln.strip())
+        for palabra in ("Claude Code", "TUI dashboard", "subagents", "headless workers", "multiple accounts"):
+            self.assertIn(palabra, primera)
+        similares = self.README.read_text().split("\n## Similar tools\n", 1)[1].split("\n## ", 1)[0]
+        for herramienta in ("claude agents", "claudectl", "ccmon"):
+            self.assertIn(herramienta, similares)
+
+    def test_el_workflow_corre_la_suite_en_python_3_11_a_3_13_sobre_ubuntu_y_macos(self):
+        yml = self.CI.read_text()
+        lista = lambda clave: re.findall(r"[\w.-]+", re.search(rf"^\s*{clave}:\s*\[(.*)\]\s*$", yml, re.M)[1])
+        self.assertEqual(lista("python-version"), ["3.11", "3.12", "3.13"])
+        self.assertEqual(lista("os"), ["ubuntu-latest", "macos-latest"])
+        self.assertIn("runs-on: ${{ matrix.os }}", yml)
+        self.assertIn("python-version: ${{ matrix.python-version }}", yml)
+        self.assertIn("python -m unittest discover -s tests", yml)
+        self.assertRegex(yml, r"(?m)^on:\n(?:  .*\n)*?  pull_request:")
+        self.assertRegex(yml, r"(?m)^on:\n(?:  .*\n)*?  push:")
+
+    def bloque_tsv(self, marca):
+        """Las filas del bloque ```<marca> de la spec, con sus tabuladores."""
+        texto = self.SPEC.read_text()
+        bloque = re.search(rf"```{marca}\n(.*?)```", texto, re.S)
+        self.assertIsNotNone(bloque, marca)
+        return bloque[1].splitlines()
+
+    def leidas(self, lineas):
+        runs = self.tmp / "runs"
+        runs.mkdir(exist_ok=True)
+        (runs / "padres.tsv").write_text("\n".join(lineas) + "\n")
+        m.RUNS = runs
+        self.addCleanup(setattr, m, "RUNS", None)
+        return m.filas_registro()
+
+    def test_la_spec_de_padres_tsv_esta_enlazada_y_sus_ejemplos_los_lee_jaiv_tal_cual(self):
+        self.assertIn("docs/padres-tsv.md", self.README.read_text())
+        self.assertIn("padres-tsv.md", (REPO / "examples/README.md").read_text())
+        validas = self.bloque_tsv("tsv")
+        self.assertGreaterEqual({len(ln.split("\t")) for ln in validas}, {5, 6})
+        filas = self.leidas(validas)
+        self.assertEqual([(f[1], f[2], f[3], f[4], f[5]) for f in filas],
+                         [tuple((ln.split("\t") + [""])[1:6]) for ln in validas])
+
+    def test_la_spec_de_padres_tsv_dice_que_filas_ignora_jaiv(self):
+        ignoradas = self.bloque_tsv("tsv ignored")
+        self.assertGreaterEqual(len(ignoradas), 3)
+        self.assertEqual(self.leidas(ignoradas), [])
 
 
 if __name__ == "__main__":

@@ -26,17 +26,9 @@ delegate reply <session_id> -C ~/code/app "Use option B"
 
 ## The `padres.tsv` format
 
-jAIv reads `<config_dir>/runs/padres.tsv`, so any launcher that writes it gets the same family views.
-One tab-separated line per task or reply, appended **before** the worker starts:
-
-| # | Field | Example |
-|---|---|---|
-| 1 | Timestamp, ISO 8601 UTC | `2026-01-15T14:03:09Z` |
-| 2 | Parent session id (`CLAUDE_CODE_SESSION_ID`), or `sin-padre` if launched outside Claude | `11111111-2222-3333-4444-555555555555` |
-| 3 | Worker session id | `66666666-7777-8888-9999-000000000000` |
-| 4 | Role (free text); `reply` marks a follow-up turn | `implementar` |
-| 5 | Working directory | `/home/alice/code/app` |
-| 6 | Optional: config folder of the worker's account | `/home/alice/.claude-work` |
+jAIv reads `<config_dir>/runs/padres.tsv`, so any launcher that writes it gets the same family views. `delegate` appends
+one six-column line per task or reply, before the worker starts. The columns, the five-column variant, what jAIv does with
+each one and how to extend the format are in [`docs/padres-tsv.md`](../docs/padres-tsv.md).
 
 ## Worker results
 

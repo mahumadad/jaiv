@@ -124,7 +124,8 @@ def shape(ch, x, y, color, bold):
     return None
 
 
-def to_svg(text, cols=160, rows=None, title=""):
+def scene(text, cols, rows, title):
+    """→ (width, height, svg elements) of one terminal screen, with the window bar when there is a title."""
     lines = parse(text.rstrip("\n"), cols)
     if rows is None:
         rows = len(lines)
@@ -159,11 +160,48 @@ def to_svg(text, cols=160, rows=None, title=""):
         head = [f'<circle cx="{PAD + 6 + 18 * i}" cy="16" r="5.5" fill="{c}"/>'
                 for i, c in enumerate(("#ff5f57", "#febc2e", "#28c840"))]
         head.append(f'<text x="{width / 2:.0f}" y="20" fill="#8b949e" text-anchor="middle">{escape(title)}</text>')
-    return "\n".join([
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        'font-family="Menlo, \'DejaVu Sans Mono\', Consolas, \'Liberation Mono\', monospace" '
-        'font-size="14">',
-        f'<rect width="{width}" height="{height}" rx="8" fill="{BG}"/>', *head, *body, "</svg>", ""])
+    return width, height, [*head, *body]
+
+
+def svg_open(width, height, label, desc):
+    """The <svg> tag plus <title> and <desc> (what a screen reader says about the image), when there is a label."""
+    tag = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+           'font-family="Menlo, \'DejaVu Sans Mono\', Consolas, \'Liberation Mono\', monospace" font-size="14"')
+    if not label:
+        return [tag + ">"]
+    tag += ' role="img" aria-labelledby="svg-title" aria-describedby="svg-desc">'
+    return [tag, f'<title id="svg-title">{escape(label)}</title>', f'<desc id="svg-desc">{escape(desc)}</desc>']
+
+
+def to_svg(text, cols=160, rows=None, title="", label="", desc=""):
+    """title is the text on the window bar; label and desc are the accessible <title> and <desc>."""
+    width, height, body = scene(text, cols, rows, title)
+    return "\n".join([*svg_open(width, height, label, desc),
+                      f'<rect width="{width}" height="{height}" rx="8" fill="{BG}"/>', *body, "</svg>", ""])
+
+
+def to_animated_svg(frames, cols=160, rows=None, label="", desc="", seconds=3.0):
+    """frames: [(terminal text, window title)]. A CSS loop shows one after another, `seconds` each; with
+    prefers-reduced-motion it stays on the first."""
+    scenes = [scene(text, cols, rows, title) for text, title in frames]
+    width, height = scenes[0][:2]
+    n, total = len(scenes), seconds * len(scenes)
+    css = [".f{opacity:0}"]
+    for i in range(n):
+        a, b = i / n * 100, (i + 1) / n * 100
+        stops = [(0, 0)] if i else [(0, 1)]
+        if i:
+            stops += [(a - 0.01, 0), (a, 1)]
+        stops += [(b - 0.01, 1), (b, 0)] if i < n - 1 else [(100, 1)]
+        if i < n - 1:
+            stops.append((100, 0))
+        steps = " ".join(f"{pct:.2f}%{{opacity:{o}}}" for pct, o in stops)
+        css.append(f"@keyframes f{i} {{ {steps} }}")
+        css.append(f".f{i} {{ animation: f{i} {total:g}s linear infinite }}")
+    css.append("@media (prefers-reduced-motion: reduce) { .f { animation: none } .f0 { opacity: 1 } }")
+    groups = [f'<g class="f f{i}">\n' + "\n".join(body) + "\n</g>" for i, (_, _, body) in enumerate(scenes)]
+    return "\n".join([*svg_open(width, height, label, desc), "<style>", *css, "</style>",
+                      f'<rect width="{width}" height="{height}" rx="8" fill="{BG}"/>', *groups, "</svg>", ""])
 
 
 if __name__ == "__main__":
