@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Installs jAIv: copies ./jaiv into ~/.local/bin and runs `jaiv doctor`. Safe to run again.
 # JAIV_BIN_DIR changes the destination (default ~/.local/bin).
 set -eu

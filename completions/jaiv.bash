@@ -1,4 +1,5 @@
 # bash completion for jaiv. Source it, or put it in a bash-completion directory.
+# SPDX-License-Identifier: MIT
 _jaiv() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local prev=${COMP_WORDS[COMP_CWORD-1]}

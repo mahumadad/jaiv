@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """ANSI terminal text → SVG, standard library only.
 
   python3 tools/ansi2svg.py [--cols N] < capture.ansi > capture.svg

@@ -1,4 +1,5 @@
 #!/bin/zsh
+# SPDX-License-Identifier: MIT
 # delegate — delega una tarea a un Claude headless en otra cuenta (gasta su cuota, no la de quien orquesta).
 # Ejemplo opcional de lanzador compatible con jAIv; jAIv funciona sin él.
 #

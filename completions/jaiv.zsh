@@ -1,4 +1,5 @@
 #compdef jaiv
+# SPDX-License-Identifier: MIT
 # zsh completion for jaiv. Copy this file as _jaiv into a directory of your $fpath,
 # or source it after compinit.
 

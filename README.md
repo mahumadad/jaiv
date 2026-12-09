@@ -490,4 +490,4 @@ converter from terminal output to SVG used for the screenshots.
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+License: MIT. See [LICENSE](LICENSE).

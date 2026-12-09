@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Synthetic data for jAIv: a throwaway HOME with two accounts and made-up sessions.
 
   python3 tools/demo.py                  build it, open the panel on it, delete it on exit

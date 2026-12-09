@@ -9478,6 +9478,37 @@ class Distribucion(unittest.TestCase):
         r = subprocess.run(["mandoc", "-T", "lint", str(self.MAN)], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
+    def versionados(self):
+        salida = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True).stdout
+        archivos = [REPO / n for n in salida.decode().split("\0") if n]
+        self.assertIn(REPO / "LICENSE", archivos)  # el listado es el del repo de verdad
+        return archivos
+
+    def test_la_licencia_es_mit_con_titular_y_ano(self):
+        lineas = (REPO / "LICENSE").read_text().splitlines()
+        self.assertEqual(lineas[0], "MIT License")
+        self.assertRegex(lineas[2], r"^Copyright \(c\) 2026 [\w-]+$")
+        self.assertIn("Permission is hereby granted, free of charge", "\n".join(lineas))
+
+    def test_ningun_archivo_versionado_conserva_la_licencia_anterior(self):
+        gnu = ("GNU " + "General Public License").encode()  # armada aquí para que este archivo no la contenga
+        con_gnu = [str(a.relative_to(REPO)) for a in self.versionados() if gnu.lower() in a.read_bytes().lower()]
+        self.assertEqual(con_gnu, [])
+
+    def test_readme_y_man_page_dicen_mit(self):
+        self.assertIn("License: MIT", (REPO / "README.md").read_text())
+        self.assertRegex(self.seccion_man("LICENSE"), r"MIT License")
+
+    def test_los_archivos_que_se_instalan_llevan_la_linea_spdx_mit(self):
+        spdx = "SPDX-License-Identifier: MIT"
+        self.assertEqual(Path(SCRIPT).read_text().splitlines()[1], f"# {spdx}")  # bajo el shebang, que sigue en la línea 1
+        self.assertEqual(Path(SCRIPT).read_text().splitlines()[0], "#!/usr/bin/env -S python3 -I")
+        archivos = [*sorted((REPO / "tools").glob("*.py")), REPO / "examples/delegate", REPO / "install.sh",
+                    *sorted((REPO / "completions").iterdir())]
+        self.assertGreaterEqual(len(archivos), 6)
+        sin_linea = [a.name for a in archivos if f"# {spdx}" not in a.read_text().splitlines()[:2]]
+        self.assertEqual(sin_linea, [])
+
 
 class CapturasYDocumentacion(Base):
     """Lo que viaja con el repo para quien lo encuentra: SVG accesibles, demo animada, CI, spec de padres.tsv y README."""

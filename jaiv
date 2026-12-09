@@ -1,4 +1,5 @@
 #!/usr/bin/env -S python3 -I
+# SPDX-License-Identifier: MIT
 """jAIv (se lee "hive") — ve en vivo a todos tus agentes de Claude Code, de todas tus cuentas.
 
   jaiv [-m min]                 panel en vivo: una tarjeta por agente (escritorio, terminal, headless
