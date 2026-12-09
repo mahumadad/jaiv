@@ -1,0 +1,30 @@
+[
+  {
+    "pid": 41001,
+    "cwd": "/home/alice/code/app",
+    "kind": "interactive",
+    "startedAt": 1786000000000,
+    "sessionId": "11110000-aaaa-4000-8000-000000000001",
+    "name": "app-1a",
+    "status": "busy"
+  },
+  {
+    "pid": 41002,
+    "cwd": "/home/alice/code/app",
+    "kind": "interactive",
+    "startedAt": 1786000100000,
+    "sessionId": "11110000-aaaa-4000-8000-000000000002",
+    "name": "app-2b",
+    "status": "waiting",
+    "waitingFor": "permission prompt"
+  },
+  {
+    "pid": 41003,
+    "cwd": "/home/alice/code/api",
+    "kind": "interactive",
+    "startedAt": 1786000200000,
+    "sessionId": "11110000-aaaa-4000-8000-000000000003",
+    "name": "api-3c",
+    "status": "idle"
+  }
+]

@@ -232,6 +232,9 @@ def build(home):
                                             (work, WORK_UUID, "Team", work / ".claude.json")):
         folder.mkdir(parents=True)
         oauth_file.write_text(json.dumps({"oauthAccount": {"accountUuid": uuid_, "planDisplayName": plan}}))
+        # the demo sessions run in bypass: a PreToolUse hook keeps the «bypass sin guard» alert off the screenshots
+        (folder / "settings.json").write_text(json.dumps(
+            {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}]}}))
 
     shop = "/home/alice/code/acme-shop"
     o, sub, i, c, d, e, a, k = sessions(shop)

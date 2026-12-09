@@ -8,11 +8,13 @@
   jaiv --sin-uso                no lanza /usage: muestra solo la lectura guardada si es reciente
   jaiv arbol [-w] [horas]       árbol orquestador → workers → subagentes (-w en vivo)
   jaiv doctor                   qué detecta en esta máquina; ofrece guardar ~/.config/jaiv/config.toml
+  jaiv hook                     para un hook de Claude Code (Notification, Stop): anota el evento por stdin
 
 Solo lee los datos de Claude: los transcripts de cada cuenta (con sus subagentes), /usage (sin
-guardar sesión) y, si existen, runs/padres.tsv (fecha, padre, hijo, rol, carpeta y, opcional, la
-carpeta de config del worker) con el estado final de cada worker. Escribe solo su estado en
-~/.local/state/jaiv y, si dices que sí, la config.
+guardar sesión), los claude vivos (ps: árbol, argumentos, CLAUDE_CODE_SESSION_ID), `claude agents --json` si
+existe, los settings*.json (solo para ver si declaran hooks) y, si existen, runs/padres.tsv (fecha, padre,
+hijo, rol, carpeta y, opcional, la carpeta de config del worker) con el estado final de cada worker. Escribe solo
+su estado en ~/.local/state/jaiv (y ahí `jaiv hook` anota eventos.jsonl) y, si dices que sí, la config.
 
 Cuentas: ~/.config/jaiv/config.toml ([[cuenta]] config_dir, nombre, alias, color, comando; [uso],
 [delegador], [avisos], [memoria]); sin él, ~/.claude y las ~/.claude* con sesión iniciada. La de una
@@ -447,6 +449,81 @@ def corriendo(sid, procesos):
     return any(es_de_sesion(ln.strip(), sid) for ln in procesos.splitlines())
 
 
+def procesos_vivos():
+    """pid → (ppid, args, CLAUDE_CODE_SESSION_ID de su entorno o None). El entorno solo se lee en los claude."""
+    try:
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout
+    except OSError:
+        return {}
+    tabla = {}
+    for ln in ps.splitlines():
+        p = ln.split(None, 2)
+        if len(p) == 3 and p[0].isdigit() and p[1].isdigit():
+            tabla[int(p[0])] = (int(p[1]), p[2])
+    claudes = {pid for pid, (_, args) in tabla.items() if CLAUDE_ARGS.match(args)}
+    entornos = {}
+    if claudes:
+        try:
+            ps = subprocess.run(["ps", "-axEww", "-o", "pid=,args="],  # macOS solo muestra el entorno con -ax, no con -p
+                                capture_output=True, text=True, errors="replace").stdout
+        except OSError:
+            ps = ""
+        for ln in ps.splitlines():
+            pid, _, resto = ln.strip().partition(" ")
+            args = tabla[int(pid)][1] if pid.isdigit() and int(pid) in claudes else None
+            if args is not None and resto.startswith(args + " "):  # detrás de los argumentos reales va el entorno: un prompt no lo es
+                sid = re.search(r"(?:^| )CLAUDE_CODE_SESSION_ID=([0-9a-f-]{36})(?= |$)", resto[len(args):])
+                entornos[int(pid)] = sid[1] if sid else None
+    return {pid: (ppid, args, entornos.get(pid)) for pid, (ppid, args) in tabla.items()}
+
+
+def sid_de_args(args):
+    """Id de sesión de un claude según sus argumentos: el último --session-id/--resume, con solo flags detrás."""
+    flags = list(FLAG_SESION.finditer(args))
+    if flags and SOLO_FLAGS.match(args, flags[-1].end()) and re.fullmatch(r"[0-9a-f-]{36}", flags[-1][1]):
+        return flags[-1][1]
+    return None
+
+
+def sesion_de_pid(pid, lista):
+    """sessionId de <config>/sessions/<pid>.json en alguna cuenta, si lo hay."""
+    for x in lista:
+        try:
+            obj = json.JSONDecoder().raw_decode((x["dir"] / "sessions" / f"{pid}.json").read_text(errors="replace").lstrip())[0]
+            if isinstance(obj["sessionId"], str):
+                return obj["sessionId"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return None
+
+
+def padres_por_proceso(procesos, lista):
+    """hijo → padre (ids de sesión) de los claude vivos, sin padres.tsv: el claude ancestro más cercano en el árbol de
+    procesos y, si no hay, el CLAUDE_CODE_SESSION_ID de su entorno (lo hereda del Bash de la sesión que lo lanza)."""
+    claudes = {pid: v for pid, v in procesos.items() if CLAUDE_ARGS.match(v[1])}
+    sids = {}
+
+    def sid(pid):
+        if pid not in sids:
+            sids[pid] = sid_de_args(claudes[pid][1]) or sesion_de_pid(pid, lista)
+        return sids[pid]
+    padres = {}
+    for pid, (ppid, _, entorno) in claudes.items():
+        hijo = sid(pid)
+        if not hijo:
+            continue
+        padre, visto = None, {pid}
+        while padre is None and ppid in procesos and ppid not in visto:
+            visto.add(ppid)
+            if ppid in claudes and sid(ppid) not in (None, hijo):
+                padre = sid(ppid)
+            ppid = procesos[ppid][0]
+        padre = padre or (entorno if entorno != hijo else None)
+        if padre:
+            padres[hijo] = padre
+    return padres
+
+
 def estado_worker(sid, procesos, lanzado=0.0):
     """lanzado: cuándo se le encargó el último turno (padres.tsv). delegate solo guarda en runs/ los turnos que
     terminan, así que uno que muere dejaría a la vista el resultado anterior."""
@@ -744,6 +821,7 @@ class Seguidor:
     def __init__(self, ruta):
         self.ruta, self.offset, self.resto = ruta, 0, b""
         self.cuenta, self.modelo, self.cwd, self.entry, self.rama = None, "?", "", "", ""
+        self.cwd_inicial = ""  # donde empezó la sesión: de ahí sale su proyecto, aunque luego baje a una subcarpeta
         self.input, self.texto, self.ultima, self.titulo = "", "", "", ""
         self.n_tools, self.racha, self.prev, self.loop_txt = 0, 0, None, ""
         self.pendientes = {}  # tool_use_id → nombre de la herramienta sin resultado aún
@@ -852,6 +930,7 @@ class Seguidor:
         if t not in ("user", "assistant"):
             return
         self.cwd = e.get("cwd") or self.cwd
+        self.cwd_inicial = self.cwd_inicial or self.cwd
         self.entry = e.get("entrypoint") or self.entry
         self.rama = e.get("gitBranch") or self.rama
         self.modo = e.get("permissionMode") or self.modo
@@ -1075,7 +1154,7 @@ def envolver(txt, w):
     return [l for par in (txt.splitlines() or [""]) for l in (textwrap.wrap(par, max(10, w)) or [""])]
 
 
-ATENCION = {"te pregunta", "plan: espera OK", "¿permiso?", "pregunta", "bloqueado", "error"}
+ATENCION = {"te pregunta", "plan: espera OK", "¿permiso?", "te necesita", "pregunta", "bloqueado", "error"}
 GRUPO_COLOR = {0: "33", 1: "36", 2: "35", 3: "32", 4: "90"}  # atención, trabajando, espera input, terminado, quieto
 
 
@@ -1176,7 +1255,8 @@ PREFIJO_BRIEF = re.compile(r"^\s*(?:(?:TAREA|Tarea)\b[^:\n]{0,40}:\s*|Eres (?:el
 
 
 def titulo_de(it):
-    """Nombre legible: ai-title; si no, la descripción del subagente; si no, el primer pedido sin prefijos de brief."""
+    """Nombre legible: ai-title; si no, la descripción del subagente; si no, el primer pedido sin prefijos de brief; y solo
+    sin nada de eso el name del agent view (autogenerado: <carpeta>-<2 hex>)."""
     s = it["s"]
     if s.titulo:
         return s.titulo
@@ -1186,7 +1266,7 @@ def titulo_de(it):
     for _ in range(3):
         t = PREFIJO_BRIEF.sub("", t, count=1)
     t = re.split(r"\.\s|\n", t.strip(), maxsplit=1)[0].strip().rstrip(".")
-    return t or it.get("sid", "?")[:8]
+    return t or it.get("nombre") or it.get("sid", "?")[:8]
 
 
 def repo_de(cwd):
@@ -1578,6 +1658,113 @@ class Memoria:
         return ev
 
 
+AGENTES_CADA_S = 10  # `claude agents --json` se consulta a lo más cada tanto
+AGENTES_MAX_S = 3    # y un comando que tarda más se corta
+AGENTES_VIGENCIA_S = 6 * AGENTES_CADA_S  # una lectura más vieja que esto ya no dice nada de la sesión
+# ESTADO/eventos.jsonl lo escribe `jaiv hook`: una línea {ts, sid, evento, tipo} por aviso
+EVENTOS_LEE_B = 65536  # el panel solo lee el final del archivo
+EVENTO_MAX_S = 3600    # un aviso más viejo que esto ya no marca nada
+HOOK_EVENTOS = ("Notification", "Stop")
+# notification_type de Claude Code (2.1.337) que piden algo tuyo; idle_prompt y agent_completed no
+NECESITAN = ("permission_prompt", "worker_permission_prompt", "agent_needs_input", "elicitation_dialog", "elicitation_url_dialog")
+
+
+class Agentes:
+    """`claude agents --json` por cuenta, leído en un hilo. Si el comando no existe, falla o tarda, no hay datos y
+    el panel sigue con lo que deduce de los transcripts."""
+
+    def __init__(self):
+        self.datos, self.ultimo, self.hilo = {}, 0.0, None  # sessionId → (cuándo se leyó, fila)
+        self._por_cuenta = {}
+
+    def tick(self, cuentas):
+        if time.time() - self.ultimo >= AGENTES_CADA_S and not (self.hilo and self.hilo.is_alive()):
+            self.ultimo = time.time()
+            self.hilo = threading.Thread(target=self._leer, args=(cuentas,), daemon=True)
+            self.hilo.start()
+
+    def esperar(self, cuentas, max_s=5):
+        self.tick(cuentas)
+        if self.hilo:
+            self.hilo.join(max_s)
+
+    def _leer(self, cuentas):
+        claude = ejecutable("claude")
+        if not claude:
+            return
+        for x in cuentas:
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            if x["dir"] != HOME / ".claude":
+                env["CLAUDE_CONFIG_DIR"] = str(x["dir"])
+            try:
+                r = subprocess.run([claude, "agents", "--json"], capture_output=True, text=True, errors="replace",
+                                   timeout=AGENTES_MAX_S, env=env)
+                filas = json.loads(r.stdout) if r.returncode == 0 else None
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                continue  # se queda la última lectura buena de esa cuenta
+            if isinstance(filas, list):
+                ahora = time.time()
+                self._por_cuenta[x["nombre"]] = {f["sessionId"]: (ahora, f) for f in filas
+                                                 if isinstance(f, dict) and isinstance(f.get("sessionId"), str)}
+        self.datos = {sid: v for d in self._por_cuenta.values() for sid, v in d.items()}
+
+
+def eventos_hook():
+    """sessionId → (cuándo, tipo) del último aviso de Notification que pide algo tuyo y que ningún evento posterior
+    de esa sesión cierra. Lee solo el final de eventos.jsonl."""
+    try:
+        with (ESTADO / "eventos.jsonl").open("rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - EVENTOS_LEE_B))
+            datos = f.read()
+    except OSError:
+        return {}
+    ultimo = {}
+    for ln in datos.decode(errors="replace").splitlines():
+        try:
+            e = json.loads(ln)
+            ts, sid = e["ts"], e["sid"]
+            if isinstance(sid, str) and isinstance(ts, (int, float)):
+                ultimo[sid] = (ts, e["evento"], e.get("tipo"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return {sid: (ts, tipo) for sid, (ts, _, tipo) in ultimo.items() if tipo in NECESITAN}
+
+
+def necesita_de(sid, mtime, ahora, vista, eventos):
+    """Por qué te necesita la sesión según el agent view (waiting) o el hook (aviso reciente); "" si no. Una lectura
+    anterior a lo último que escribió la sesión (mtime: su transcript o sus subagentes) ya no vale: siguió."""
+    leida = vista.get(sid) if sid in vista and ahora - vista[sid][0] < AGENTES_VIGENCIA_S else None
+    espera = leida is not None and leida[1].get("status") == "waiting"
+    motivos_ = []
+    if espera:
+        motivos_.append((leida[0], str(leida[1].get("waitingFor") or "input")))
+    # si el agent view la leyó después del aviso, manda él: si espera ya marcó arriba y si no, el aviso quedó atrás
+    if sid in eventos and ahora - eventos[sid][0] < EVENTO_MAX_S and not (leida and leida[0] > eventos[sid][0]):
+        motivos_.append((eventos[sid][0], eventos[sid][1].replace("_", " ")))
+    return next((motivo for ts, motivo in motivos_ if mtime <= ts + 2), "")
+
+
+def declara_hook(archivo, evento, texto_=""):
+    """¿Declara ese settings un hook de `evento` (con `texto_` en su comando)? Solo lectura."""
+    try:
+        hooks = json.loads(archivo.read_text())["hooks"][evento]
+        return any(texto_ in str(h.get("command", "")) for g in hooks for h in g["hooks"]) if texto_ else bool(hooks)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def settings_de(carpeta, cwd=""):
+    """Los settings que valen para una sesión: los de su cuenta y los de su proyecto."""
+    carpetas = [carpeta] + ([Path(cwd) / ".claude"] if cwd else [])
+    return [d / n for d in carpetas for n in ("settings.json", "settings.local.json")]
+
+
+def hay_guard(carpeta, cwd=""):
+    """¿Algún settings de la cuenta o del proyecto declara un hook PreToolUse?"""
+    return any(declara_hook(f, "PreToolUse") for f in settings_de(carpeta, cwd))
+
+
 class Panel:
     def __init__(self, minutos):
         self.ventana = minutos * 60
@@ -1603,7 +1790,7 @@ class Panel:
         self._filas = []  # posiciones de self.orden en cada fila de la vista familias, para ↑↓
         self.hist_costo = collections.deque(maxlen=400)  # (t, $ total) para el gasto por hora
         self.setup = setup()
-        self.uso, self.memoria = Uso(self.setup), Memoria(self.setup)
+        self.uso, self.memoria, self.agentes = Uso(self.setup), Memoria(self.setup), Agentes()
         self.aviso = self.setup["error"]
         self.cuenta_i, self.uso_dicho = 0, set()  # cuenta elegida en la vista cuentas; usos ocultados ya avisados
         self._y0 = 3  # fila donde empiezan las tarjetas (2 líneas de cabecera), para el mouse
@@ -1664,6 +1851,9 @@ class Panel:
             self.recargar_setup()
         ahora, mapa, procesos = time.time(), cuentas(self.setup["cuentas"]), en_curso()
         padres, filas = {}, filas_registro()
+        inferidos = padres_por_proceso(procesos_vivos(), self.setup["cuentas"])  # sin padres.tsv: por proceso
+        vista, eventos = self.agentes.datos, eventos_hook()
+        carpetas, guardas = {x["nombre"]: x["dir"] for x in self.setup["cuentas"]}, {}
         self.filas_padres = [f[:5] for f in filas]
         for _, padre, hijo, rol, carpeta in self.filas_padres:
             if rol != "reply":
@@ -1712,17 +1902,29 @@ class Panel:
                 worker = sid in padres
                 est, grupo, alarmas = clasificar(s, sid, worker, procesos, vivos_por_sesion.get(sid, 0), ahora,
                                                  lanzado.get(sid, 0), subs_mtime.get(sid, 0))
+                necesita = necesita_de(sid, max(s.mtime, subs_mtime.get(sid, 0)), ahora, vista, eventos)
+                if necesita and est not in ("te pregunta", "plan: espera OK"):  # esas dicen más que el aviso genérico
+                    est, grupo = f"te necesita · {necesita}", 0
+                nombre = vista[sid][1].get("name") if sid in vista else None
+                nombre = nombre if isinstance(nombre, str) else None
+                cuenta = quien.de(sid, s)
+                carpeta_cuenta = carpetas.get(cuenta.rstrip("?"))
+                if s.modo == "bypassPermissions" and carpeta_cuenta:
+                    if (carpeta_cuenta, s.cwd_inicial) not in guardas:
+                        guardas[carpeta_cuenta, s.cwd_inicial] = hay_guard(carpeta_cuenta, s.cwd_inicial)
+                    if not guardas[carpeta_cuenta, s.cwd_inicial]:
+                        alarmas = [*alarmas, "bypass sin guard"]
                 if worker:
                     padre, rol, carpeta = padres[sid]
                     tipo = f"worker {rol}"
                 else:
-                    padre, carpeta = None, s.cwd
+                    padre, carpeta = inferidos.get(sid), s.cwd
                     tipo = {"claude-desktop": "escritorio", "cli": "terminal", "sdk-cli": "headless"}.get(s.entry, s.entry or "?")
                 final = respuesta_worker(sid) if worker and grupo in (0, 3) and est != "turno sin resultado" \
                     and not corriendo(sid, procesos) else ""
-                items.append(dict(sid=sid, s=s, cuenta=quien.de(sid, s), est=est, grupo=grupo, alarmas=alarmas,
+                items.append(dict(sid=sid, s=s, cuenta=cuenta, est=est, grupo=grupo, alarmas=alarmas,
                                   tipo=tipo, subs=vivos_por_sesion.get(sid, 0), desc="", padre=padre,
-                                  worker=worker, dir=carpeta, final=final))
+                                  worker=worker, dir=carpeta, final=final, nombre=nombre))
             except Exception as error:  # un archivo raro no puede tumbar el panel (ni volver a tumbarlo al reabrir)
                 items.append(self._ilegible(f, sid, error))
         por_sid = {it["sid"]: it for it in items}
@@ -2939,7 +3141,7 @@ class Panel:
         hijos = self._hijos()
         for it in self.items:
             s, nombre = it["s"], f"{it['sid'][:8]} {titulo_de(it)}"
-            if it["est"] in ("te pregunta", "plan: espera OK") or pide_permiso(it["est"], s.modo):
+            if it["est"] in ("te pregunta", "plan: espera OK") or it["est"].startswith("te necesita") or pide_permiso(it["est"], s.modo):
                 extra = f': "{corto(s.pregunta, 90)}"' if s.pregunta else ""
                 asuntos.append(dict(ts=s.t_tool or s.mtime, sid=it["sid"], tecla="⏎ ver",
                                     texto=f"{nombre} · {it['est']} hace {edad(s.t_tool or s.mtime)}{extra}"))
@@ -2955,7 +3157,7 @@ class Panel:
         return cuentas_ + sorted(asuntos, key=lambda e: e["ts"])
 
     def salud(self):
-        """Alarmas de salud (no te piden nada, pero conviene mirarlas): loop, colgado, contexto alto, sondeo largo."""
+        """Alarmas de salud (no te piden nada, pero conviene mirarlas): loop, colgado, contexto alto, bypass sin guard, sondeo largo."""
         ahora, partes = time.time(), []
         for it in self.items:
             s, sid8 = it["s"], it["sid"][:8]
@@ -2966,6 +3168,8 @@ class Panel:
                     partes.append(f"{sid8} sin avanzar hace {edad(s.mtime)}")
                 elif a == "compactar":
                     partes.append(f"{sid8} contexto {s.frac_ctx:.0%}")
+                elif a == "bypass sin guard":
+                    partes.append(f"{sid8} bypass sin guard")
             if s.sondeo and s.t_turno and ahora - s.t_turno > 3600:
                 partes.append(f"{sid8} sondea hace {dur(ahora - s.t_turno)}")
         return " · ".join(partes)
@@ -3447,6 +3651,7 @@ def panel(argv):
         if p.uso.activo:
             p.uso.esperar()
         p.memoria.esperar()
+        p.agentes.esperar(p.setup["cuentas"])
         p.recolectar()
         print("\n".join(p.pantalla(W, 10_000, interactivo=False)))
         p.uso.cerrar()
@@ -3461,6 +3666,7 @@ def panel(argv):
         while True:
             p.uso.tick()
             p.memoria.tick()
+            p.agentes.tick(p.setup["cuentas"])
             p.revisar_replies()
             p.revisar_mouse(time.time())
             if time.time() - ultimo >= REFRESCO_S:
@@ -3491,6 +3697,21 @@ def panel(argv):
         p.uso.cerrar()
         termios.tcsetattr(fd, termios.TCSADRAIN, viejo)
         sys.stdout.write(MOUSE_OFF + "\033]2;\007\033[?25h\033[2J\033[H")
+
+
+def hook():
+    """jaiv hook: anota en eventos.jsonl un evento Notification o Stop que Claude Code entrega por stdin. Rápido, sin
+    dependencias y sin fallar nunca: un hook que sale con error le estorba a la sesión."""
+    try:
+        d = json.loads(sys.stdin.read())
+        sid, evento, tipo = d["session_id"], d["hook_event_name"], d.get("notification_type")
+        if isinstance(sid, str) and evento in HOOK_EVENTOS:
+            ESTADO.mkdir(parents=True, exist_ok=True)
+            linea = json.dumps({"ts": time.time(), "sid": sid, "evento": evento, "tipo": tipo if isinstance(tipo, str) else None})
+            with (ESTADO / "eventos.jsonl").open("a") as f:
+                f.write(linea + "\n")
+    except Exception:
+        pass
 
 
 def texto_config(conf):
@@ -3539,9 +3760,21 @@ def doctor(primer=False):
               f"sin uso: no está {falta} en el PATH" if falta else "sin uso: no hay comando"))
         if o.get("emailAddress") and x["nombre"] != o["emailAddress"]:
             print(f'      si quieres ver el correo como nombre: alias = "{o["emailAddress"]}"')
+        guard = next((f for f in settings_de(d) if declara_hook(f, "PreToolUse")), None)
+        print("      guard (PreToolUse): " + (f"✓ {corta_home(guard)}" if guard else "✗ ningún hook PreToolUse en sus settings"))
     tsv = [r / "padres.tsv" for r in registros() if (r / "padres.tsv").exists()]
     workers = len({f[2] for f in filas_registro()})
     fila("delegador", f"✓ {', '.join(map(str, tsv))} ({workers} workers)" if tsv else "no detectado (sin r ni x)")
+    p = Panel(30)
+    sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in p.recolectar() if "bypass sin guard" in it["alarmas"]]
+    if sin_guard:
+        fila("⚠ bypass sin guard", ", ".join(sin_guard))
+    activo = next((f for x in conf["cuentas"] for f in settings_de(x["dir"]) if declara_hook(f, "Notification", "jaiv hook")), None)
+    fila("hook de avisos", f"✓ {corta_home(activo)}" if activo else "no activado (marca «te necesita» al instante)")
+    if not activo:
+        gancho = [{"hooks": [{"type": "command", "command": "jaiv hook"}]}]
+        print("    para activarlo, agrega esto al settings.json de tu cuenta (jAIv no lo instala; `jaiv` debe estar en el PATH):")
+        print("".join("      " + ln + "\n" for ln in json.dumps({"hooks": {"Notification": gancho, "Stop": gancho}}, indent=2).splitlines()), end="")
     aviso = herramienta("terminal-notifier", "osascript", "notify-send")
     fila("avisos", f"✓ {aviso}" if aviso else "solo historial en pantalla y campana")
     mem = "macOS" if shutil.which("vm_stat") else "Linux" if MEMINFO.exists() else None
@@ -3573,6 +3806,9 @@ def primer_arranque():
 def main(argv):
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
+        return
+    if argv[:1] == ["hook"]:
+        hook()
         return
     if argv[:1] == ["doctor"]:
         try:

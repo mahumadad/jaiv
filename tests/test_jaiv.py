@@ -63,10 +63,13 @@ class Base(unittest.TestCase):
         m.en_curso = lambda: ""
         self._entorno = getattr(m, "procesos_con_entorno", None)
         m.procesos_con_entorno = lambda: ""  # ni los claude reales de esta máquina
+        self._vivos = getattr(m, "procesos_vivos", None)
+        m.procesos_vivos = lambda: {}  # ni su árbol de procesos
 
     def tearDown(self):
         m.en_curso = self._en_curso
         m.procesos_con_entorno = self._entorno
+        m.procesos_vivos = self._vivos
         shutil.rmtree(self.tmp)
 
     def sesion(self, sid, entradas, edad_s=0):
@@ -1625,7 +1628,7 @@ class BucleEnVivo(Base):
                    (m.sys, "stdout", salida), (m.termios, "tcgetattr", lambda fd: None),
                    (m.termios, "tcsetattr", lambda *a: None), (m.tty, "setcbreak", lambda fd: None),
                    (m.select, "select", lambda *a: ([0], [], [])), (m.os, "read", lambda fd, n: teclas.pop(0)),
-                   (m.Uso, "tick", anota("uso")), (m.Memoria, "tick", anota("memoria")),
+                   (m.Uso, "tick", anota("uso")), (m.Memoria, "tick", anota("memoria")), (m.Agentes, "tick", lambda *a: None),
                    (m.Panel, "avisar", anota("avisar")), (m.Panel, "revisar_mouse", anota("mouse")),
                    (m.Panel, "atender_salto", anota("salto"))]
         originales = [(obj, nombre, getattr(obj, nombre)) for obj, nombre, _ in cambios]
@@ -1659,7 +1662,7 @@ class BucleAlSalir(Base):
                    (m.tty, "setcbreak", lambda fd: None), (m.select, "select", lambda *a: ([0], [], [])),
                    (m.os, "read", leer), (m.Uso, "tick", lambda u: None), (m.Uso, "cerrar", lambda u: self.cerrados.append(1)),
                    (m, "SALTAR", self.tmp / "saltar"), (m.Panel, "revisar_replies", lambda p: self.revisados.append(1)),
-                   (m.Memoria, "tick", lambda s: None), (m, "notificar", lambda *a: None),
+                   (m.Memoria, "tick", lambda s: None), (m.Agentes, "tick", lambda *a: None), (m, "notificar", lambda *a: None),
                    (m, "entrada", lambda p, k, *a: (original(p, k, *a), vistas.append(m.VISTAS[p.vista]))[0])]
         originales = [(obj, nombre, getattr(obj, nombre)) for obj, nombre, _ in cambios]
         try:
@@ -3094,7 +3097,7 @@ class UsoGuardado(Base):
 
     def una(self, *argv):
         salida = io.StringIO()
-        for obj, nombre, valor in ((m.Memoria, "esperar", lambda mem: None), (m.sys, "stdout", salida)):
+        for obj, nombre, valor in ((m.Memoria, "esperar", lambda mem: None), (m.Agentes, "esperar", lambda ag, cuentas: None), (m.sys, "stdout", salida)):
             original = getattr(obj, nombre)
             setattr(obj, nombre, valor)
             self.addCleanup(setattr, obj, nombre, original)
@@ -3874,6 +3877,27 @@ class DoctorYDegradaciones(Maquina):
         self.assertEqual(m.setup()["error"], "")
         self.assertEqual(m.setup()["cuentas"], antes)  # el correo queda comentado: no cambia el nombre
 
+    def test_doctor_avisa_de_bypass_sin_guard_y_no_si_hay_PreToolUse(self):
+        self.sesion(RAIZ, [dueno(UUID_P), user("x"), {"type": "permission-mode", "permissionMode": "bypassPermissions"}])
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"⚠ bypass sin guard +aaaaaaaa")
+        (self.p_dir / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "true"}]}]}}))
+        txt, _, _ = self.main(["doctor"])
+        self.assertNotIn("⚠", txt)
+        self.assertRegex(txt, r"guard \(PreToolUse\): ✓")
+
+    def test_doctor_muestra_el_snippet_del_hook_hasta_que_esta_activo(self):
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"hook de avisos +no activado")
+        for pieza in ('"Notification"', '"Stop"', '"command": "jaiv hook"'):
+            self.assertIn(pieza, txt)
+        self.assertFalse((self.p_dir / "settings.json").exists())  # jAIv no toca tus settings
+        (self.s_dir / "settings.local.json").write_text(json.dumps(
+            {"hooks": {"Notification": [{"hooks": [{"type": "command", "command": "jaiv hook"}]}]}}))
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"hook de avisos +✓ .*settings\.local\.json")
+        self.assertNotIn('"command": "jaiv hook"', txt)
+
     def test_primer_arranque_una_sola_vez_y_nunca_en_la_captura(self):
         txt, preguntas, paneles = self.main(["--una"], tty=True)
         self.assertEqual((preguntas, paneles), ([], [["--una"]]))
@@ -4544,6 +4568,488 @@ class PreguntaVisible(Base):
                 self.assertGreater(abajo, 20)
                 m.entrada(p, "\x1b[A")
                 self.assertLess(primera(), abajo)
+
+
+def python_con_nombre():
+    """Un Python al que se le puede poner nombre de proceso: en macOS el python3 del PATH se relanza como Python.app y
+    ps deja de mostrar «claude». (Un binario del sistema como /bin/sh no sirve: ps no muestra su entorno.)"""
+    directo = Path(sys.prefix) / "Resources/Python.app/Contents/MacOS/Python"
+    return str(directo if directo.exists() else sys.executable)
+
+
+class PadreDeProceso(Maquina):
+    """Un claude sin padres.tsv: su padre sale del árbol de procesos o del CLAUDE_CODE_SESSION_ID de su entorno.
+    Procesos reales y ps de verdad, que nacen huérfanos para que ningún claude de esta máquina sea su ancestro."""
+
+    def setUp(self):
+        super().setUp()
+        m.procesos_vivos = self._vivos
+        self.scripts = self.tmp / "scripts"
+        self.scripts.mkdir()
+        py, espera = python_con_nombre(), self.scripts / "espera.py"
+        espera.write_text("import time\ntime.sleep(20)\n")
+        (self.scripts / "lanzador.py").write_text(
+            "import subprocess, sys\n"
+            f"subprocess.Popen(['claude', '-I', sys.argv[1], *sys.argv[2:]], executable={py!r}, start_new_session=True)\n")
+        # el padre lanza a su hijo a través de un intermedio que no es claude (como el Bash de una sesión);
+        # argumentos: id del hijo y el CLAUDE_CODE_SESSION_ID que lleva el hijo en su entorno
+        (self.scripts / "intermedio.py").write_text(
+            "import os, subprocess, sys, time\n"
+            f"subprocess.Popen(['claude', '-I', {str(espera)!r}, '--resume', sys.argv[1]], executable={py!r},\n"
+            "                 env={**os.environ, 'CLAUDE_CODE_SESSION_ID': sys.argv[2]})\n"
+            "time.sleep(20)\n")
+        (self.scripts / "padre.py").write_text(
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-I', {str(self.scripts / 'intermedio.py')!r}, sys.argv[1], sys.argv[2]])\n"
+            "time.sleep(20)\n")
+        self.addCleanup(self.matar)
+
+    def propios(self):
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True).stdout
+        return [(int(ln.split(None, 1)[0]), ln) for ln in ps.splitlines() if str(self.scripts) in ln]
+
+    def matar(self):
+        for pid, _ in self.propios():
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+
+    def lanzar(self, script, *args, **entorno):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"} | entorno
+        subprocess.run([sys.executable, "-I", str(self.scripts / "lanzador.py"), str(self.scripts / script), *args], env=env, check=True)
+
+    def esperar(self, *sids):
+        for _ in range(100):
+            if all(any(sid in ln for _, ln in self.propios()) for sid in sids):
+                return
+            time.sleep(0.05)
+        self.fail(f"no aparecieron los procesos de {sids}: {self.propios()}")
+
+    def items(self):
+        return {it["sid"]: it for it in m.Panel(30).recolectar()}
+
+    def test_el_hijo_de_un_claude_cuelga_de_el_por_el_arbol(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("padre.py", HIJO, HIJO2, "--resume", RAIZ)  # el entorno del hijo apunta a otra sesión: manda el árbol
+        self.esperar(RAIZ, HIJO)
+        its = self.items()
+        self.assertEqual((its[HIJO]["padre"], its[HIJO]["fam"], its[RAIZ]["fam"], its[RAIZ]["padre"]), (RAIZ, RAIZ, RAIZ, None))
+        self.assertEqual((its[HIJO]["worker"], its[HIJO]["tipo"]), (False, "headless"))  # sin padres.tsv no hay resultados de delegate
+
+    def test_el_hijo_con_session_id_en_el_entorno_cuelga_de_esa_sesion(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("espera.py", "--resume", HIJO, CLAUDE_CODE_SESSION_ID=RAIZ)
+        self.esperar(HIJO)
+        its = self.items()
+        self.assertEqual((its[HIJO]["padre"], its[HIJO]["fam"]), (RAIZ, RAIZ))
+
+    def test_el_id_del_hijo_sale_de_sessions_pid_json_si_no_trae_flag(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("espera.py", CLAUDE_CODE_SESSION_ID=RAIZ)
+        self.esperar("espera.py")
+        (pid, _), = self.propios()
+        self.viva(self.s_dir, HIJO, pid=pid)
+        self.assertEqual(self.items()[HIJO]["padre"], RAIZ)
+
+    def test_padres_tsv_gana_sobre_el_proceso(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO2, [user("otro orquestador")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        (self.runs / "padres.tsv").write_text(f"{hace(100)}\t{HIJO2}\t{HIJO}\timplementar\t/r\n")
+        self.lanzar("espera.py", "--resume", HIJO, CLAUDE_CODE_SESSION_ID=RAIZ)
+        self.esperar(HIJO)
+        it = self.items()[HIJO]
+        self.assertEqual((it["padre"], it["worker"]), (HIJO2, True))
+
+    def test_sin_ancestro_ni_entorno_no_se_inventa_un_padre(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("espera.py", "--resume", HIJO)
+        self.esperar(HIJO)
+        its = self.items()
+        self.assertEqual((its[HIJO]["padre"], its[HIJO]["fam"]), (None, None))
+
+    def test_un_prompt_que_cita_la_variable_no_es_su_entorno(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("espera.py", f"CLAUDE_CODE_SESSION_ID={RAIZ}", "--resume", HIJO)
+        self.esperar(HIJO)
+        self.assertIsNone(self.items()[HIJO]["padre"])
+
+    def test_un_claude_con_el_mismo_id_que_su_ancestro_no_cuelga_de_si_mismo(self):
+        self.sesion(RAIZ, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("padre.py", RAIZ, RAIZ, "--resume", RAIZ)
+        self.esperar("espera.py")  # el hijo, que nace después que su padre
+        self.assertIsNone(self.items()[RAIZ]["padre"])
+
+    def test_el_id_de_los_argumentos_ignora_lo_que_cita_el_prompt(self):
+        sid = "cccccccc-0000-0000-0000-000000000000"
+        for args, esperado in ((f"claude -p x --output-format json --resume {sid} --model sonnet", sid),
+                               (f"claude -p mira --resume {sid} y sigue con otra cosa", None),
+                               (f"claude -p cita --resume {RAIZ} y luego --session-id {sid}", sid),
+                               ("claude -p sin ids", None), ("claude --resume un-nombre", None)):
+            with self.subTest(args=args):
+                self.assertEqual(m.sid_de_args(args), esperado)
+
+    def test_una_sesion_no_es_su_propio_padre(self):
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("espera.py", "--resume", HIJO, CLAUDE_CODE_SESSION_ID=HIJO)
+        self.esperar(HIJO)
+        self.assertIsNone(self.items()[HIJO]["padre"])
+
+
+FIXTURE_AGENTES = REPO / "tests" / "fixtures" / "agents.json"  # salida de `claude agents --json`, anonimizada
+OCUPADO, ESPERA_PERMISO, QUIETO = (f"11110000-aaaa-4000-8000-00000000000{n}" for n in (1, 2, 3))
+
+
+class VistaDeAgentes(Maquina):
+    """`claude agents --json` como fuente de estado y nombre. Un `claude` falso en el PATH imprime el fixture."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "llamadas"
+        self.bueno = (f'echo "$CLAUDE_CONFIG_DIR|$*" >> "{self.log}"\n'
+                      f'if [ "$1 $2" = "agents --json" ]; then cat "{FIXTURE_AGENTES}"; else exit 0; fi')
+        self.falso(self.bueno)
+        self.sesion(OCUPADO, [user("trabaja"), tool("t1", "Read")])
+        self.sesion(ESPERA_PERMISO, [user("trabaja")])
+        self.sesion(QUIETO, [user("x"), texto("listo")])
+
+    def falso(self, cuerpo):
+        self.programa("claude", cuerpo)
+
+    def panel(self):
+        p = m.Panel(30)
+        p.agentes.esperar(p.setup["cuentas"])
+        p.recolectar()
+        return p
+
+    def estados(self, p):
+        return {it["sid"]: (it["est"], it["grupo"]) for it in p.items}
+
+    def test_waiting_del_agent_view_marca_te_necesita_y_lo_demas_no_cambia(self):
+        p = self.panel()
+        est = self.estados(p)
+        self.assertEqual(est[ESPERA_PERMISO], ("te necesita · permission prompt", 0))
+        self.assertEqual(est[OCUPADO], ("ejecutando Read", 1))
+        self.assertEqual(est[QUIETO], ("espera tu input", 2))
+        self.assertTrue(any(ESPERA_PERMISO[:8] in e["texto"] for e in p.bandeja()))
+
+    def test_el_nombre_del_agent_view_es_el_ultimo_recurso_para_titular(self):
+        self.sesion(OCUPADO, [{"type": "ai-title", "aiTitle": "Arreglar el login"}, user("trabaja")])
+        self.sesion(QUIETO, [{"type": "permission-mode", "permissionMode": "default"}])  # sin pedido ni título
+        titulos = {it["sid"]: m.titulo_de(it) for it in self.panel().items}
+        self.assertEqual(titulos, {OCUPADO: "Arreglar el login", ESPERA_PERMISO: "trabaja", QUIETO: "api-3c"})  # ai-title > pedido > name
+
+    def test_un_nombre_que_no_es_texto_no_se_usa(self):
+        self.sesion(QUIETO, [{"type": "permission-mode", "permissionMode": "default"}])
+        self.falso(f'echo \'[{{"sessionId": "{QUIETO}", "name": 5, "status": "idle"}}]\'')
+        it = self.panel()._por_sid[QUIETO]
+        self.assertEqual(m.titulo_de(it), QUIETO[:8])
+
+    def test_una_lectura_vieja_del_agent_view_ya_no_marca(self):
+        os.utime(self.proj / f"{ESPERA_PERMISO}.jsonl", (time.time() - 120, time.time() - 120))  # más vieja que la lectura vieja
+        p = self.panel()
+        self.assertEqual(self.estados(p)[ESPERA_PERMISO][1], 0)
+        p.agentes.datos = {k: (ts - m.AGENTES_VIGENCIA_S - 5, f) for k, (ts, f) in p.agentes.datos.items()}
+        p.recolectar()
+        self.assertEqual(self.estados(p)[ESPERA_PERMISO], ("pensando", 1))
+
+    def aviso_del_hook(self, sid, hace_s=5):
+        m.ESTADO.mkdir(parents=True, exist_ok=True)
+        with (m.ESTADO / "eventos.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": time.time() - hace_s, "sid": sid, "evento": "Notification", "tipo": "permission_prompt"}) + "\n")
+
+    def test_un_aviso_del_hook_no_se_pega_si_el_agent_view_ya_la_vio_trabajando(self):
+        f = self.proj / f"{OCUPADO}.jsonl"
+        os.utime(f, (time.time() - 20, time.time() - 20))
+        self.aviso_del_hook(OCUPADO)  # el agent view dice busy y leyó después del aviso
+        self.assertEqual(self.estados(self.panel())[OCUPADO], ("ejecutando Read", 1))
+
+    def test_el_agent_view_que_sigue_diciendo_waiting_mantiene_el_aviso(self):
+        os.utime(self.proj / f"{ESPERA_PERMISO}.jsonl", (time.time() - 60, time.time() - 60))
+        self.aviso_del_hook(ESPERA_PERMISO)
+        self.assertEqual(self.estados(self.panel())[ESPERA_PERMISO][1], 0)
+
+    def test_lo_consulta_una_vez_por_cuenta_con_su_carpeta_y_no_mas_seguido_que_el_intervalo(self):
+        p = self.panel()
+        cuentas = p.setup["cuentas"]
+        p.agentes.esperar(cuentas)  # dentro del intervalo: no vuelve a lanzar nada
+        llamadas = self.log.read_text().splitlines()
+        self.assertEqual(sorted(llamadas), sorted(["|agents --json", f"{self.s_dir}|agents --json"]))
+        p.agentes.ultimo = 0.0  # pasó el intervalo
+        p.agentes.esperar(cuentas)
+        self.assertEqual(len(self.log.read_text().splitlines()), 4)
+
+    def test_la_lectura_vieja_no_pisa_una_sesion_que_ya_avanzo(self):
+        p = self.panel()
+        f = self.sesion(ESPERA_PERMISO, [user("trabaja"), tool("t2", "Bash"), resultado("t2")])
+        os.utime(f, (time.time() + 30, time.time() + 30))
+        p.recolectar()
+        self.assertEqual(self.estados(p)[ESPERA_PERMISO][0], "pensando")
+
+    def test_una_lectura_que_falla_no_borra_la_buena_de_esa_cuenta(self):
+        self.addCleanup(setattr, m, "AGENTES_MAX_S", m.AGENTES_MAX_S)
+        m.AGENTES_MAX_S = 0.3
+        for nombre, cuerpo in (("sale con error", "exit 2"), ("no es JSON", 'echo "no soy json"'), ("tarda", "exec sleep 5")):
+            with self.subTest(nombre):
+                self.falso(self.bueno)
+                p = self.panel()
+                self.falso(cuerpo)
+                p.agentes.ultimo = 0.0
+                p.agentes.esperar(p.setup["cuentas"])
+                p.recolectar()
+                self.assertEqual(self.estados(p)[ESPERA_PERMISO], ("te necesita · permission prompt", 0))
+
+    def degradado(self, p):
+        self.assertEqual(p.agentes.datos, {})
+        self.assertEqual(self.estados(p)[ESPERA_PERMISO], ("pensando", 1))
+
+    def test_sin_claude_agents_nada_se_rompe(self):
+        for nombre, cuerpo in (("el subcomando no existe", 'echo "error: unknown command agents" >&2; exit 2'),
+                               ("salida que no es JSON", 'echo "no soy json"'),
+                               ("JSON que no es una lista", 'echo \'{"agents": []}\''),
+                               ("filas sin sessionId", 'echo \'[{"pid": 1}, 3, "x"]\''),
+                               ("nada", "exit 0")):
+            with self.subTest(nombre):
+                self.falso(cuerpo)
+                self.degradado(self.panel())
+
+    def test_sin_claude_en_el_path_tampoco(self):
+        (self.bin / "claude").unlink()
+        self.degradado(self.panel())
+
+    def test_un_comando_que_tarda_se_corta_y_se_degrada(self):
+        self.falso("exec sleep 5")
+        self.addCleanup(setattr, m, "AGENTES_MAX_S", m.AGENTES_MAX_S)
+        m.AGENTES_MAX_S = 0.3
+        t0 = time.time()
+        self.degradado(self.panel())
+        self.assertLess(time.time() - t0, 4)
+
+
+class BypassSinGuard(Maquina):
+    """Una sesión en bypassPermissions sin ningún hook PreToolUse que declare su cuenta o su proyecto."""
+    PRE = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}]}}
+
+    def setUp(self):
+        super().setUp()
+        self.cwd = self.tmp / "proyecto"
+        (self.cwd / ".claude").mkdir(parents=True)
+
+    def bypass(self, modo="bypassPermissions", owner=UUID_P):
+        self.sesion(RAIZ, [dueno(owner), user("x", cwd=str(self.cwd)), {"type": "permission-mode", "permissionMode": modo}])
+        p = m.Panel(30)
+        p.recolectar()
+        return p, p._por_sid[RAIZ]
+
+    def escribir(self, f, datos):
+        f.write_text(datos if isinstance(datos, str) else json.dumps(datos))
+
+    def test_bypass_sin_ningun_hook_alarma_en_tarjeta_y_salud(self):
+        p, it = self.bypass()
+        self.assertIn("bypass sin guard", it["alarmas"])
+        self.assertIn("bypass sin guard", sin_color("\n".join(l for l, _ in p.lineas_de(it, time.time())[2])))
+        self.assertIn(f"{RAIZ[:8]} bypass sin guard", p.salud())
+
+    def test_un_PreToolUse_en_cualquiera_de_los_cuatro_archivos_quita_la_alarma(self):
+        for donde in (self.p_dir / "settings.json", self.p_dir / "settings.local.json",
+                      self.cwd / ".claude" / "settings.json", self.cwd / ".claude" / "settings.local.json"):
+            with self.subTest(donde=donde.relative_to(self.tmp).as_posix()):
+                self.escribir(donde, self.PRE)
+                _, it = self.bypass()
+                self.assertNotIn("bypass sin guard", it["alarmas"])
+                donde.unlink()
+
+    def test_lo_que_no_es_un_PreToolUse_declarado_no_cuenta(self):
+        casos = {"otro evento": {"hooks": {"Stop": [{"hooks": []}]}}, "lista vacía": {"hooks": {"PreToolUse": []}},
+                 "sin hooks": {"permissions": {}}, "JSON roto": "{no es json", "no es un objeto": "[1, 2]"}
+        for nombre, datos in casos.items():
+            with self.subTest(nombre):
+                self.escribir(self.p_dir / "settings.json", datos)
+                self.assertIn("bypass sin guard", self.bypass()[1]["alarmas"])
+
+    def test_el_proyecto_es_donde_empezo_la_sesion_aunque_luego_baje_a_una_subcarpeta(self):
+        self.escribir(self.cwd / ".claude" / "settings.json", self.PRE)
+        sub = self.cwd / "pkg"
+        sub.mkdir()
+        self.sesion(RAIZ, [dueno(UUID_P), user("x", cwd=str(self.cwd)), {"type": "permission-mode", "permissionMode": "bypassPermissions"},
+                           user("y", cwd=str(sub))])
+        p = m.Panel(30)
+        p.recolectar()
+        self.assertNotIn("bypass sin guard", p._por_sid[RAIZ]["alarmas"])
+
+    def test_el_guard_de_otra_cuenta_no_cubre_a_esta(self):
+        self.escribir(self.s_dir / "settings.json", self.PRE)
+        self.assertIn("bypass sin guard", self.bypass()[1]["alarmas"])
+        self.assertNotIn("bypass sin guard", self.bypass(owner=UUID_S)[1]["alarmas"])
+
+    def test_sin_bypass_o_sin_saber_la_cuenta_no_hay_alarma(self):
+        for nombre, kw in (("modo default", {"modo": "default"}), ("cuenta desconocida", {"owner": "uuid-nadie"})):
+            with self.subTest(nombre):
+                self.assertNotIn("bypass sin guard", self.bypass(**kw)[1]["alarmas"])
+
+    def test_no_escribe_nada_en_tus_settings(self):
+        self.escribir(self.p_dir / "settings.json", self.PRE)
+        antes = (self.p_dir / "settings.json").read_text()
+        self.bypass()
+        self.assertEqual((self.p_dir / "settings.json").read_text(), antes)
+        self.assertEqual(sorted(f.name for f in self.cwd.glob(".claude/*")), [])
+
+
+class HookDeEventos(Base):
+    """`jaiv hook`: el JSON de un hook de Claude Code entra por stdin y queda una línea en eventos.jsonl.
+    Se ejecuta el script de verdad, con un HOME de mentira."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "hook-home"
+        self.home.mkdir()
+        self.archivo = self.home / ".local/state/jaiv/eventos.jsonl"
+
+    def hook(self, stdin, home=None):
+        return subprocess.run([sys.executable, "-I", SCRIPT, "hook"], input=stdin if isinstance(stdin, bytes) else stdin.encode(),
+                              capture_output=True, env={"HOME": str(home or self.home), "PATH": os.environ["PATH"]})
+
+    def lineas(self):
+        return [json.loads(ln) for ln in self.archivo.read_text().splitlines()] if self.archivo.exists() else []
+
+    def test_notification_valida_deja_una_linea_y_sale_0(self):
+        r = self.hook(json.dumps({"session_id": RAIZ, "transcript_path": "/x.jsonl", "cwd": "/r", "permission_mode": "default",
+                                  "hook_event_name": "Notification", "message": "Claude needs your permission to use Bash",
+                                  "title": "Permission needed", "notification_type": "permission_prompt"}))
+        self.assertEqual((r.returncode, r.stdout), (0, b""))
+        (ev,) = self.lineas()
+        self.assertEqual((ev["sid"], ev["evento"], ev["tipo"]), (RAIZ, "Notification", "permission_prompt"))
+        self.assertLess(abs(ev["ts"] - time.time()), 30)
+
+    def test_stop_tambien_se_anota_y_agrega_al_final(self):
+        self.hook(json.dumps({"session_id": RAIZ, "hook_event_name": "Notification", "notification_type": "idle_prompt"}))
+        self.hook(json.dumps({"session_id": HIJO, "hook_event_name": "Stop", "stop_hook_active": False}))
+        self.assertEqual([(e["sid"], e["evento"]) for e in self.lineas()], [(RAIZ, "Notification"), (HIJO, "Stop")])
+
+    def test_lo_que_no_sirve_sale_0_y_no_escribe(self):
+        casos = {"vacío": "", "no es JSON": "{roto", "una lista": "[1]", "un número": "3", "sin session_id": '{"hook_event_name": "Stop"}',
+                 "session_id no es texto": '{"session_id": 5, "hook_event_name": "Stop"}',
+                 "evento que no vigilamos": json.dumps({"session_id": RAIZ, "hook_event_name": "PreToolUse"}),
+                 "bytes que no son UTF-8": b"\xff\xfe\x00"}
+        for nombre, entrada in casos.items():
+            with self.subTest(nombre):
+                r = self.hook(entrada)
+                self.assertEqual((r.returncode, r.stdout), (0, b""), r.stderr)
+                self.assertEqual(self.lineas(), [])
+
+    def test_si_no_puede_escribir_igual_sale_0(self):
+        roto = self.tmp / "no-es-una-carpeta"
+        roto.write_text("x")  # HOME es un archivo: no se puede crear ~/.local/state
+        r = self.hook(json.dumps({"session_id": RAIZ, "hook_event_name": "Stop"}), home=roto)
+        self.assertEqual((r.returncode, r.stdout), (0, b""))
+
+
+class TeNecesitaPorEvento(Base):
+    """El hook Notification marca la tarjeta «te necesita» al instante, hasta que la sesión sigue o el aviso caduca."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "hook-home"
+        self.home.mkdir()
+        m.ESTADO = self.home / ".local/state/jaiv"
+
+    def hook(self, sid, evento="Notification", tipo="permission_prompt"):
+        datos = {"session_id": sid, "hook_event_name": evento, **({"notification_type": tipo} if evento == "Notification" else {})}
+        subprocess.run([sys.executable, "-I", SCRIPT, "hook"], input=json.dumps(datos), text=True, check=True,
+                       env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+
+    def anotar(self, sid, ts, evento="Notification", tipo="permission_prompt"):
+        m.ESTADO.mkdir(parents=True, exist_ok=True)
+        with (m.ESTADO / "eventos.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": ts, "sid": sid, "evento": evento, "tipo": tipo}) + "\n")
+
+    def item(self, sid=RAIZ):
+        p = m.Panel(30)
+        p.recolectar()
+        return p, p._por_sid[sid]
+
+    def test_permiso_pendiente_es_te_necesita_y_va_a_la_bandeja_y_a_los_avisos(self):
+        self.sesion(RAIZ, [user("trabaja")], edad_s=30)
+        self.hook(RAIZ)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("te necesita · permission prompt", 0))
+        self.assertTrue(any(RAIZ[:8] in e["texto"] and "te necesita" in e["texto"] for e in p.bandeja()))
+        self.assertEqual(p.eventos_aviso()[f"{RAIZ}:te necesita"][1], True)  # con sonido
+
+    def test_los_demas_tipos_de_aviso_que_piden_algo_tambien(self):
+        self.sesion(RAIZ, [user("trabaja")], edad_s=30)
+        for tipo in ("agent_needs_input", "elicitation_dialog", "worker_permission_prompt"):
+            with self.subTest(tipo):
+                self.anotar(RAIZ, time.time(), tipo=tipo)
+                self.assertTrue(self.item()[1]["est"].startswith("te necesita"))
+
+    def test_sigue_igual_si_el_evento_no_pide_nada_o_ya_no_aplica(self):
+        self.sesion(RAIZ, [user("trabaja")], edad_s=30)
+        ahora = time.time()
+        casos = {"idle_prompt": [(ahora, "Notification", "idle_prompt")],
+                 "un Stop posterior": [(ahora - 10, "Notification", "permission_prompt"), (ahora - 5, "Stop", None)],
+                 "un idle posterior": [(ahora - 10, "Notification", "permission_prompt"), (ahora - 5, "Notification", "idle_prompt")],
+                 "evento de otra sesión": None}
+        for nombre, evs in casos.items():
+            with self.subTest(nombre):
+                if (m.ESTADO / "eventos.jsonl").exists():
+                    (m.ESTADO / "eventos.jsonl").unlink()
+                for ts, evento, tipo in evs or ():
+                    self.anotar(RAIZ, ts, evento, tipo)
+                if evs is None:
+                    self.anotar(HIJO, ahora)
+                self.assertEqual(self.item()[1]["est"], "pensando")
+
+    def test_un_aviso_de_mas_de_una_hora_ya_no_marca_aunque_la_sesion_siga_viva_y_callada(self):
+        self.sesion(RAIZ, [user("trabaja")], edad_s=m.EVENTO_MAX_S + 600)
+        m.en_curso = lambda: f"claude -p tarea --resume {RAIZ}\n"  # sigue viva, así que sale aunque lleve horas sin escribir
+        self.anotar(RAIZ, time.time() - m.EVENTO_MAX_S + 300)  # a cinco minutos de caducar: todavía vale
+        self.assertTrue(self.item()[1]["est"].startswith("te necesita"))
+        self.anotar(RAIZ, time.time() - m.EVENTO_MAX_S - 300, tipo="agent_needs_input")  # el último de la sesión, ya caducado
+        self.assertEqual(self.item()[1]["est"], "pensando")
+
+    def test_un_subagente_que_escribe_despues_del_aviso_tambien_cuenta_como_seguir(self):
+        self.sesion(RAIZ, [user("trabaja"), tool("a1", "Agent")], edad_s=60)
+        carpeta = self.proj / RAIZ / "subagents"
+        carpeta.mkdir(parents=True)
+        (carpeta / "agent-x.jsonl").write_text(json.dumps(user("busca")) + "\n")
+        (carpeta / "agent-x.meta.json").write_text(json.dumps({"agentType": "Explore", "description": "x"}))
+        self.anotar(RAIZ, time.time() - 30)
+        self.assertEqual(self.item()[1]["est"], "espera 1 subagente")
+
+    def test_si_la_sesion_siguio_escribiendo_despues_el_aviso_ya_no_vale(self):
+        f = self.sesion(RAIZ, [user("trabaja")])
+        self.anotar(RAIZ, time.time())
+        self.assertTrue(self.item()[1]["est"].startswith("te necesita"))
+        os.utime(f, (time.time() + 30, time.time() + 30))
+        self.assertEqual(self.item()[1]["est"], "pensando")
+
+    def test_una_pregunta_de_la_herramienta_gana_al_aviso_generico(self):
+        q = {"questions": [{"question": "¿Sigo?", "options": [{"label": "Sí"}]}]}
+        self.sesion(RAIZ, [user("x"), tool("q1", "AskUserQuestion", q)], edad_s=30)
+        self.anotar(RAIZ, time.time())
+        self.assertEqual(self.item()[1]["est"], "te pregunta")
+
+    def test_un_archivo_de_eventos_con_basura_no_tumba_el_panel(self):
+        self.sesion(RAIZ, [user("trabaja")], edad_s=30)
+        m.ESTADO.mkdir(parents=True)
+        (m.ESTADO / "eventos.jsonl").write_bytes(b'{"ts": 1, "sid"\n\xff\xfe\n[1]\n{"ts": "x", "sid": 3}\n')
+        self.anotar(RAIZ, time.time())
+        self.assertTrue(self.item()[1]["est"].startswith("te necesita"))
+
+    def test_solo_lee_el_final_de_un_archivo_enorme(self):
+        self.sesion(RAIZ, [user("trabaja")], edad_s=30)
+        m.ESTADO.mkdir(parents=True)
+        ruido = json.dumps({"ts": time.time(), "sid": HIJO, "evento": "Stop", "tipo": None}) + "\n"
+        (m.ESTADO / "eventos.jsonl").write_text(ruido * (3 * m.EVENTOS_LEE_B // len(ruido)))
+        self.anotar(RAIZ, time.time())
+        self.assertTrue(self.item()[1]["est"].startswith("te necesita"))
 
 
 if __name__ == "__main__":
