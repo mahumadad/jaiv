@@ -168,6 +168,8 @@ TEXTOS = {
         "est.colgado": ' ¿colgado?',
         "est.permiso": '¿permiso?',
         "est.espera_input": 'espera tu input',
+        "est.reposo": 'en reposo',
+        "est.shell_bg": 'shell en 2º plano',
         "est.pregunta": 'te pregunta',
         "est.plan": 'plan: espera OK',
         "est.necesita": 'te necesita',
@@ -376,15 +378,10 @@ TEXTOS = {
         "conv.entrega": 'entrega',
         "conv.sin": 'Sin mensajes entre agentes para esta familia (ni workers de delegate ni subagentes registrados).',
         "conv.subagentes": 'subagentes',
-        "bn.cuentas": 'a cuentas',
         "bn.ver": '⏎ ver',
         "bn.responder": 'r responder',
-        "bn.agotada": 'cuenta {c} agotada ({n} {pct} %){edad} · vuelve {reset}',
-        "bn.en": ', en {x}',
         "bn.est_hace": '{nombre} · {est} hace {edad}{extra}',
         "bn.flecha_hace": '{nombre} → {est} hace {edad}{extra}',
-        "bn.input_hace": '{nombre} · espera tu input hace {edad}{extra}',
-        "bn.entregaron": ', con {n} que ya entregaron',
         "salud.loop": '{sid} en loop ×{n}',
         "salud.colgado": '{sid} sin avanzar hace {edad}',
         "salud.contexto": '{sid} contexto {p}',
@@ -673,6 +670,8 @@ TEXTOS = {
         "est.colgado": ' stuck?',
         "est.permiso": 'permission?',
         "est.espera_input": 'waiting for your input',
+        "est.reposo": 'idle',
+        "est.shell_bg": 'shell in background',
         "est.pregunta": 'asks you',
         "est.plan": 'plan: awaiting OK',
         "est.necesita": 'needs you',
@@ -881,15 +880,10 @@ TEXTOS = {
         "conv.entrega": 'delivers',
         "conv.sin": 'No messages between agents for this family (no delegate workers or recorded subagents).',
         "conv.subagentes": 'subagents',
-        "bn.cuentas": 'a accounts',
         "bn.ver": '⏎ view',
         "bn.responder": 'r reply',
-        "bn.agotada": 'account {c} exhausted ({n} {pct} %){edad} · back {reset}',
-        "bn.en": ', in {x}',
         "bn.est_hace": '{nombre} · {est} {edad} ago{extra}',
         "bn.flecha_hace": '{nombre} → {est} {edad} ago{extra}',
-        "bn.input_hace": '{nombre} · waiting for your input {edad} ago{extra}',
-        "bn.entregaron": ', with {n} that already delivered',
         "salud.loop": '{sid} in loop ×{n}',
         "salud.colgado": '{sid} stalled for {edad}',
         "salud.contexto": '{sid} context {p}',
@@ -1354,6 +1348,80 @@ def filas_registro():
     return sorted(filas, key=lambda f: f[0]) if len(registros()) > 1 else filas
 
 
+def pid_vivo(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:  # existe, es de otro usuario
+        return True
+    except OSError:
+        return False
+
+
+def pid_de_sesion(obj, f):
+    """El pid de un sessions/<pid>.json: el del objeto o, si no lo trae, el del nombre del archivo."""
+    return obj.get("pid") if isinstance(obj.get("pid"), int) else int(f.stem) if f.stem.isdigit() else 0
+
+
+def archivos_de_sesion(lista):
+    """sessionId → [(objeto, pid)] de <config>/sessions/<pid>.json con un status conocido. No mira si el proceso vive:
+    eso solo se pregunta por las sesiones que se muestran (proceso_vivo)."""
+    por_sesion = {}
+    for x in lista:
+        for f in x["dir"].glob("sessions/*.json"):
+            try:  # Claude Code reescribe el archivo sin truncar: puede quedar basura detrás del objeto
+                obj = json.JSONDecoder().raw_decode(f.read_text(errors="replace").lstrip())[0]
+                if isinstance(obj["sessionId"], str) and obj.get("status") in ("waiting", "idle", "shell", "busy"):
+                    por_sesion.setdefault(obj["sessionId"], []).append((obj, pid_de_sesion(obj, f)))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+    return por_sesion
+
+
+def pids_de_claude(archivos):
+    """Los pids de esos archivos de sesión que siguen vivos y son un claude: un pid reciclado por otro programa no cuenta.
+    Un solo ps para todos; sin ps solo se sabe si el pid existe."""
+    pids = sorted({pid for c in archivos.values() for _, pid in c if pid > 0})
+    if not pids:
+        return set()
+    try:
+        salida = subprocess.run(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(map(str, pids))],
+                                capture_output=True, text=True, errors="replace", timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {pid for pid in pids if pid_vivo(pid)}
+    claudes = set()
+    for ln in salida.splitlines():
+        pid, _, args = ln.strip().partition(" ")
+        if pid.isdigit() and os.path.basename(args.split(" ")[0]).startswith("claude"):
+            claudes.add(int(pid))
+    return claudes
+
+
+def proceso_vivo(candidatas, claudes):
+    """El objeto de sesión más nuevo cuyo proceso sigue vivo y es claude; None si ninguno (sesión cerrada: vale el transcript)."""
+    nuevo = lambda c: c[0]["updatedAt"] if isinstance(c[0].get("updatedAt"), (int, float)) else 0
+    return next((obj for obj, pid in sorted(candidatas, key=nuevo, reverse=True) if pid in claudes), None)
+
+
+def vigente(proc, seg, subs_mtime, sid, ahora, vista, eventos):
+    """¿Sigue valiendo el status del archivo? No si hay evidencia posterior a statusUpdatedAt: un aviso del hook o una
+    lectura waiting del agent view más nuevos, escrituras tras un waiting o un fin de turno tras un busy/shell. Claude Code
+    a veces deja el status congelado mientras la sesión sigue."""
+    desde = proc.get("statusUpdatedAt")
+    if not isinstance(desde, (int, float)):
+        return True
+    desde /= 1000
+    if sid in eventos and eventos[sid][0] > desde:
+        return False
+    if sid in vista and vista[sid][1].get("status") == "waiting" and vista[sid][0] > desde and ahora - vista[sid][0] < AGENTES_VIGENCIA_S:
+        return False
+    if proc["status"] == "waiting":
+        return max(seg.mtime, subs_mtime) <= desde + 2
+    if proc["status"] in ("busy", "shell"):
+        return not (seg.fase == "fin" and (seg.t_fin or seg.mtime) > desde)
+    return True
+
+
 class Identidad:
     """De qué cuenta es cada sesión, de la fuente más fiable a la menos; sin datos, «?»."""
 
@@ -1381,18 +1449,9 @@ class Identidad:
     @staticmethod
     def _rango(candidata):
         _, obj, f = candidata
-        pid = obj.get("pid") if isinstance(obj.get("pid"), int) else int(f.stem) if f.stem.isdigit() else 0
-        vivo = False
-        if pid > 0:
-            try:
-                os.kill(pid, 0)
-                vivo = True
-            except PermissionError:  # existe, es de otro usuario
-                vivo = True
-            except OSError:
-                pass
+        pid = pid_de_sesion(obj, f)
         actualizado = obj.get("updatedAt")
-        return vivo, actualizado if isinstance(actualizado, (int, float)) else 0
+        return pid > 0 and pid_vivo(pid), actualizado if isinstance(actualizado, (int, float)) else 0
 
     def _del_proceso(self, sid):
         """CLAUDE_CONFIG_DIR del claude vivo de esa sesión (sin la variable usa ~/.claude). El id se busca en los
@@ -2402,7 +2461,7 @@ def envolver(txt, w):
     return [l for par in (txt.splitlines() or [""]) for l in (textwrap.wrap(par, max(10, w)) or [""])]
 
 
-ESTADOS_UI = ("est.espera_input", "est.pregunta", "est.plan", "est.necesita", "est.pensando", "est.ejecutando_sin", "est.ejecutando", "est.espera_larga",
+ESTADOS_UI = ("est.espera_input", "est.reposo", "est.shell_bg", "est.pregunta", "est.plan", "est.necesita", "est.pensando", "est.ejecutando_sin", "est.ejecutando", "est.espera_larga",
               "est.sondeando", "est.max", "est.sub1", "est.subn", "est.bg1", "est.bgn", "est.durmiendo", "est.despierta",
               "est.api_reint", "est.api", "est.interrumpida", "est.vacia", "est.turno_sin", "est.sin_res", "est.terminado",
               "est.pregunta_w", "est.bloqueado", "est.error", "est.corriendo", "est.activo", "est.inactivo", "est.terminando",
@@ -2507,8 +2566,42 @@ def glifo_de(it, ahora):
     return glifo or SPINNER[int(ahora / TICK_S) % len(SPINNER)], f"{peso};{color}" if peso else color
 
 
-def clasificar(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0, subs_mtime=0.0):
-    """→ (texto de estado, grupo, alarmas[]). subs_mtime: última escritura de sus subagentes vivos."""
+def clasificar(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0, subs_mtime=0.0, proc=None):
+    """→ (texto de estado, grupo, alarmas[]). subs_mtime: última escritura de sus subagentes vivos. proc: el
+    <config>/sessions/<pid>.json de su proceso vivo, si lo hay; manda sobre lo que se deduce del transcript."""
+    est, grupo, alarmas = desde_transcript(seg, sid, worker, procesos, subs_vivos, ahora, lanzado, subs_mtime)
+    return segun_proceso(est, grupo, alarmas, seg, proc, ahora)
+
+
+def en_reposo(seg, alarmas, quieto):
+    """Terminó su turno: espera tu input solo si su último mensaje te pregunta algo; si no, está en reposo."""
+    if termina_en_pregunta(seg.texto_entero):
+        return "espera tu input", (0 if alarmas else 2 if quieto < 900 else 4), alarmas
+    return "en reposo", (0 if alarmas else 4), alarmas
+
+
+def segun_proceso(est, grupo, alarmas, seg, proc, ahora):
+    """El status del proceso vivo: waiting te necesita (waitingFor dice qué), idle terminó su turno, busy trabaja y shell es
+    un idle con shells en segundo plano (trabaja solo si el transcript dice que corre algo)."""
+    status = proc.get("status") if proc else None
+    trabajando = est.startswith("ejecutando") or est == "pensando"
+    reposo = est in ("espera tu input", "en reposo")
+    if status == "waiting":
+        if est in ("te pregunta", "plan: espera OK"):  # esas dicen más que el aviso genérico
+            return est, grupo, alarmas
+        return f"te necesita · {proc.get('waitingFor') or 'input'}", 0, alarmas
+    if status == "idle" and trabajando:  # lo que parecía un permiso o un cuelgue ya terminó
+        return en_reposo(seg, [a for a in alarmas if a != "¿colgado?"], ahora - seg.mtime)
+    if status == "shell" and est == "en reposo":  # shell = idle con shells en segundo plano: no es trabajar
+        return "en reposo · shell en 2º plano", grupo, alarmas
+    if status in ("shell", "busy") and (trabajando or (reposo and status == "busy")):  # un comando largo no es un permiso
+        est = est.removesuffix(" (¿permiso?)") if trabajando else "pensando"
+        return est, (0 if alarmas else 1), alarmas
+    return est, grupo, alarmas
+
+
+def desde_transcript(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0, subs_mtime=0.0):
+    """→ (texto de estado, grupo, alarmas[]) según lo que dice el transcript."""
     quieto = ahora - seg.mtime
     alarmas = [f"LOOP×{seg.loop}"] if seg.loop else []
     if seg.frac_ctx > CTX_ALTO and seg.fase != "vacía" and seg.entry != "sdk-cli":  # un headless no se compacta a mano
@@ -2557,7 +2650,7 @@ def clasificar(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0, subs_
     elif (falta := seg.despierta(ahora)) is not None:  # un /loop entre vueltas no te espera a ti
         return f"durmiendo (/loop) · despierta en {dur(falta)}", (0 if alarmas else 4), alarmas
     else:
-        return "espera tu input", (0 if alarmas else (2 if quieto < 900 else 4)), alarmas
+        return en_reposo(seg, alarmas, quieto)
     if quieto > STALL_S:
         alarmas.append("¿colgado?")
     return est, (0 if alarmas or pide_permiso(est, seg.modo) else 1), alarmas
@@ -3742,7 +3835,7 @@ class Panel:
         ahora, mapa, procesos = time.time(), cuentas(self.setup["cuentas"]), en_curso()
         padres, filas = {}, filas_registro()
         inferidos = padres_por_proceso(procesos_vivos(), self.setup["cuentas"])  # sin padres.tsv: por proceso
-        vista, eventos = self.agentes.datos, eventos_hook()
+        vista, eventos, archivos = self.agentes.datos, eventos_hook(), archivos_de_sesion(self.setup["cuentas"])
         carpetas, guardas = {x["nombre"]: x["dir"] for x in self.setup["cuentas"]}, {}
         self.filas_padres = [f[:5] for f in filas]
         for _, padre, hijo, rol, carpeta in self.filas_padres:
@@ -3782,6 +3875,7 @@ class Panel:
             except OSError:
                 pass
             subs.append((f, meta, padre))
+        claudes = pids_de_claude({f.stem: archivos[f.stem] for f in sesiones if f.stem in archivos})
         items, lanzado, quien = [], {}, Identidad(procesos, self.setup["cuentas"], filas)
         for ts, _, hijo, _, _ in self.filas_padres:
             lanzado[hijo] = max(ts, lanzado.get(hijo, 0))
@@ -3790,9 +3884,12 @@ class Panel:
             try:
                 s = self.seguidor(f, mapa)
                 worker = sid in padres
+                proc = proceso_vivo(archivos.get(sid, ()), claudes)
+                if proc and not vigente(proc, s, subs_mtime.get(sid, 0), sid, ahora, vista, eventos):
+                    proc = None
                 est, grupo, alarmas = clasificar(s, sid, worker, procesos, vivos_por_sesion.get(sid, 0), ahora,
-                                                 lanzado.get(sid, 0), subs_mtime.get(sid, 0))
-                necesita = necesita_de(sid, max(s.mtime, subs_mtime.get(sid, 0)), ahora, vista, eventos)
+                                                 lanzado.get(sid, 0), subs_mtime.get(sid, 0), proc)
+                necesita = "" if proc else necesita_de(sid, max(s.mtime, subs_mtime.get(sid, 0)), ahora, vista, eventos)
                 if necesita and est not in ("te pregunta", "plan: espera OK"):  # esas dicen más que el aviso genérico
                     est, grupo = f"te necesita · {necesita}", 0
                 nombre = vista[sid][1].get("name") if sid in vista else None
@@ -3828,7 +3925,7 @@ class Panel:
                     s.modo = s.modo or dueño["s"].modo
                 est, grupo, alarmas = clasificar(s, f.stem, False, procesos, 0, ahora)
                 alarmas = [a for a in alarmas if a != "compactar"]  # un subagente vive poco: no se compacta
-                if est in ("espera tu input", "terminado", "abierta, sin turnos"):
+                if est in ("espera tu input", "en reposo", "terminado", "abierta, sin turnos"):
                     est, grupo = "terminando", (0 if alarmas else 1)
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
@@ -5275,16 +5372,8 @@ class Panel:
         return texto_total
 
     def bandeja(self):
-        """Lo que necesita de ti, una entrada por asunto: cuentas agotadas primero, después por antigüedad."""
-        ahora, cuentas_, asuntos = time.time(), [], []
-        for cuenta, d in self.uso.datos.items():
-            for n, pct, reset in d.get("limites", []):
-                if pct >= 100:
-                    falta = segundos_hasta(reset, ahora)
-                    cuentas_.append(dict(ts=0, sid=None, tecla=t("bn.cuentas"),
-                                         texto=t("bn.agotada", c=cuenta, n=lim_ui(n), pct=pct, edad=Uso.edad(d, ahora), reset=reset)
-                                               + (t("bn.en", x=dur(falta)) if falta else "")))
-        hijos = self._hijos()
+        """Lo que te necesita, una entrada por asunto, por antigüedad: permiso, pregunta o plan pendiente y workers que preguntan o se bloquean."""
+        asuntos = []
         for it in self.items:
             s, nombre = it["s"], f"{it['sid'][:8]} {titulo_de(it)}"
             if it["est"] in ("te pregunta", "plan: espera OK") or it["est"].startswith("te necesita") or pide_permiso(it["est"], s.modo):
@@ -5295,12 +5384,7 @@ class Panel:
                 extra = f': "{corto(it["final"], 90)}"' if it["final"] else ""
                 asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla=t("bn.responder"),
                                     texto=t("bn.flecha_hace", nombre=nombre, est=est_ui(it["est"]), edad=edad(s.mtime), extra=extra)))
-            elif it["est"] == "espera tu input" and it["grupo"] == 2:
-                entregaron = [h for h in hijos.get(it["sid"], []) if h["grupo"] in (0, 3)]
-                extra = t("bn.entregaron", n=len(entregaron)) if entregaron else ""
-                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla=t("bn.ver"),
-                                    texto=t("bn.input_hace", nombre=nombre, edad=edad(s.mtime), extra=extra)))
-        return cuentas_ + sorted(asuntos, key=lambda e: e["ts"])
+        return sorted(asuntos, key=lambda e: e["ts"])
 
     def salud(self):
         """Alarmas de salud (no te piden nada, pero conviene mirarlas): loop, colgado, contexto alto, bypass sin guard, sondeo largo."""
@@ -5325,18 +5409,13 @@ class Panel:
         entradas = self.bandeja()
         if not 1 <= k <= len(entradas):
             return
-        e = entradas[k - 1]
-        if e["sid"]:
-            self.detalle, self.tab, self.scroll = e["sid"], 0, 0
-        else:
-            self.vista, self.detalle = VISTAS.index("cuentas"), None
+        self.detalle, self.tab, self.scroll = entradas[k - 1]["sid"], 0, 0
 
     def dib_bandeja(self, W, y_inicio):
         entradas, sal = self.bandeja(), self.salud()
         out = []
         if entradas:
-            esperas = [e["ts"] for e in entradas if e["ts"]]  # una cuenta agotada no tiene desde cuándo espera
-            out.append(c("1;33", t("bn.titulo", n=len(entradas)) + (t("bn.antigua", x=edad(min(esperas))) if esperas else "")))
+            out.append(c("1;33", t("bn.titulo", n=len(entradas)) + t("bn.antigua", x=edad(entradas[0]["ts"]))))
             for k, e in enumerate(entradas[:5], 1):
                 pista = e["tecla"]
                 self.zonas.append((1, W, y_inicio + len(out), str(k)))

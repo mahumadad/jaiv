@@ -119,9 +119,11 @@ class Fases(Base):
         s = self.seguir("s1", [user("haz X"), tool("t1", "Read", {"file_path": "/a"})])
         self.assertEqual(self.estado(s)[0], "ejecutando Read")
 
-    def test_fin_de_turno_interactivo_espera_input(self):
-        s = self.seguir("s1", [user("haz X"), tool("t1", "Read"), resultado("t1"), texto("listo")])
-        self.assertEqual(self.estado(s)[0], "espera tu input")
+    def test_fin_de_turno_interactivo_queda_en_reposo_y_solo_espera_input_si_pregunta(self):
+        for cierre, esperado in (("listo", "en reposo"), ("Encontré dos opciones.\n¿Cuál prefieres?", "espera tu input")):
+            with self.subTest(cierre):
+                s = self.seguir("s1", [user("haz X"), tool("t1", "Read"), resultado("t1"), texto(cierre)])
+                self.assertEqual(self.estado(s)[0], esperado)
 
     def test_headless_que_termina_es_terminado(self):
         s = self.seguir("s1", [user("haz X", entry="sdk-cli"), texto("listo", entry="sdk-cli")])
@@ -331,6 +333,15 @@ class Recoleccion(Base):
         self.assertEqual(its["cafe"]["padre"], raiz)
         self.assertEqual({its[x]["fam"] for x in (raiz, hijo, "cafe")}, {raiz})
         self.assertEqual(its[hijo]["tipo"], "worker implementar")
+
+    def test_subagente_que_cierra_su_turno_esta_terminando_y_no_en_reposo(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        sub = self.proj / RAIZ / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-cafe.jsonl").write_text("".join(json.dumps(e) + "\n" for e in (user("busca"), texto("encontré tres usos"))))
+        (sub / "agent-cafe.meta.json").write_text(json.dumps({"agentType": "Explore", "description": "buscar"}))
+        its = {it["sid"]: it for it in m.Panel(30).recolectar()}
+        self.assertEqual((its["cafe"]["est"], its["cafe"]["grupo"]), ("terminando", 1))
 
     def test_proceso_vivo_se_muestra_aunque_no_escriba_hace_rato(self):
         sid = "c" * 8 + "-0000-0000-0000-000000000000"
@@ -565,25 +576,18 @@ class Bandeja(Base):
         self.assertIn("No sé el resultado del CI", entrada["texto"])
         self.assertEqual(entrada["tecla"], "r responder")
 
-    def test_orquestador_esperando_con_workers_entregados(self):
+    def test_orquestador_en_reposo_con_workers_entregados_no_entra_en_la_bandeja(self):
         self.sesion(RAIZ, [user("orquesta"), texto("listo")])
         self.sesion(HIJO, [user("tarea", entry="sdk-cli"), tool("so", "StructuredOutput", {}, entry="sdk-cli")])
         (self.runs / "padres.tsv").write_text(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO}\timplementar\t/r\n")
         (self.runs / f"{HIJO}.jsonl").write_text(json.dumps({"structured_output": {"estado": "terminado", "respuesta": "ok"}}) + "\n")
-        textos = [e["texto"] for e in self.panel().bandeja()]
-        self.assertTrue(any("espera tu input" in t and "1 que ya entregaron" in t for t in textos), textos)
+        self.assertEqual(self.panel().bandeja(), [])
 
-    def test_cuenta_agotada_va_primero(self):
-        self.sesion("s1", [user("x"), tool("q1", "AskUserQuestion", {"questions": [{"question": "¿?"}]})])
-        p = self.panel(uso={"principal": m.Uso._leer(Uso.SALIDA, 0)})
-        primera = p.bandeja()[0]
-        self.assertIn("cuenta principal agotada", primera["texto"])
-        self.assertIsNone(primera["sid"])
-
-    def test_cuenta_agotada_con_lectura_vieja_dice_de_hace_cuanto_es(self):
+    def test_cuenta_agotada_con_lectura_vieja_dice_de_hace_cuanto_es_en_la_linea_de_uso(self):
         for edad_s, dice in ((30, False), (1200, True)):
-            (entrada,) = self.panel(uso={"principal": m.Uso._leer(Uso.SALIDA, time.time() - edad_s)}).bandeja()[:1]
-            self.assertEqual("hace 20m" in entrada["texto"], dice, edad_s)
+            linea = sin_color(self.panel(uso={"principal": m.Uso._leer(Uso.SALIDA, time.time() - edad_s)}).linea_uso(250))
+            self.assertIn("AGOTADA", linea)
+            self.assertEqual("hace 20m" in linea, dice, edad_s)
 
     def estado_en_tarjeta(self, entradas):
         self.sesion("s1", entradas)
@@ -611,7 +615,7 @@ class Bandeja(Base):
 
     def test_la_tarjeta_dice_desde_cuando_te_espera(self):
         q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
-        casos = {"fin de turno": [user("x"), con_uso("m1", hace(180))],
+        casos = {"fin de turno con pregunta": [user("x"), {**texto("¿Sigo?"), "timestamp": hace(180)}],
                  "pregunta": [user("x"), {**tool("q1", "AskUserQuestion", q), "timestamp": hace(300)}]}
         for nombre, entradas in casos.items():
             with self.subTest(nombre):
@@ -620,7 +624,7 @@ class Bandeja(Base):
                 self.assertNotIn("hace", linea)
 
     def test_tras_contestar_la_tarjeta_ya_no_dice_que_esperas(self):
-        self.sesion("s1", [user("x"), con_uso("m1", hace(180))])
+        self.sesion("s1", [user("x"), {**texto("¿Sigo?"), "timestamp": hace(180)}])
         p = self.panel()
         self.assertIn("esperando", sin_color(p.lineas_de(p.items[0], time.time())[2][1][0]))
         p.replies["s1"] = (None, None)  # ya contestaste: el proceso todavía no se ve
@@ -700,14 +704,14 @@ class SegundoPlano(Base):
         self.assertEqual(est, "espera 1 tarea en segundo plano")
         self.assertEqual(grupo, 1)
 
-    def test_cuando_avisan_todas_vuelve_a_esperar_input(self):
+    def test_cuando_avisan_todas_vuelve_al_reposo(self):
         s = self.seguir("s1", [user("orquesta")] + self.lanzar("t1", "bkk111") + [texto("lancé"), self.aviso("bkk111"),
                                                                                   texto("listo, te cuento")])
-        self.assertEqual(self.estado(s)[0], "espera tu input")
+        self.assertEqual(self.estado(s)[0], "en reposo")
 
     def test_tarea_vieja_sin_aviso_no_cuenta(self):
         s = self.seguir("s1", [user("orquesta")] + self.lanzar("t1", "bkk111", hace_s=7 * 3600) + [texto("lancé")])
-        self.assertEqual(self.estado(s)[0], "espera tu input")
+        self.assertEqual(self.estado(s)[0], "en reposo")
 
     def test_no_entra_en_la_bandeja(self):
         self.sesion("s1", [user("orquesta")] + self.lanzar("t1", "bkk111") + [texto("lancé")])
@@ -721,7 +725,7 @@ class SegundoPlano(Base):
                   "queue-operation": {"type": "queue-operation", "operation": "enqueue", "content": xml}}
         for forma, entrada in formas.items():
             s = self.seguir(f"s-{forma}", [user("orquesta")] + self.lanzar("t1", "bkk111") + [entrada, texto("listo")])
-            self.assertEqual(self.estado(s)[0], "espera tu input", forma)
+            self.assertEqual(self.estado(s)[0], "en reposo", forma)
 
     def test_la_frase_citada_no_crea_una_tarea(self):
         frase = "Command running in background with ID: bkk111. Output is being written to: /tmp/x"
@@ -734,17 +738,17 @@ class SegundoPlano(Base):
                      "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b2", "content": "log: " + frase}]}}]}
         for caso, entradas in casos.items():
             s = self.seguir("s1", entradas + [texto("listo")])
-            self.assertEqual(self.estado(s)[0], "espera tu input", caso)
+            self.assertEqual(self.estado(s)[0], "en reposo", caso)
             (self.proj / "s1.jsonl").unlink()
 
     def test_tarea_detenida_con_taskstop_no_cuenta(self):
         s = self.seguir("s1", [user("orquesta")] + self.lanzar("t1", "bkk111")
                         + [tool("k1", "TaskStop", {"task_id": "bkk111"}), resultado("k1"), texto("la detuve")])
-        self.assertEqual(self.estado(s)[0], "espera tu input")
+        self.assertEqual(self.estado(s)[0], "en reposo")
 
     def test_sesion_quieta_mas_de_una_hora_ya_no_espera_la_tarea(self):
         ent = [user("orquesta")] + self.lanzar("t1", "bkk111", hace_s=4000) + [texto("lancé")]
-        self.assertEqual(self.estado(self.seguir("s1", ent, edad_s=3700))[0], "espera tu input")
+        self.assertEqual(self.estado(self.seguir("s1", ent, edad_s=3700))[0], "en reposo")
         self.assertEqual(self.estado(self.seguir("s2", ent, edad_s=3500))[0], "espera 1 tarea en segundo plano")
 
 
@@ -1478,7 +1482,7 @@ class VistaPRs(Base):
         filas = self.filas(p)
         self.assertEqual([re.search(r"#(\d+)", l)[1] for l in filas], ["1592", "88", "1500"])
         hora = time.strftime("%H:%M", time.localtime(m.ts_epoch("2026-12-08T17:10:00Z")))
-        for esperado in (hora, "#88", "app-ui", "port API", "espera tu input",
+        for esperado in (hora, "#88", "app-ui", "port API", "en reposo",
                          "https://github.com/acme/app-ui/pull/88"):
             self.assertIn(esperado, filas[1])
         for W in (80, 100):
@@ -1972,14 +1976,14 @@ class BucleAlSalir(Base):
     def test_el_titulo_de_la_pestana_cuenta_a_los_que_te_esperan_y_se_restaura_al_salir(self):
         q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
         self.sesion("s1", [user("x"), tool("q1", "AskUserQuestion", q)])
-        self.sesion("s2", [user("x"), con_uso("m1", hace(30))])
+        self.sesion("s2", [user("x"), tool("q2", "AskUserQuestion", q)])
         self.correr([b"q"])
         salida = self.salida.getvalue()
         self.assertIn(f"\x1b]0;2 te esperan · jAIv-{os.getpid()}\x07", salida)
         self.assertTrue(salida.endswith("\x1b]0;\x07\x1b]2;\x07\x1b[?25h\x1b[2J\x1b[H"), repr(salida[-40:]))
 
     def test_el_titulo_se_escribe_solo_cuando_cambia_no_en_cada_cuadro(self):
-        self.sesion("s1", [user("x"), con_uso("m1", hace(30))])
+        self.sesion("s1", [user("x"), tool("q1", "AskUserQuestion", {"questions": [{"question": "¿Despliego?"}]})])
         self.correr([b"j", b"j", b"j", b"q"])
         self.assertEqual(self.salida.getvalue().count(f"\x1b]0;1 te espera · jAIv-{os.getpid()}\x07"), 1)
 
@@ -3110,7 +3114,7 @@ class EstadosQueEnganan(Base):
     def test_un_comando_local_no_lo_reabre(self):
         for texto_, extra in (("<command-name>/model</command-name>", {}), ("<local-command-stdout>ok</local-command-stdout>", {}),
                               ("<system-reminder>nota</system-reminder>", {"isMeta": True})):
-            self.assertEqual(self.estado(self.interno(texto_, **extra))[0], "espera tu input", texto_)
+            self.assertEqual(self.estado(self.interno(texto_, **extra))[0], "en reposo", texto_)
             (self.proj / "s1.jsonl").unlink()
 
     def test_el_modelo_que_sigue_escribiendo_reabre_el_turno(self):
@@ -3711,7 +3715,7 @@ def datos_sesion_real(sid, pid, **extra):
             "version": "2.1.337", "peerProtocol": 1, "peerFeatures": ["notify_idle"], "kind": "interactive", "entrypoint": "cli",
             "pidDomain": "darwin", "asksForConvertedSkills": False, "messagingSocketPath": "/tmp/claude-sock/x.sock",
             "name": "sesion de prueba", "nameSource": "derived", "nameSince": 1_786_000_100_000, "status": "busy",
-            "updatedAt": 1_786_000_200_000, "statusUpdatedAt": 1_786_000_200_000} | extra
+            "updatedAt": int(time.time() * 1000), "statusUpdatedAt": int(time.time() * 1000)} | extra
 
 
 def escribir_sesion_real(f, sid, pid, residuo=False, **extra):
@@ -3919,6 +3923,285 @@ class Maquina(ConCuentas):
 
     def nombres(self):
         return [c_["nombre"] for c_ in m.setup()["cuentas"]]
+
+
+class EstadoSegunProceso(Maquina):
+    """Una sesión con proceso vivo dice su estado en <config>/sessions/<pid>.json (status, waitingFor): eso manda. Solo
+    waiting te necesita; idle queda en reposo y shell trabaja. Sin archivo vivo vale la heurística de siempre."""
+    LISTO = [user("haz X"), tool("t1", "Read"), resultado("t1"), texto("listo")]
+    PREGUNTANDO = [user("haz X"), tool("t1", "Read"), resultado("t1"), texto("Encontré dos opciones.\n¿Cuál prefieres?")]
+    COMANDO_LARGO = [{"type": "permission-mode", "permissionMode": "default"}, user("haz X"),
+                     tool("t1", "Bash", {"command": "make build"})]  # sin resultado hace > 60 s: parece un permiso
+
+    def vivo(self):
+        """El pid de un proceso de verdad que ps ve como un claude; nombra el archivo de sesión."""
+        proceso = subprocess.Popen(["claude", "-c", "read x"], executable="/bin/sh", stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (proceso.stdin.close(), proceso.wait(timeout=10)))
+        return proceso.pid
+
+    def ajeno(self):
+        """El pid de un proceso de verdad que no es claude (un pid reciclado)."""
+        proceso = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (proceso.kill(), proceso.wait(timeout=10)))
+        return proceso.pid
+
+    def con_archivo(self, sid, status, entradas, edad_s=10, pid=None, **extra):
+        self.sesion(sid, entradas, edad_s=edad_s)
+        pid = pid or self.vivo()
+        escribir_sesion_real(self.p_dir / "sessions" / f"{pid}.json", sid, pid, status=status, **extra)
+        return pid
+
+    def item(self, sid="s1"):
+        p = m.Panel(30)
+        p.recolectar()
+        return p, p._por_sid[sid]
+
+    def test_waiting_con_permission_prompt_te_necesita_y_va_a_la_bandeja_y_a_los_avisos(self):
+        self.con_archivo("s1", "waiting", [user("haz X"), tool("t1", "Bash", {"command": "rm x"})], waitingFor="permission prompt")
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("te necesita · permission prompt", 0))
+        self.assertEqual([e["sid"] for e in p.bandeja()], ["s1"])
+        self.assertTrue(p.eventos_aviso()["s1:te necesita"][1])  # con sonido
+
+    def test_waiting_sin_waitingfor_dice_input(self):
+        self.con_archivo("s1", "waiting", self.LISTO)
+        self.assertEqual(self.item()[1]["est"], "te necesita · input")
+
+    def test_waiting_en_una_pregunta_o_un_plan_sigue_diciendo_cual_es(self):
+        casos = {"te pregunta": tool("q1", "AskUserQuestion", {"questions": [{"question": "¿Despliego?"}]}),
+                 "plan: espera OK": tool("q1", "ExitPlanMode", {"plan": "1. cambiar X"})}
+        for esperado, pendiente in casos.items():
+            with self.subTest(esperado):
+                self.con_archivo("s1", "waiting", [user("haz X"), pendiente], waitingFor="dialog open")
+                p, it = self.item()
+                self.assertEqual((it["est"], it["grupo"]), (esperado, 0))
+                self.assertEqual([e["sid"] for e in p.bandeja()], ["s1"])
+
+    def test_idle_queda_en_reposo_fuera_de_la_bandeja_y_sin_aviso(self):
+        self.con_archivo("s1", "idle", self.LISTO)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"], m.estado_visual(it, time.time())), ("en reposo", 4, "quieta"))
+        self.assertEqual(p.bandeja(), [])
+        self.assertEqual([k for k in p.eventos_aviso() if k.startswith("s1:")], [])
+
+    def test_idle_cuya_ultima_frase_es_una_pregunta_espera_tu_input_pero_tampoco_va_a_la_bandeja(self):
+        self.con_archivo("s1", "idle", self.PREGUNTANDO)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("espera tu input", 2))
+        self.assertEqual(p.bandeja(), [])
+        self.assertEqual([k for k in p.eventos_aviso() if k.startswith("s1:")], [])
+
+    def test_shell_trabaja_aunque_el_comando_lleve_mas_de_un_minuto(self):
+        self.con_archivo("s1", "shell", self.COMANDO_LARGO, edad_s=120)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("ejecutando Bash", 1))
+        self.assertEqual(p.bandeja(), [])
+        self.assertEqual([k for k in p.eventos_aviso() if k.startswith("s1:")], [])
+
+    def test_shell_con_el_turno_cerrado_es_un_reposo_con_shells_en_segundo_plano(self):
+        self.con_archivo("s1", "shell", self.LISTO)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("en reposo · shell en 2º plano", 4))
+        self.assertEqual(p.bandeja(), [])
+        self.addCleanup(setattr, m, "IDIOMA", None)
+        m.IDIOMA = "en"
+        self.assertEqual(m.est_ui("en reposo · shell en 2º plano"), "idle · shell in background")
+
+    def test_shell_con_el_turno_cerrado_en_una_pregunta_sigue_esperando_tu_input(self):
+        self.con_archivo("s1", "shell", self.PREGUNTANDO)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"], p.bandeja()), ("espera tu input", 2, []))
+
+    def test_busy_trabaja_y_un_comando_largo_no_se_toma_por_permiso(self):
+        self.con_archivo("s1", "busy", self.COMANDO_LARGO, edad_s=120)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("ejecutando Bash", 1))
+        self.assertEqual(p.bandeja(), [])
+
+    def test_busy_con_el_turno_ya_cerrado_en_el_transcript_sigue_trabajando(self):
+        self.con_archivo("s1", "busy", self.LISTO)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("pensando", 1))
+        self.assertEqual(p.bandeja(), [])
+
+    def test_idle_con_un_comando_largo_pendiente_en_el_transcript_ya_no_pide_permiso(self):
+        self.con_archivo("s1", "idle", self.COMANDO_LARGO, edad_s=400)  # tampoco está colgado: terminó
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"], it["alarmas"]), ("en reposo", 4, []))
+        self.assertEqual(p.bandeja(), [])
+
+    def test_un_status_desconocido_se_ignora_y_vale_el_aviso_del_hook(self):
+        self.con_archivo("s1", "starting", self.LISTO)
+        (self.tmp / "estado").mkdir(exist_ok=True)
+        (self.tmp / "estado" / "eventos.jsonl").write_text(json.dumps(
+            {"ts": time.time(), "sid": "s1", "evento": "Notification", "tipo": "permission_prompt"}) + "\n")
+        self.assertEqual(self.item()[1]["est"], "te necesita · permission prompt")
+
+    def test_con_dos_archivos_vivos_de_la_misma_sesion_manda_el_mas_nuevo(self):
+        self.con_archivo("s1", "waiting", self.LISTO, waitingFor="permission prompt", updatedAt=1_786_000_100_000)
+        pid = self.vivo()
+        escribir_sesion_real(self.s_dir / "sessions" / f"{pid}.json", "s1", pid, status="idle", updatedAt=1_786_000_200_000)
+        self.assertEqual(self.item()[1]["est"], "en reposo")
+
+    def test_un_archivo_sin_pid_usa_el_del_nombre_del_archivo(self):
+        self.sesion("s1", self.LISTO, edad_s=10)
+        pid = self.vivo()
+        datos = datos_sesion_real("s1", pid, status="waiting", waitingFor="permission prompt")
+        del datos["pid"]
+        (self.p_dir / "sessions").mkdir(exist_ok=True)
+        (self.p_dir / "sessions" / f"{pid}.json").write_text(json.dumps(datos))
+        self.assertEqual(self.item()[1]["est"], "te necesita · permission prompt")
+
+    def test_sin_archivo_un_comando_largo_sigue_pareciendo_permiso(self):
+        self.sesion("s1", self.COMANDO_LARGO, edad_s=120)
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("ejecutando Bash (¿permiso?)", 0))
+        self.assertEqual([e["sid"] for e in p.bandeja()], ["s1"])
+
+    def test_sin_archivo_el_ultimo_mensaje_cualquiera_es_reposo_y_una_pregunta_real_espera_tu_input(self):
+        for entradas, esperado in ((self.LISTO, ("en reposo", 4)), (self.PREGUNTANDO, ("espera tu input", 2))):
+            with self.subTest(esperado):
+                self.sesion("s1", entradas, edad_s=10)
+                p, it = self.item()
+                self.assertEqual((it["est"], it["grupo"]), esperado)
+                self.assertEqual(p.bandeja(), [])
+
+    def test_un_archivo_de_proceso_muerto_no_cuenta_como_archivo(self):
+        self.con_archivo("s1", "waiting", self.LISTO, pid=pid_muerto(), waitingFor="permission prompt")
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("en reposo", 4))
+        self.assertEqual(p.bandeja(), [])
+
+    def aviso_del_hook(self, hace_s):
+        (self.tmp / "estado").mkdir(exist_ok=True)
+        (self.tmp / "estado" / "eventos.jsonl").write_text(json.dumps(
+            {"ts": time.time() - hace_s, "sid": "s1", "evento": "Notification", "tipo": "permission_prompt"}) + "\n")
+
+    def test_el_archivo_mas_nuevo_que_el_aviso_de_permiso_del_hook_manda(self):
+        self.con_archivo("s1", "idle", self.LISTO, edad_s=200)
+        self.aviso_del_hook(hace_s=60)
+        p, it = self.item()
+        self.assertEqual((it["est"], p.bandeja()), ("en reposo", []))
+
+    def test_un_aviso_del_hook_mas_nuevo_que_el_archivo_manda_sobre_el_archivo(self):
+        self.con_archivo("s1", "idle", self.LISTO, edad_s=200, statusUpdatedAt=int((time.time() - 120) * 1000))
+        self.aviso_del_hook(hace_s=60)
+        p, it = self.item()
+        self.assertEqual(it["est"], "te necesita · permission prompt")
+        self.assertEqual([e["sid"] for e in p.bandeja()], ["s1"])
+
+    def test_una_lectura_del_agent_view_en_waiting_mas_nueva_que_el_archivo_manda(self):
+        self.con_archivo("s1", "idle", self.LISTO, edad_s=200, statusUpdatedAt=int((time.time() - 120) * 1000))
+        p = m.Panel(30)
+        p.agentes.datos = {"s1": (time.time(), {"status": "waiting", "waitingFor": "permission prompt"})}
+        p.recolectar()
+        self.assertEqual(p._por_sid["s1"]["est"], "te necesita · permission prompt")
+
+    def test_un_busy_de_hace_horas_con_turnos_cerrados_despues_ya_no_manda(self):
+        self.con_archivo("s1", "busy", self.PREGUNTANDO, statusUpdatedAt=int((time.time() - 14 * 3600) * 1000))
+        p, it = self.item()
+        self.assertEqual((it["est"], it["grupo"]), ("espera tu input", 2))
+
+    def test_un_shell_de_hace_horas_con_el_turno_cerrado_despues_ya_no_manda(self):
+        self.con_archivo("s1", "shell", self.LISTO, statusUpdatedAt=int((time.time() - 3600) * 1000))
+        self.assertEqual(self.item()[1]["est"], "en reposo")
+
+    def test_un_busy_de_hace_horas_no_esconde_un_permiso_que_avisa_el_hook(self):
+        self.con_archivo("s1", "busy", self.COMANDO_LARGO, edad_s=120, statusUpdatedAt=int((time.time() - 14 * 3600) * 1000))
+        self.aviso_del_hook(hace_s=0)
+        p, it = self.item()
+        self.assertEqual(it["est"], "te necesita · permission prompt")
+        self.assertEqual([e["sid"] for e in p.bandeja()], ["s1"])
+
+    def test_un_waiting_con_escrituras_posteriores_ya_no_manda(self):
+        self.con_archivo("s1", "waiting", self.LISTO, edad_s=10, waitingFor="permission prompt",
+                         statusUpdatedAt=int((time.time() - 3600) * 1000))
+        p, it = self.item()
+        self.assertEqual((it["est"], p.bandeja()), ("en reposo", []))
+
+    def test_un_idle_vencido_sin_otra_evidencia_sigue_valiendo(self):
+        self.con_archivo("s1", "idle", self.COMANDO_LARGO, edad_s=120, statusUpdatedAt=int((time.time() - 3600) * 1000))
+        self.assertEqual(self.item()[1]["est"], "en reposo")
+
+    def test_el_archivo_idle_con_residuo_detras_del_objeto_se_lee(self):
+        self.con_archivo("s1", "idle", self.COMANDO_LARGO, edad_s=120, residuo=True)
+        p, it = self.item()
+        self.assertEqual((it["est"], p.bandeja()), ("en reposo", []))
+
+    def test_un_archivo_sin_statusupdatedat_se_toma_por_vigente(self):
+        self.sesion("s1", self.LISTO, edad_s=10)
+        pid = self.vivo()
+        datos = datos_sesion_real("s1", pid, status="waiting", waitingFor="permission prompt")
+        del datos["statusUpdatedAt"]
+        (self.p_dir / "sessions").mkdir(exist_ok=True)
+        (self.p_dir / "sessions" / f"{pid}.json").write_text(json.dumps(datos))
+        self.assertEqual(self.item()[1]["est"], "te necesita · permission prompt")
+
+    def test_sin_ps_solo_se_sabe_si_el_pid_existe(self):
+        muerto = pid_muerto()
+        os.environ["PATH"] = str(self.bin)  # sin ps (el de Maquina lo restaura al terminar)
+        self.con_archivo("s1", "waiting", self.LISTO, waitingFor="permission prompt")
+        self.assertEqual(self.item()[1]["est"], "te necesita · permission prompt")
+        self.con_archivo("s2", "waiting", self.LISTO, pid=muerto, waitingFor="permission prompt")
+        self.assertEqual(self.item("s2")[1]["est"], "en reposo")
+
+    def test_un_pid_reciclado_que_ya_no_es_claude_no_cuenta_como_archivo(self):
+        self.con_archivo("s1", "waiting", self.LISTO, pid=self.ajeno(), waitingFor="permission prompt")
+        p, it = self.item()
+        self.assertEqual((it["est"], p.bandeja()), ("en reposo", []))
+
+    def test_cuenta_agotada_sale_de_la_bandeja_y_la_linea_de_uso_avisa_una_sola_vez(self):
+        avisos = []
+        p = m.Panel(30)
+        with mock.patch.object(m, "notificar", lambda msg, sonido=False, sid=None: avisos.append(msg)):
+            p.recolectar()
+            p.avisar()  # arma los agentes
+            p.uso.datos = {"principal": m.Uso._leer(Uso.SALIDA.replace("100%", "40%"), time.time())}
+            p.avisar()  # arma el uso
+            p.uso.datos = {"principal": m.Uso._leer(Uso.SALIDA, time.time())}
+            p.avisar()
+            p.avisar()
+        self.assertEqual(p.bandeja(), [])
+        self.assertEqual(len(avisos), 1, avisos)
+        self.assertIn("100%", avisos[0])
+        self.assertIn("AGOTADA", sin_color(p.pantalla(170, 50)[1]))
+
+    def test_la_cuenta_agotada_no_cuenta_en_te_necesitan(self):
+        self.con_archivo("s1", "waiting", self.LISTO, waitingFor="permission prompt")
+        p = m.Panel(30)
+        p.uso.datos = {"principal": m.Uso._leer(Uso.SALIDA, time.time())}
+        p.recolectar()
+        self.assertEqual([e["sid"] for e in p.bandeja()], ["s1"])
+        self.assertIn("TE NECESITAN (1)", sin_color("\n".join(p.pantalla(170, 50))))
+
+    def test_una_y_json_muestran_los_mismos_estados(self):
+        self.con_archivo("s1", "waiting", [user("haz X"), tool("t1", "Bash", {"command": "rm x"})], waitingFor="permission prompt")
+        self.con_archivo("s2", "idle", self.LISTO)
+        self.con_archivo("s3", "shell", self.COMANDO_LARGO, edad_s=120)
+        self.programa("ps", 'if [ "$1" = "-ww" ]; then exec /bin/ps "$@"; fi')  # ni los claude de esta máquina; solo el -p de un pid
+        for sid, titulo in (("s1", "Pide permiso"), ("s2", "Reposa"), ("s3", "Corre un build")):
+            with (self.proj / f"{sid}.jsonl").open("a") as f:
+                f.write(json.dumps({"type": "ai-title", "aiTitle": titulo}) + "\n")
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LANG": "es_CL.UTF-8",
+               "ARBOL_PROJECTS": str(self.proj.parent), "ARBOL_RUNS": str(self.runs)}
+        corre = lambda *args: subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env, timeout=60)
+        js = {s["id"]: (s["estado"], s["grupo"]) for s in json.loads(corre("--json").stdout)["sesiones"]}
+        self.assertEqual(js, {"s1": ("te necesita · permission prompt", 0), "s2": ("en reposo", 4), "s3": ("ejecutando Bash", 1)})
+        una = sin_color(corre("--una", "--sin-uso").stdout)
+        self.assertIn("TE NECESITAN (1)", una)
+        self.assertIn("1  s1 Pide permiso · te necesita · permission prompt", una)
+        self.assertIn("· en reposo · hace", una)
+        self.assertIn("ejecutando Bash · hace", una)
+        self.assertNotIn("¿permiso?", una)
+
+    def test_en_ingles_el_reposo_se_llama_idle(self):
+        self.con_archivo("s1", "idle", self.LISTO)
+        self.addCleanup(setattr, m, "IDIOMA", None)
+        for idioma, esperado in (("en", "idle"), ("es", "en reposo")):
+            with self.subTest(idioma):
+                self.config(f'idioma = "{idioma}"\n')
+                self.assertIn(f"· {esperado} · ", sin_color("\n".join(self.item()[0].pantalla(170, 50))))
+                self.assertEqual(m.est_ui("en reposo"), esperado)
 
 
 class CuentasYConfig(Maquina):
@@ -4365,7 +4648,7 @@ class UsoPorCuenta(Maquina):
         self.assertNotIn("leyendo", linea)
         self.assertNotIn("principal", linea)
         self.assertEqual(sorted(p.uso.comandos), ["alice", "delegate"])
-        self.assertEqual([e["texto"].split()[1] for e in p.bandeja()], ["alice", "delegate"])
+        self.assertEqual(linea.count("AGOTADA"), 2)  # el uso de las dos cuentas se conserva
         self.assertEqual(vistos, [])
         u = m.Uso()  # y al reabrir, lo guardado se lee por la carpeta
         u.cargar()
@@ -5603,7 +5886,7 @@ class VistaDeAgentes(Maquina):
         est = self.estados(p)
         self.assertEqual(est[ESPERA_PERMISO], ("te necesita · permission prompt", 0))
         self.assertEqual(est[OCUPADO], ("ejecutando Read", 1))
-        self.assertEqual(est[QUIETO], ("espera tu input", 2))
+        self.assertEqual(est[QUIETO], ("en reposo", 4))
         self.assertTrue(any(ESPERA_PERMISO[:8] in e["texto"] for e in p.bandeja()))
 
     def test_el_nombre_del_agent_view_es_el_ultimo_recurso_para_titular(self):
@@ -6568,7 +6851,7 @@ class FiltrosNombresYFijadas(Maquina):
 
     def poblar(self):
         q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
-        self.sesion(self.S1, [{"type": "ai-title", "aiTitle": "Arreglar login"}, dueno(UUID_P), user("x", cwd="/w/app"), texto("listo")], edad_s=30)
+        self.sesion(self.S1, [{"type": "ai-title", "aiTitle": "Arreglar login"}, dueno(UUID_P), user("x", cwd="/w/app"), texto("¿Sigo con el login?")], edad_s=30)
         self.sesion(self.S2, [{"type": "ai-title", "aiTitle": "Migrar base"}, dueno(UUID_S), user("x", cwd="/w/api"), tool("t1", "Read", {"file_path": "/a"})], edad_s=20)
         self.sesion(self.S3, [{"type": "ai-title", "aiTitle": "Revisar PR"}, dueno(UUID_P), user("x", cwd="/w/app"), tool("q1", "AskUserQuestion", q)], edad_s=10)
         p = m.Panel(30)
@@ -6820,8 +7103,9 @@ class FiltrosNombresYFijadas(Maquina):
         p = self.poblar()
         m.entrada(p, "d")
         for _ in range(2):
+            p.pantalla(170, 22)  # como en el bucle: se dibuja entre una tecla y la siguiente
             m.entrada(p, "j")
-        self.assertIn("Arreglar login", "\n".join(sin_color(l) for l in p.pantalla(170, 22)))
+        self.assertIn("11111111 Arreglar login", "\n".join(sin_color(l) for l in p.pantalla(170, 22)))
 
 
 class EstadoDePRs(Base):
@@ -7015,13 +7299,13 @@ class EstadosVisuales(Base):
             "fallida": [user("x"), error_final()],
             "trabajando": [user("x"), tool("t1", "Read")],
             "esperando": [user("orquesta"), tool("b1", "Bash", {"command": "x", "run_in_background": True}), bg, texto("lancé")],
-            "espera": [user("x"), texto("listo")],
             "terminada": [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")],
             "detenida": [user("x"), user("[Request interrupted by user]")],
             "durmiendo": [{**user("/loop revisa el CI"), "timestamp": hace(70)},
                           {**tool("w1", "ScheduleWakeup", {"delaySeconds": 1200, "reason": "CI"}), "timestamp": hace(60)},
                           {**resultado("w1"), "timestamp": hace(55)}, {**texto("Vuelvo en 20 min"), "timestamp": hace(50)}],
-            "quieta": [user("<command-name>/agents</command-name>")],
+            "espera": [user("x"), texto("¿Sigo?")],
+            "quieta": [user("x"), texto("listo")],  # en reposo
         }
 
     GLIFO = {"necesita": "?", "alarma": "!", "fallida": "✗", "esperando": "◑", "espera": "○", "terminada": "✓",
@@ -7034,6 +7318,7 @@ class EstadosVisuales(Base):
         for k, entradas in enumerate(casos.values()):
             self.sesion(f"{k:08x}-0000-0000-0000-000000000000", entradas, edad_s=5)
         p = self.panel()
+        p.replies[f"{list(casos).index('espera'):08x}-0000-0000-0000-000000000000"] = (None, None)  # ya contestaste: la tarjeta no pide respuesta
         return p, {nombre: p._por_sid[f"{k:08x}-0000-0000-0000-000000000000"] for k, nombre in enumerate(casos)}
 
     def test_dos_estados_distintos_nunca_comparten_glifo(self):
@@ -7077,7 +7362,7 @@ class EstadosVisuales(Base):
     def poblar_terminadas(self):
         viejas = m.TERMINADA_PLIEGA_S + 300
         for titulo, entradas, edad_s in (
-                ("Trab", [user("x"), tool("t1", "Read")], 5), ("Idle", [user("x"), texto("listo")], 100),
+                ("Trab", [user("x"), tool("t1", "Read")], 5), ("Idle", [user("x"), texto("¿Sigo?")], 100),
                 ("Fin reciente", [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], 60),
                 ("Fin vieja 1", [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], viejas),
                 ("Fin vieja 2", [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], viejas + 60),
@@ -7123,11 +7408,11 @@ class EstadosVisuales(Base):
         self.assertIn("Fin vieja 1", [m.titulo_de(it) for it in p.orden])
         self.assertNotIn("Fin vieja 2", [m.titulo_de(it) for it in p.orden])
 
-    def test_un_loop_cuyo_sueno_ya_vencio_vuelve_a_esperar_tu_input(self):
+    def test_un_loop_cuyo_sueno_ya_vencio_vuelve_al_reposo(self):
         self.sesion("s1", [{**user("/loop revisa el CI"), "timestamp": hace(2000)},
                            {**tool("w1", "ScheduleWakeup", {"delaySeconds": 600}), "timestamp": hace(1900)},
                            {**resultado("w1"), "timestamp": hace(1890)}, {**texto("Vuelvo en 10 min"), "timestamp": hace(1880)}])
-        self.assertEqual(self.panel()._por_sid["s1"]["est"], "espera tu input")
+        self.assertEqual(self.panel()._por_sid["s1"]["est"], "en reposo")
 
     def test_un_destello_breve_marca_el_cambio_de_estado_pero_no_el_estado_con_que_abriste(self):
         self.sesion("s1", [user("x"), texto("listo")])
@@ -7724,7 +8009,7 @@ class PanelEnPty(Maquina):
         return antes_de_teclas.decode("utf-8", "replace"), bytes(salida).decode("utf-8", "replace"), os.waitstatus_to_exitcode(estado)
 
     def poblar(self):
-        self.sesion("a" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Arreglar login"}, user("x"), texto("listo")], edad_s=100)
+        self.sesion("a" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Arreglar login"}, user("x"), texto("¿Sigo?")], edad_s=100)
         self.sesion("b" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Migrar base"}, user("y"), texto("hecho")], edad_s=200)
 
     def test_arranca_espacio_abre_la_vista_rapida_y_q_sale_limpio(self):
@@ -7754,7 +8039,7 @@ class PanelEnPty(Maquina):
         self.poblar()
         antes, _, _ = self.correr(segundos=1.2, NO_COLOR="1")
         self.assertIsNone(re.search(r"\x1b\[[0-9;]*m", antes))
-        self.assertIn("○", antes)
+        self.assertIn("? falta tu respuesta", antes)  # sin color, lo que te pide algo se sigue distinguiendo
 
 
 if __name__ == "__main__":

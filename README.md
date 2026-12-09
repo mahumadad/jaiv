@@ -18,9 +18,11 @@ does not start, change or send anything unless you ask it to (see [Privacy](#pri
 
 **One card per agent.** Desktop, terminal and headless sessions, and subagents. Each card shows its repo and branch,
 what it is doing now, its last message, context usage, cost, edited lines, PRs it opened and how it was launched.
-A tray at the top, *Te necesitan* ("they need you"), lists the few things that need a human: a pending question,
-a plan waiting for approval, a worker that answered `pregunta` or `bloqueado`, an exhausted account. Health alarms
-(loops, stalled sessions, high context) go on a separate line.
+A tray at the top, *Te necesitan* ("they need you"), lists the few things that need a human: a session waiting for a
+permission, a question or a plan approval (Claude Code says so in `<config>/sessions/<pid>.json`), a pending
+question, a worker that answered `pregunta`, `bloqueado` or `error`. A session that finished its turn is just *idle*
+(also when it has shell commands running in the background): it does not go to the tray. An exhausted account is flagged on the usage line.
+Health alarms (loops, stalled sessions, high context) go on a separate line.
 
 **Families.** When an orchestrator launches workers or subagents, jAIv groups them: `g` draws each family as a tree.
 
