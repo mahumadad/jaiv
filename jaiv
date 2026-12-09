@@ -21,10 +21,11 @@ hijo, rol, carpeta y, opcional, la carpeta de config del worker) con el estado f
 su estado en ~/.local/state/jaiv (y ahí `jaiv hook` anota eventos.jsonl) y, si dices que sí, la config. Con
 [[maquina]] corre `ssh <host> jaiv --json` en segundo plano; r y x sobre sus workers corren `jaiv responder|detener` por ssh.
 
-Cuentas: ~/.config/jaiv/config.toml ([[cuenta]] config_dir, nombre, alias, color, comando; [[maquina]] nombre,
-ssh, cada_s; [uso], [delegador], [avisos], [memoria]); sin él, ~/.claude y las ~/.claude* con sesión iniciada. La de una
-sesión sale de su session-owner, de <config>/sessions/<pid>.json, de CLAUDE_CONFIG_DIR del proceso
+Cuentas: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando;
+[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria]); sin él, ~/.claude y las ~/.claude* con sesión
+iniciada. La de una sesión sale de su session-owner, de <config>/sessions/<pid>.json, de CLAUDE_CONFIG_DIR del proceso
 vivo, de padres.tsv o de una carpeta projects propia ("nombre?"); sin nada de eso, "?".
+Idioma: `idioma` de la config manda; si no, LC_ALL, LC_MESSAGES o LANG (es* → español, otro valor → inglés); sin ninguno, español.
 """
 import codecs, json, os, re, shlex, subprocess, sys, tempfile, time
 from datetime import datetime
@@ -58,6 +59,1043 @@ TTY = sys.stdout.isatty()
 NO_COLOR = bool(os.environ.get("NO_COLOR"))  # no-color.org: con la variable puesta no sale ningún código de color
 TEMA = {}  # código SGR → el que lo reemplaza en el tema elegido ([panel] tema); vacío = la paleta de siempre
 def c(code, s): return f"\033[{TEMA.get(code, code)}m{s}\033[0m" if TTY and not NO_COLOR else s
+
+IDIOMAS = ("es", "en")
+IDIOMA = None  # "es" | "en"; None: lo decide LANG. setup() lo fija con `idioma` de la config
+
+
+def idioma_de_entorno():
+    """LC_ALL, LC_MESSAGES o LANG (el primero que tenga valor): es* → español, otro → inglés; sin ninguno, español."""
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        if os.environ.get(k):
+            return "es" if os.environ[k].lower().startswith("es") else "en"
+    return "es"
+
+
+def idioma():
+    return IDIOMA or idioma_de_entorno()
+
+
+def t(clave, **kw):
+    """El texto de la interfaz en el idioma elegido; {x} se rellena con los kw."""
+    txt = TEXTOS[idioma()].get(clave) or TEXTOS["es"][clave]
+    return txt.format(**kw) if kw else txt
+
+
+# <textos>: todo texto visible de la interfaz, por idioma. Mismas claves y mismos {campos} en los dos.
+TEXTOS = {
+    "es": {
+        "ayuda": __doc__.strip(),
+        "uso.responder": 'uso: jaiv responder <id> <texto>',
+        "uso.detener": 'uso: jaiv detener <id>',
+        "cfg.no_leida": 'No pude leer la config {f}: {error}. Uso la autodetección.',
+        "cfg.maquina_lista": '[[maquina]] debe ser una lista de tablas; las ignoro',
+        "cfg.no_tabla": 'no es una tabla',
+        "cfg.maquina_ssh": 'necesita ssh, un texto como usuario@host',
+        "cfg.nombre_texto": 'nombre debe ser texto',
+        "cfg.cada_s": 'cada_s debe ser un número mayor que 0',
+        "cfg.nombre_repetido": 'el nombre {x} ya lo usa otra',
+        "cfg.maquina_ignorada": '[[maquina]] n.º {i}: {error}; la ignoro',
+        "cfg.cuenta_dir": 'cada [[cuenta]] necesita config_dir',
+        "cfg.cuenta_texto": '{k} de una cuenta debe ser texto',
+        "cfg.comando": 'comando debe ser un texto o una lista de textos',
+        "cfg.uso_cada": '[uso] cada_s debe ser un número',
+        "cfg.registro": '[delegador] registro debe ser texto',
+        "cfg.responder": '[delegador] responder debe ser una lista de textos',
+        "cfg.cola": '[memoria] cola debe ser una lista de textos',
+        "cfg.resumen_cuenta": '[resumen] cuenta debe ser texto',
+        "cfg.resumen_activo": '[resumen] activo debe ser true o false',
+        "cfg.tema_texto": '[panel] tema debe ser texto',
+        "cfg.resumen_sin_cuenta": '[resumen] la cuenta «{x}» no existe; no hay resúmenes',
+        "cfg.resumen_sin_comando": '[resumen] la cuenta «{x}» no tiene comando (falta en el PATH); no hay resúmenes',
+        "cfg.tema_inexistente": '[panel] tema «{x}» no existe (oscuro, claro o contraste); uso el de siempre',
+        "cfg.idioma": 'idioma «{x}» no es válido (es o en); uso el de LANG',
+        "doc.titulo": 'jAIv · doctor',
+        "doc.titulo_primer": 'jAIv · primer arranque',
+        "doc.claude": 'claude en el PATH',
+        "doc.no_esta": '✗ no está',
+        "doc.config": 'config',
+        "doc.config_no_hay": 'no hay: autodetección',
+        "doc.cuentas": 'cuentas detectadas',
+        "doc.sin_projects": 'sin projects',
+        "doc.projects_compartido": 'projects → {ruta} (compartido)',
+        "doc.projects_propio": 'projects propio ({n} transcripts)',
+        "doc.sesion_ok": '✓ sesión iniciada',
+        "doc.sesion_no": '✗ sin sesión',
+        "doc.nombre": '      nombre: {x} · ',
+        "doc.uso_con": 'uso con: {x}',
+        "doc.sin_uso_falta": 'sin uso: no está {x} en el PATH',
+        "doc.sin_uso_comando": 'sin uso: no hay comando',
+        "doc.alias": '      si quieres ver el correo como nombre: alias = "{x}"',
+        "doc.guard": '      guard (PreToolUse): ',
+        "doc.guard_no": '✗ ningún hook PreToolUse en sus settings',
+        "doc.delegador": 'delegador',
+        "doc.delegador_ok": '✓ {x} ({n} workers)',
+        "doc.delegador_no": 'no detectado (sin r ni x)',
+        "doc.maquinas": 'máquinas',
+        "doc.maquina_sesion": '✓ {n} sesión',
+        "doc.maquina_sesiones": '✓ {n} sesiones',
+        "doc.resumen": 'resumen',
+        "doc.resumen_apagado": 'apagado (sin [resumen] cuenta)',
+        "doc.resumen_ok": '✓ cuenta {x} (haiku, sin herramientas)',
+        "doc.sin_guard": '⚠ bypass sin guard',
+        "doc.hook": 'hook de avisos',
+        "doc.hook_no": 'no activado (marca «te necesita» al instante)',
+        "doc.hook_como": '    para activarlo, agrega esto al settings.json de tu cuenta (jAIv no lo instala; `jaiv` debe estar en el PATH):',
+        "doc.avisos": 'avisos',
+        "doc.avisos_solo": 'solo historial en pantalla y campana',
+        "doc.memoria": 'memoria',
+        "doc.memoria_cola": ' · cola de mem-gate detectada',
+        "doc.memoria_no": 'no se puede medir',
+        "doc.gh": 'gh (estado de PR)',
+        "doc.gh_no": 'no está: los PR salen sin estado',
+        "doc.portapapeles": 'portapapeles',
+        "doc.portapapeles_no": '✗ el id se muestra en pantalla',
+        "doc.guardar": '¿Guardar en {x}? [s/n] ',
+        "doc.guardado": 'Guardado en {x}',
+        "doc.enter": 'Enter para abrir el panel… ',
+        "arbol.sin_delegaciones": 'Sin delegaciones en las últimas {horas} h ({ruta}).',
+        "arbol.fuera": '(lanzados fuera de Claude)',
+        "arbol.no_transcript": '{sid} (transcript no encontrado)',
+        "arbol.orquestador": 'orquestador ',
+        "arbol.nombre_orq": 'orquestador {sid}',
+        "arbol.nombre_sub": 'subagente {tipo}',
+        "arbol.mas_terminados": '… {n} subagentes terminados más',
+        "arbol.hace": 'hace {edad}',
+        "arbol.sin_actividad": '{nombre} lleva {edad} sin actividad',
+        "arbol.repite": '{nombre} repite {n}× {ultima}',
+        "arbol.ultimas": '  últimas {horas} h  (Ctrl-C sale)\n\n',
+        "est.colgado": ' ¿colgado?',
+        "est.permiso": '¿permiso?',
+        "est.espera_input": 'espera tu input',
+        "est.pregunta": 'te pregunta',
+        "est.plan": 'plan: espera OK',
+        "est.necesita": 'te necesita',
+        "est.pensando": 'pensando',
+        "est.ejecutando": 'ejecutando {x}',
+        "est.espera_larga": 'espera larga',
+        "est.sondeando": 'sondeando ×{n}',
+        "est.max": 'máx {x}',
+        "est.sub1": 'espera {n} subagente',
+        "est.subn": 'espera {n} subagentes',
+        "est.bg1": 'espera {n} tarea en segundo plano',
+        "est.bgn": 'espera {n} tareas en segundo plano',
+        "est.durmiendo": 'durmiendo (/loop)',
+        "est.despierta": 'despierta en {x}',
+        "est.api_reint": 'error de API, reintentando',
+        "est.api": 'error de API',
+        "est.interrumpida": 'interrumpida (Esc)',
+        "est.vacia": 'abierta, sin turnos',
+        "est.turno_sin": 'turno sin resultado',
+        "est.sin_res": 'sin resultado',
+        "est.terminado": 'terminado',
+        "est.pregunta_w": 'pregunta',
+        "est.bloqueado": 'bloqueado',
+        "est.error": 'error',
+        "est.corriendo": 'corriendo',
+        "est.activo": 'activo',
+        "est.inactivo": 'inactivo',
+        "est.terminando": 'terminando',
+        "est.ilegible": 'ilegible',
+        "alarma.compactar": 'compactar',
+        "alarma.colgado": '¿colgado?',
+        "alarma.sin_guard": 'bypass sin guard',
+        "motivo.loop": 'loop',
+        "motivo.compactar": 'compactar el contexto',
+        "pr_abrio": 'abrió PR #{n}',
+        "sev.cuenta": 'Cuenta',
+        "sev.memoria": 'Memoria:',
+        "pref.no_guardo": 'No pude guardar tus preferencias (fijadas, nombres, agrupado).',
+        "ilegible": 'ilegible: {tipo} {error}',
+        "cfg.no_releida": 'No pude releer la config: {error}. Sigo con la anterior.',
+        "nom.tarjetas": 'tarjetas',
+        "nom.mapa": 'mapa',
+        "nom.carriles": 'carriles',
+        "nom.prs": 'prs',
+        "nom.actividad": 'actividad',
+        "nom.cuentas": 'cuentas',
+        "nom.árbol": 'árbol',
+        "nom.avisos": 'avisos',
+        "nom.todos": 'todos',
+        "nom.atención": 'atención',
+        "nom.activos": 'activos',
+        "nom.cuenta_x": 'cuenta {x}',
+        "nom.estado": 'estado',
+        "nom.costo": 'costo',
+        "nom.contexto": 'contexto',
+        "nom.recientes": 'recientes',
+        "nom.más_largas": 'más largas',
+        "nom.familias": 'familias',
+        "nom.compacto": 'compacto',
+        "cab.orden": 'orden {x}',
+        "cab.busca": "busca '{q}'",
+        "cab.agentes": '{n}/{m} agentes · ',
+        "cab.necesitan": 'te necesitan {n} ',
+        "cab.trabajando": 'trabajando {n} ',
+        "cab.input": 'tu input {n} ',
+        "cab.terminados": 'terminados {n} ',
+        "cab.quietos": 'quietos {n}',
+        "orq": 'orq',
+        "mem.pieza": 'RAM {a:.1f}/{t:.0f}G libre · claude {c:.1f}G',
+        "mem.pieza_cola": ' · cola {n}',
+        "mem.titulo": '━━ memoria ',
+        "mem.midiendo": '  midiendo…',
+        "mem.normal": 'normal',
+        "mem.warn": 'warn',
+        "mem.critica": 'crítica',
+        "mem.detalle": '  disponible {a:.1f} de {t:.0f} GB · presión {p} · swap usado {s:.1f} GB · claude {c:.1f} GB en {n} procesos',
+        "mem.detalle_cola": ' · {n} en la cola de mem-gate',
+        "mem.sin_id": 'sin id de sesión en sus argumentos',
+        "sin_avisos": 'Sin avisos desde que abriste jAIv.',
+        "agente_fuera": 'ese agente ya no está en la ventana',
+        "uso.oculta1": 'Cuenta {x}: sin datos de /usage tras 2 intentos; oculto su uso.',
+        "uso.ocultan": 'Cuentas {x}: sin datos de /usage tras 2 intentos; oculto su uso.',
+        "uso.leyendo": '{x}: leyendo uso…',
+        "uso.sin_datos": '{x}: sin datos de uso',
+        "uso.agotada": 'AGOTADA',
+        "uso.en": ' en {x}',
+        "uso.vuelve": ' vuelve {x}',
+        "uso.reinicia": ' (reinicia {x})',
+        "uso.antes_reinicio": ' ⚠ antes del reinicio',
+        "uso.etiqueta": 'uso  ',
+        "uso.leyendo_corto": 'leyendo…',
+        "uso.sin_datos_corto": 'sin datos',
+        "maq.caida": 'máquina {n}: sin conexión ({motivo})',
+        "maq.ultima": ' · última lectura hace {x}',
+        "tarj.ultimo": '✓ último: {x}',
+        "tarj.loop": '↻ LOOP ×{n} repitiendo: {x}',
+        "tarj.ultimas": ' │ últimas: {x}',
+        "tarj.sesion": '⏱ sesión {x}',
+        "tarj.turno": 'turno {x}',
+        "tarj.esperando": 'esperando {x}',
+        "tarj.hace": 'hace {x}',
+        "tarj.falta": '? falta tu respuesta · {est} · {cuanto}{alarmas}',
+        "tarj.compacta": ' · compacta ahora',
+        "tarj.cierre": ' · pídele cierre o relévalo',
+        "llena.pre": ' · +{x}/turno · ',
+        "llena.menos1": '<1 turno',
+        "llena.uno": '~1 turno',
+        "llena.n": '~{n} turnos',
+        "fam.fuera": '↳ lanzado fuera de Claude',
+        "fam.de": '↳ de «{x}»',
+        "fam.trabajando": '{n} trabajando',
+        "fam.entregaron": '{n} entregaron',
+        "fam.sin_res": '{n} sin resultado',
+        "fam.necesitan": '{n} te necesitan',
+        "fam.quietos": '{n} quietos',
+        "fam.orquesta": 'orquesta {n}: ',
+        "salud.herr": 'fallos de herramienta {p} %',
+        "salud.turnos": '{p} % de los turnos volvió con pregunta o bloqueo',
+        "salud.replies": '{x} replies por worker',
+        "salud.api1": '{n} error de API',
+        "salud.apin": '{n} errores de API',
+        "salud.reint": ' ({n} reintentos)',
+        "salud.reint_api": '{n} reintentos de API',
+        "reparto": 'orquestador {p} % / workers {q} %',
+        "grupo.0": 'te necesitan',
+        "grupo.1": 'trabajando',
+        "grupo.2": 'esperan tu input',
+        "grupo.3": 'terminadas',
+        "grupo.4": 'quietas',
+        "grupo.fijadas": '★ fijadas',
+        "grupo.sin_carpeta": 'sin carpeta',
+        "grupo.mas": '  … {n} más (click o + para ver todas)',
+        "grupo.filas": 'grupos: filas {a}–{b} de {n} (flechas o rueda)',
+        "grilla.rango": 'tarjetas {a}–{b} de {n} (flechas o rueda)',
+        "familias.filas": 'familias: filas {a}–{b} de {n}',
+        "familia.titulo1": '■ familia de {f} · {n} agente',
+        "familia.titulon": '■ familia de {f} · {n} agentes',
+        "familia.sigue": '■ familia de {f} (sigue)',
+        "familia.sin": 'sin familia',
+        "pr.listo": 'listo para revisar',
+        "pr.ci": 'esperando CI',
+        "pr.cambios": 'cambios pedidos',
+        "prs.sin": 'Sin PRs en los agentes visibles.',
+        "prs.titulo": 'PRs de los agentes visibles ({n})',
+        "prs.listos": 'LISTO PARA REVISAR ({n})',
+        "prs.demas": 'los demás',
+        "act.sin": 'Sin actividad en la ventana.',
+        "act.fondo": '⇢ en segundo plano',
+        "pasos.sin": 'Sin pasos registrados todavía.',
+        "prompt.sin": 'Sin pedidos registrados (o la sesión empezó antes de la ventana leída).',
+        "prompt.pedido": '◆ pedido {k} · {hora} · {n} caracteres',
+        "cmd.en_curso": 'en curso',
+        "cmd.ultima": 'última herramienta (ya terminó)',
+        "cmd.sin": 'Todavía no usó herramientas.',
+        "cmd.lleva": '▶ {nombre} · {titulo} · lleva {x}',
+        "cmd.descripcion": 'descripción: ',
+        "cmd.comando": 'comando:',
+        "razon.oculta": '{n} bloques de razonamiento sin texto: Claude Code guarda solo su firma cifrada, así que no se pueden leer.',
+        "det.editados": 'archivos editados: ',
+        "det.fallaron": 'fallaron: ',
+        "det.lineas": '── líneas {a}–{b} de {n} · ↑↓ desplazar ──',
+        "det.salio": 'La sesión salió de la ventana.',
+        "det.sesion": 'sesión {x}',
+        "det.herramienta": 'herramienta {x}',
+        "det.estado": 'estado: {x}',
+        "det.modo": '  ·  modo {x}',
+        "det.archivos": 'archivos {n}',
+        "det.fallos": 'fallos {n}',
+        "det.esperandote": 'esperándote {x} · {n} {veces}',
+        "det.vez": 'vez',
+        "det.veces": 'veces',
+        "det.sin_texto": '(sin texto)',
+        "det.pista_worker": 'r responder',
+        "det.pista_ventana": 'contéstala en su ventana',
+        "det.espera": 'Espera tu respuesta',
+        "det.pie": 'Tab/v/1-{n} pestaña · ←→ pestaña · ↑↓ desplazar · Enter/Esc/doble click volver',
+        "det.pie_worker": ' · r responder · x detener',
+        "det.pie_copiar": ' · c copiar id',
+        "det.rango": '── {a}–{b} de {n} líneas · flechas o rueda ──',
+        "tab.pasos": 'pasos',
+        "tab.turnos": 'turnos',
+        "tab.conversación": 'conversación',
+        "tab.prompt": 'prompt',
+        "tab.comando": 'comando',
+        "tab.razonamiento": 'razonamiento',
+        "mapa.enjambre": '■ enjambre de {f} · {n} agentes visibles',
+        "mapa.subagentes": '{n} subagentes',
+        "mapa.sin": 'Sin agentes en la ventana.',
+        "car.ahora": 'ahora',
+        "car.ventana": 'ventana {x} · +/- zoom',
+        "car.dia": 'día',
+        "car.leyenda": '█ herramienta  ▒ espera larga  ▄ escribe  ∴ razona  ─ vivo  » pedido  ◆ lo lanzó su orquestador  ? pregunta  ✗ falló  ⇪ PR  ✓ entregó',
+        "ciclo.pensar": 'pensar',
+        "ciclo.actuar": 'actuar',
+        "ciclo.observar": 'observar',
+        "ciclo.fuera": '  ⏸ fuera del ciclo: {x}',
+        "ciclo.ritmo": '  ·  {x:.1f} herramientas/min  ·  ',
+        "ciclo.sondeo": 'sondeo ×{n}',
+        "ciclo.sin_loop": 'sin loop',
+        "ciclo.turnos": '  turnos:',
+        "ciclo.vueltas": ' {n:3} vueltas · {d:>6}',
+        "ciclo.fallos": ' · {n} fallos',
+        "conv.resultado": 'resultado',
+        "conv.lanza": 'lanza: ',
+        "conv.fallo": '✗ falló',
+        "conv.entrega": 'entrega',
+        "conv.sin": 'Sin mensajes entre agentes para esta familia (ni workers de delegate ni subagentes registrados).',
+        "conv.subagentes": 'subagentes',
+        "bn.cuentas": 'a cuentas',
+        "bn.ver": '⏎ ver',
+        "bn.responder": 'r responder',
+        "bn.agotada": 'cuenta {c} agotada ({n} {pct} %){edad} · vuelve {reset}',
+        "bn.en": ', en {x}',
+        "bn.est_hace": '{nombre} · {est} hace {edad}{extra}',
+        "bn.flecha_hace": '{nombre} → {est} hace {edad}{extra}',
+        "bn.input_hace": '{nombre} · espera tu input hace {edad}{extra}',
+        "bn.entregaron": ', con {n} que ya entregaron',
+        "salud.loop": '{sid} en loop ×{n}',
+        "salud.colgado": '{sid} sin avanzar hace {edad}',
+        "salud.contexto": '{sid} contexto {p}',
+        "salud.sin_guard": '{sid} bypass sin guard',
+        "salud.sondea": '{sid} sondea hace {x}',
+        "bn.titulo": 'TE NECESITAN ({n})',
+        "bn.antigua": ' · más antigua {x}',
+        "bn.mas": '    … y {n} más (filtro f → atención)',
+        "bn.salud": 'salud: ',
+        "tipo.escritorio": 'escritorio',
+        "tipo.terminal": 'terminal',
+        "tipo.headless": 'headless',
+        "grupo_nom.0": 'atención',
+        "grupo_nom.1": 'trabajando',
+        "grupo_nom.2": 'tu input',
+        "grupo_nom.3": 'terminado',
+        "grupo_nom.4": 'quieto',
+        "ay.k0": '↑ ↓ ← → h j k',
+        "ay.d0": 'mover la selección (la rueda también)',
+        "ay.k1": 'Enter v',
+        "ay.d1": 'abrir el detalle (o doble click; v en pasos) y volver de él',
+        "ay.k2": '; 1-9',
+        "ay.d2": 'salto: una letra elige (repetirla o Enter abre) · 1-9 asunto de «Te necesitan»',
+        "ay.k3": 'm l p n a',
+        "ay.d3": 'mapa · carriles · PRs · avisos · cuentas y memoria',
+        "ay.k4": 't',
+        "ay.d4": 'rotar todas las vistas',
+        "ay.k5": 'u',
+        "ay.d5": 'abrir el agente del último aviso (en avisos: flechas y Enter)',
+        "ay.k6": '+ - D',
+        "ay.d6": 'carriles: zoom (30 min, 2 h, 8 h) y D la jornada; tarjetas: terminadas',
+        "ay.k7": 'd',
+        "ay.d7": 'agrupar por estado ↔ por carpeta ↔ sin agrupar (click en el título pliega)',
+        "ay.k8": 'Espacio i',
+        "ay.d8": 'vista rápida: pregunta o resultado, PR · ↑ ↓ sesión · 1-9 opción · x x detiene',
+        "ay.k9": 'g z s',
+        "ay.d9": 'familias (en orden de lanzamiento, no de estado) · compacto · dividir con actividad',
+        "ay.k10": 'o f /',
+        "ay.d10": 'orden · filtro · buscar',
+        "ay.k11": 'a: s: n: o:',
+        "ay.d11": 'en la búsqueda (/): a: cuenta · s: estado (o su grupo)',
+        "ay.k12": '',
+        "ay.d12": 'n: nombre (o el que le pusiste) · o: origen (carpeta, rama, tipo)',
+        "ay.k13": '* e',
+        "ay.d13": 'fijar arriba o soltar · renombrar la tarjeta elegida (solo en jAIv)',
+        "ay.k14": 'r x c',
+        "ay.d14": 'responder o detener un worker · copiar el id',
+        "ay.k15": 'y w b',
+        "ay.d15": 'copiar el comando para retomar · abrir el último PR · relanzar el brief',
+        "ay.k16": 'en el detalle',
+        "ay.d16": 'Tab v l → pestaña siguiente · h ← anterior · 1-6 pestaña',
+        "ay.k17": '',
+        "ay.d17": '↑ ↓ j k desplazar · Enter Esc volver',
+        "ay.k18": '? q',
+        "ay.d18": 'esta ayuda (cualquier tecla la cierra) · salir',
+        "ay.d14b": 'copiar el id',
+        "bt.detalle": '⏎ detalle',
+        "bt.m": 'm mapa',
+        "bt.l": 'l carriles',
+        "bt.p": 'p prs',
+        "bt.n": 'n avisos',
+        "bt.salto": '; salto',
+        "bt.ayuda": '? ayuda',
+        "bt.q": 'q salir',
+        "bd.volver": '⏎ volver',
+        "bd.pestana": '⇥ pestaña',
+        "bd.subir": '↑ subir',
+        "bd.bajar": '↓ bajar',
+        "bd.r": 'r responder',
+        "bd.x": 'x detener',
+        "bd.c": 'c copiar',
+        "bd.q": 'q salir',
+        "aviso.salto": 'salto: una letra elige · repetirla o Enter abre el detalle · Esc sale',
+        "aviso.mouse": '¿Sin click? En Terminal.app: Visualización → Permitir informe del ratón (⌘R)',
+        "ayuda.titulo": 'Teclas',
+        "rap.titulo": 'Vista rápida',
+        "rap.elige": 'Elige una tarjeta con las flechas.',
+        "rap.pregunta": 'Pregunta',
+        "rap.resultado": 'Resultado',
+        "rap.ultimo": 'Último mensaje',
+        "rap.sin_estado": 'sin estado',
+        "rap.resp_n": '1-{n} responder',
+        "rap.resp1": '1 responder',
+        "rap.escribir": 'r escribir',
+        "rap.xx": 'x x detener',
+        "rap.brief": 'b relanzar brief',
+        "rap.resume": 'y copiar resume',
+        "rap.pr": 'w abrir PR',
+        "rap.otra": '↑ ↓ otra sesión',
+        "rap.cierra": 'Espacio cierra',
+        "a.elige": 'Elige una tarjeta primero (flechas o click).',
+        "a.elige_largo": 'Elige una tarjeta primero (flechas o click, en tarjetas, mapa, carriles, prs o el detalle).',
+        "a.sin_opcion": 'Esta sesión no tiene la opción {n}.',
+        "a.opciones_ventana": 'Las opciones se contestan en la ventana de esa sesión: jAIv solo responde a workers de delegate.',
+        "a.ocupado": '«{x}» sigue trabajando: espera a que termine o detenlo con x. No se envió nada.',
+        "a.ocupado_q": '{quien} sigue trabajando: espera a que termine o detenlo con x. No se envió nada.',
+        "a.hay_procesos": 'Hay {n} procesos con la sesión {sid}: no detengo ninguno.',
+        "a.ya_no_corre": 'El worker {sid} ya no corre: no se detuvo nada.',
+        "a.no_pude_detener": 'No se pudo detener el pid {pid}: {error}',
+        "a.detenido": 'Worker {sid} detenido (SIGTERM a {pid}).',
+        "a.pulsa_x": 'Pulsa x otra vez (en {s} s) para detener a «{x}».',
+        "a.solo_detener": 'Detener solo funciona con workers de delegate que estén corriendo.',
+        "a.sin_portapapeles": 'Sin portapapeles, copia a mano: {x}',
+        "a.copiado": 'Copiado: {x}',
+        "a.retomar": 'Retomar solo funciona con sesiones de esta máquina que no sean subagentes.',
+        "a.sin_pr": 'Esta sesión no ha abierto ningún PR.',
+        "a.abierto": 'Abierto: {x}',
+        "a.no_navegador": 'No pude abrir el navegador, abre a mano: {x}',
+        "a.sin_brief": 'No hay brief que relanzar: solo los workers de un delegador lo tienen en su transcript.',
+        "a.nada_enviado": 'No se envió nada.',
+        "a.relanzar": "¿Relanzar el último brief a {quien}? «{brief}» Escribe 'si' para confirmar:",
+        "a.solo_responder": 'Responder solo funciona con workers de delegate (los otros se contestan en su propia ventana).',
+        "a.cancelada": 'Respuesta cancelada.',
+        "a.enviar": "¿Enviar «{msg}» a {quien}? Escribe 'si' para confirmar:",
+        "a.no_corre": '{quien} no está corriendo: responder arranca un turno nuevo.\n{pide}Mensaje (Enter envía, Esc cancela):',
+        "a.no_detuvo": 'No se detuvo nada.',
+        "a.detener_remoto": "¿Detener a {quien} en {maquina}? Escribe 'si' para confirmar:",
+        "a.hay_pids": 'Hay {n} procesos con la sesión {sid} (pids {pids}): no detengo ninguno.',
+        "a.ya_no_pid": 'El worker {sid} ya no corre con el pid {pid}: no se detuvo nada.',
+        "a.detener_pid": "¿Detener a {quien}, pid {pid}? Escribe 'si' para confirmar:",
+        "a.reply_lanzado": 'Respuesta lanzada a {sid}; si falla lo verás aquí. Salida en {log}',
+        "a.no_lanzar": 'No se pudo lanzar {x}: {error}',
+        "a.ya_hay": 'Ya hay un {que} de {sid} en curso: espera a que termine. No se envió nada.',
+        "a.maquina_ya_no": 'La máquina {x} ya no está en la config: no se envió nada.',
+        "a.no_ssh": 'No se pudo lanzar ssh: {x}',
+        "a.enviado": 'Enviado a {m} ({que} {sid}); si falla lo verás aquí. Salida en {log}',
+        "a.reply_fallo": 'El reply a {sid} falló (código {rc}): mira {log}',
+        "a.ssh_salio": 'ssh salió con código {rc}: mira {log}',
+        "c.no_worker": '{sid} no es un worker de delegate de esta máquina.',
+        "c.trabajando": '{sid} sigue trabajando: espera a que termine o detenlo. No se envió nada.',
+        "c.lanzada": 'Respuesta lanzada a {sid}. Salida en {log}',
+        "c.no_corre": 'El worker {sid} no está corriendo: no se detuvo nada.',
+        "lim.semana": 'semana',
+        "uso.ritmo100": '100 % en ~{x}',
+        "uso.en_corto": 'en {x}',
+        "uso.edad": ' (hace {x})',
+        "uso.evento": 'Cuenta {cuenta}: {n} al {pct}% (reinicia {reset})',
+        "mem.ev_libre": '{x:.1f} GB disponibles',
+        "mem.ev_critica": 'Memoria: presión crítica, {libre}',
+        "mem.ev_warn": 'Memoria: presión warn, {libre}',
+        "mem.ev_swap": 'Memoria: swap usado {x:.1f} GB',
+        "mem.ev_disp": 'Memoria: quedan {libre}',
+        "cu.cuenta": 'cuenta',
+        "cu.plan": 'plan',
+        "cu.semana": 'semana',
+        "cu.reinicia": 'reinicia',
+        "cu.agentes": 'agentes (trab./te nec./entreg.)',
+        "cu.orquesta": 'orquesta',
+        "cu.tokens": 'tokens 24 h',
+        "cu.familias": '{n} familias ({w} workers)',
+        "cu.sin_cuenta": 'sin cuenta',
+        "cu.cruces": 'cruces: ',
+        "cu.cruce": '{a} orquesta {n} en {b}',
+        "cu.ninguno": 'ninguno',
+        "cu.reinicia_det": '   reinicia {x}',
+        "cu.antes_reinicio": ' ⚠ antes del reinicio ({x})',
+        "cu.sin_comando": '  uso no disponible: no hay comando para /usage (ver jaiv doctor)',
+        "cu.leyendo": '  leyendo /usage…',
+        "cu.sin_datos": '  sin datos de uso',
+        "cu.agentes_det": '  agentes {n}: ',
+        "cu.atencion": 'atención {n}',
+        "cu.trabajando": 'trabajando {n}',
+        "cu.input": 'tu input {n}',
+        "cu.terminados": 'terminados {n}',
+        "cu.ventana": ' · ${x:.2f} en la ventana',
+        "cu.tok24": ' · tokens 24 h {x}',
+        "cu.orquesta_fila": ' orquesta {r} ',
+        "cu.reparto": '{n} en {k}',
+        "cu.maquina": 'toda la máquina, según /usage: ',
+        "resumen.pedido": 'Resume en UNA sola línea de menos de 100 caracteres, en español, qué hace esta sesión de Claude Code y en qué punto está. Responde solo con esa línea, sin comillas ni prefijos.',
+        "resumen.accion": 'Última acción: {x}',
+        "resumen.mensaje": 'Último mensaje: {x}',
+        "ssh.codigo": 'ssh salió con código {rc}',
+        "ssh.no_json": 'respuesta que no es JSON',
+        "ssh.inesperada": 'respuesta inesperada',
+        "ssh.version": 'versión {v} no soportada',
+        "ssh.sin_respuesta": 'sin respuesta en {x:g} s',
+        "ssh.no_lanzar": 'no pude lanzar ssh: {x}',
+        "arbol.ilegible": 'árbol ilegible: {tipo} {error}',
+        "plegadas.mas1": '  … {n} terminada (click o + para verlas)',
+        "plegadas.masn": '  … {n} terminadas (click o + para verlas)',
+        "sin_avisos_agentes": 'Todavía no hay avisos de agentes.',
+        "fijar.soltada": 'Soltada: «{x}»',
+        "fijar.fijada": 'Fijada arriba: «{x}»',
+        "prompt.nombre": 'Nombre para «{x}» (solo en jAIv; Enter vacío restaura el original, Esc cancela):',
+        "prompt.buscar": 'Buscar (título, repo, rama, id; Enter vacío limpia, Esc cancela):',
+        "nodo.pr": 'abrió PR #{n}',
+        "nodo.compacto": 'compactó el contexto',
+        "nodo.final": 'respuesta final',
+        "resumen.pedido_x": 'Pedido: {x}',
+        "resumen.estado": 'Estado: {x}',
+        "pestana.espera": '{n} te espera · ',
+        "pestana.esperan": '{n} te esperan · ',
+        "tipo.subagente": 'subagente',
+        "pr.fallando": 'fallando',
+        "pr.borrador": 'borrador',
+        "pr.aprobado": 'aprobado',
+        "pr.mergeado": 'mergeado',
+        "pr.cerrado": 'cerrado',
+        "est.ejecutando_sin": 'ejecutando herramienta',
+        "cancelado": 'Cancelado.',
+        "accion.detener": 'detener',
+        "accion.reply": 'reply',
+    },
+    "en": {
+        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
+        "uso.responder": 'usage: jaiv responder <id> <text>',
+        "uso.detener": 'usage: jaiv detener <id>',
+        "cfg.no_leida": 'Could not read the config {f}: {error}. Using autodetection.',
+        "cfg.maquina_lista": '[[maquina]] must be a list of tables; ignoring them',
+        "cfg.no_tabla": 'is not a table',
+        "cfg.maquina_ssh": 'needs ssh, a string like user@host',
+        "cfg.nombre_texto": 'nombre must be a string',
+        "cfg.cada_s": 'cada_s must be a number greater than 0',
+        "cfg.nombre_repetido": 'the name {x} is already used by another',
+        "cfg.maquina_ignorada": '[[maquina]] #{i}: {error}; ignoring it',
+        "cfg.cuenta_dir": 'each [[cuenta]] needs config_dir',
+        "cfg.cuenta_texto": '{k} of an account must be a string',
+        "cfg.comando": 'comando must be a string or a list of strings',
+        "cfg.uso_cada": '[uso] cada_s must be a number',
+        "cfg.registro": '[delegador] registro must be a string',
+        "cfg.responder": '[delegador] responder must be a list of strings',
+        "cfg.cola": '[memoria] cola must be a list of strings',
+        "cfg.resumen_cuenta": '[resumen] cuenta must be a string',
+        "cfg.resumen_activo": '[resumen] activo must be true or false',
+        "cfg.tema_texto": '[panel] tema must be a string',
+        "cfg.resumen_sin_cuenta": '[resumen] the account «{x}» does not exist; no summaries',
+        "cfg.resumen_sin_comando": '[resumen] the account «{x}» has no command (missing from the PATH); no summaries',
+        "cfg.tema_inexistente": '[panel] tema «{x}» does not exist (oscuro, claro or contraste); using the default',
+        "cfg.idioma": 'idioma «{x}» is not valid (es or en); using the one from LANG',
+        "doc.titulo": 'jAIv · doctor',
+        "doc.titulo_primer": 'jAIv · first run',
+        "doc.claude": 'claude on the PATH',
+        "doc.no_esta": '✗ not found',
+        "doc.config": 'config',
+        "doc.config_no_hay": 'none: autodetection',
+        "doc.cuentas": 'accounts detected',
+        "doc.sin_projects": 'no projects',
+        "doc.projects_compartido": 'projects → {ruta} (shared)',
+        "doc.projects_propio": 'own projects ({n} transcripts)',
+        "doc.sesion_ok": '✓ signed in',
+        "doc.sesion_no": '✗ not signed in',
+        "doc.nombre": '      name: {x} · ',
+        "doc.uso_con": 'usage via: {x}',
+        "doc.sin_uso_falta": 'no usage: {x} is not on the PATH',
+        "doc.sin_uso_comando": 'no usage: no command',
+        "doc.alias": '      to show the email as the name: alias = "{x}"',
+        "doc.guard": '      guard (PreToolUse): ',
+        "doc.guard_no": '✗ no PreToolUse hook in its settings',
+        "doc.delegador": 'delegator',
+        "doc.delegador_ok": '✓ {x} ({n} workers)',
+        "doc.delegador_no": 'not detected (no r or x)',
+        "doc.maquinas": 'machines',
+        "doc.maquina_sesion": '✓ {n} session',
+        "doc.maquina_sesiones": '✓ {n} sessions',
+        "doc.resumen": 'summary',
+        "doc.resumen_apagado": 'off (no [resumen] cuenta)',
+        "doc.resumen_ok": '✓ account {x} (haiku, no tools)',
+        "doc.sin_guard": '⚠ bypass without guard',
+        "doc.hook": 'alerts hook',
+        "doc.hook_no": 'not enabled (flags «needs you» instantly)',
+        "doc.hook_como": "    to enable it, add this to your account's settings.json (jAIv does not install it; `jaiv` must be on the PATH):",
+        "doc.avisos": 'alerts',
+        "doc.avisos_solo": 'on-screen history and bell only',
+        "doc.memoria": 'memory',
+        "doc.memoria_cola": ' · mem-gate queue detected',
+        "doc.memoria_no": 'cannot be measured',
+        "doc.gh": 'gh (PR status)',
+        "doc.gh_no": 'not found: PRs show no status',
+        "doc.portapapeles": 'clipboard',
+        "doc.portapapeles_no": '✗ the id is shown on screen',
+        "doc.guardar": 'Save to {x}? [y/n] ',
+        "doc.guardado": 'Saved to {x}',
+        "doc.enter": 'Press Enter to open the panel… ',
+        "arbol.sin_delegaciones": 'No delegations in the last {horas} h ({ruta}).',
+        "arbol.fuera": '(launched outside Claude)',
+        "arbol.no_transcript": '{sid} (transcript not found)',
+        "arbol.orquestador": 'orchestrator ',
+        "arbol.nombre_orq": 'orchestrator {sid}',
+        "arbol.nombre_sub": 'subagent {tipo}',
+        "arbol.mas_terminados": '… {n} more finished subagents',
+        "arbol.hace": '{edad} ago',
+        "arbol.sin_actividad": '{nombre} has had no activity for {edad}',
+        "arbol.repite": '{nombre} repeats {n}× {ultima}',
+        "arbol.ultimas": '  last {horas} h  (Ctrl-C exits)\n\n',
+        "est.colgado": ' stuck?',
+        "est.permiso": 'permission?',
+        "est.espera_input": 'waiting for your input',
+        "est.pregunta": 'asks you',
+        "est.plan": 'plan: awaiting OK',
+        "est.necesita": 'needs you',
+        "est.pensando": 'thinking',
+        "est.ejecutando": 'running {x}',
+        "est.espera_larga": 'long wait',
+        "est.sondeando": 'polling ×{n}',
+        "est.max": 'max {x}',
+        "est.sub1": 'waiting for {n} subagent',
+        "est.subn": 'waiting for {n} subagents',
+        "est.bg1": 'waiting for {n} background task',
+        "est.bgn": 'waiting for {n} background tasks',
+        "est.durmiendo": 'sleeping (/loop)',
+        "est.despierta": 'wakes in {x}',
+        "est.api_reint": 'API error, retrying',
+        "est.api": 'API error',
+        "est.interrumpida": 'interrupted (Esc)',
+        "est.vacia": 'open, no turns yet',
+        "est.turno_sin": 'turn without result',
+        "est.sin_res": 'no result',
+        "est.terminado": 'done',
+        "est.pregunta_w": 'question',
+        "est.bloqueado": 'blocked',
+        "est.error": 'error',
+        "est.corriendo": 'running',
+        "est.activo": 'active',
+        "est.inactivo": 'inactive',
+        "est.terminando": 'finishing',
+        "est.ilegible": 'unreadable',
+        "alarma.compactar": 'compact',
+        "alarma.colgado": 'stuck?',
+        "alarma.sin_guard": 'bypass without guard',
+        "motivo.loop": 'loop',
+        "motivo.compactar": 'compact the context',
+        "pr_abrio": 'opened PR #{n}',
+        "sev.cuenta": 'Account',
+        "sev.memoria": 'Memory:',
+        "pref.no_guardo": 'Could not save your preferences (pinned, names, grouping).',
+        "ilegible": 'unreadable: {tipo} {error}',
+        "cfg.no_releida": 'Could not reread the config: {error}. Keeping the previous one.',
+        "nom.tarjetas": 'cards',
+        "nom.mapa": 'map',
+        "nom.carriles": 'lanes',
+        "nom.prs": 'prs',
+        "nom.actividad": 'activity',
+        "nom.cuentas": 'accounts',
+        "nom.árbol": 'tree',
+        "nom.avisos": 'alerts',
+        "nom.todos": 'all',
+        "nom.atención": 'attention',
+        "nom.activos": 'active',
+        "nom.cuenta_x": 'account {x}',
+        "nom.estado": 'state',
+        "nom.costo": 'cost',
+        "nom.contexto": 'context',
+        "nom.recientes": 'recent',
+        "nom.más_largas": 'longest',
+        "nom.familias": 'families',
+        "nom.compacto": 'compact',
+        "cab.orden": 'sort {x}',
+        "cab.busca": "search '{q}'",
+        "cab.agentes": '{n}/{m} agents · ',
+        "cab.necesitan": 'need you {n} ',
+        "cab.trabajando": 'working {n} ',
+        "cab.input": 'your input {n} ',
+        "cab.terminados": 'done {n} ',
+        "cab.quietos": 'idle {n}',
+        "orq": 'orch',
+        "mem.pieza": 'RAM {a:.1f}/{t:.0f}G free · claude {c:.1f}G',
+        "mem.pieza_cola": ' · queue {n}',
+        "mem.titulo": '━━ memory ',
+        "mem.midiendo": '  measuring…',
+        "mem.normal": 'normal',
+        "mem.warn": 'warn',
+        "mem.critica": 'critical',
+        "mem.detalle": '  available {a:.1f} of {t:.0f} GB · pressure {p} · swap used {s:.1f} GB · claude {c:.1f} GB in {n} processes',
+        "mem.detalle_cola": ' · {n} in the mem-gate queue',
+        "mem.sin_id": 'no session id in its arguments',
+        "sin_avisos": 'No alerts since you opened jAIv.',
+        "agente_fuera": 'that agent is no longer in the window',
+        "uso.oculta1": 'Account {x}: no /usage data after 2 tries; hiding its usage.',
+        "uso.ocultan": 'Accounts {x}: no /usage data after 2 tries; hiding their usage.',
+        "uso.leyendo": '{x}: reading usage…',
+        "uso.sin_datos": '{x}: no usage data',
+        "uso.agotada": 'EXHAUSTED',
+        "uso.en": ' in {x}',
+        "uso.vuelve": ' back {x}',
+        "uso.reinicia": ' (resets {x})',
+        "uso.antes_reinicio": ' ⚠ before the reset',
+        "uso.etiqueta": 'usage  ',
+        "uso.leyendo_corto": 'reading…',
+        "uso.sin_datos_corto": 'no data',
+        "maq.caida": 'machine {n}: no connection ({motivo})',
+        "maq.ultima": ' · last reading {x} ago',
+        "tarj.ultimo": '✓ last: {x}',
+        "tarj.loop": '↻ LOOP ×{n} repeating: {x}',
+        "tarj.ultimas": ' │ latest: {x}',
+        "tarj.sesion": '⏱ session {x}',
+        "tarj.turno": 'turn {x}',
+        "tarj.esperando": 'waiting {x}',
+        "tarj.hace": '{x} ago',
+        "tarj.falta": '? your answer is missing · {est} · {cuanto}{alarmas}',
+        "tarj.compacta": ' · compact now',
+        "tarj.cierre": ' · ask it to wrap up or hand it over',
+        "llena.pre": ' · +{x}/turn · ',
+        "llena.menos1": '<1 turn',
+        "llena.uno": '~1 turn',
+        "llena.n": '~{n} turns',
+        "fam.fuera": '↳ launched outside Claude',
+        "fam.de": '↳ from «{x}»',
+        "fam.trabajando": '{n} working',
+        "fam.entregaron": '{n} delivered',
+        "fam.sin_res": '{n} no result',
+        "fam.necesitan": '{n} need you',
+        "fam.quietos": '{n} idle',
+        "fam.orquesta": 'orchestrates {n}: ',
+        "salud.herr": 'tool failures {p} %',
+        "salud.turnos": '{p} % of the turns came back with a question or a block',
+        "salud.replies": '{x} replies per worker',
+        "salud.api1": '{n} API error',
+        "salud.apin": '{n} API errors',
+        "salud.reint": ' ({n} retries)',
+        "salud.reint_api": '{n} API retries',
+        "reparto": 'orchestrator {p} % / workers {q} %',
+        "grupo.0": 'need you',
+        "grupo.1": 'working',
+        "grupo.2": 'waiting for your input',
+        "grupo.3": 'done',
+        "grupo.4": 'idle',
+        "grupo.fijadas": '★ pinned',
+        "grupo.sin_carpeta": 'no folder',
+        "grupo.mas": '  … {n} more (click or + to see all)',
+        "grupo.filas": 'groups: rows {a}–{b} of {n} (arrows or wheel)',
+        "grilla.rango": 'cards {a}–{b} of {n} (arrows or wheel)',
+        "familias.filas": 'families: rows {a}–{b} of {n}',
+        "familia.titulo1": '■ family of {f} · {n} agent',
+        "familia.titulon": '■ family of {f} · {n} agents',
+        "familia.sigue": '■ family of {f} (continued)',
+        "familia.sin": 'no family',
+        "pr.listo": 'ready for review',
+        "pr.ci": 'waiting for CI',
+        "pr.cambios": 'changes requested',
+        "prs.sin": 'No PRs in the visible agents.',
+        "prs.titulo": 'PRs of the visible agents ({n})',
+        "prs.listos": 'READY FOR REVIEW ({n})',
+        "prs.demas": 'the rest',
+        "act.sin": 'No activity in the window.',
+        "act.fondo": '⇢ in the background',
+        "pasos.sin": 'No steps recorded yet.',
+        "prompt.sin": 'No requests recorded (or the session started before the window read).',
+        "prompt.pedido": '◆ request {k} · {hora} · {n} characters',
+        "cmd.en_curso": 'running',
+        "cmd.ultima": 'last tool (already finished)',
+        "cmd.sin": 'It has not used tools yet.',
+        "cmd.lleva": '▶ {nombre} · {titulo} · running for {x}',
+        "cmd.descripcion": 'description: ',
+        "cmd.comando": 'command:',
+        "razon.oculta": '{n} reasoning blocks without text: Claude Code stores only their encrypted signature, so they cannot be read.',
+        "det.editados": 'edited files: ',
+        "det.fallaron": 'failed: ',
+        "det.lineas": '── lines {a}–{b} of {n} · ↑↓ scroll ──',
+        "det.salio": 'The session left the window.',
+        "det.sesion": 'session {x}',
+        "det.herramienta": 'tool {x}',
+        "det.estado": 'state: {x}',
+        "det.modo": '  ·  mode {x}',
+        "det.archivos": 'files {n}',
+        "det.fallos": 'failures {n}',
+        "det.esperandote": 'waiting for you {x} · {n} {veces}',
+        "det.vez": 'time',
+        "det.veces": 'times',
+        "det.sin_texto": '(no text)',
+        "det.pista_worker": 'r reply',
+        "det.pista_ventana": 'answer it in its window',
+        "det.espera": 'Waiting for your answer',
+        "det.pie": 'Tab/v/1-{n} tab · ←→ tab · ↑↓ scroll · Enter/Esc/double click back',
+        "det.pie_worker": ' · r reply · x stop',
+        "det.pie_copiar": ' · c copy id',
+        "det.rango": '── {a}–{b} of {n} lines · arrows or wheel ──',
+        "tab.pasos": 'steps',
+        "tab.turnos": 'turns',
+        "tab.conversación": 'conversation',
+        "tab.prompt": 'prompt',
+        "tab.comando": 'command',
+        "tab.razonamiento": 'reasoning',
+        "mapa.enjambre": '■ swarm of {f} · {n} visible agents',
+        "mapa.subagentes": '{n} subagents',
+        "mapa.sin": 'No agents in the window.',
+        "car.ahora": 'now',
+        "car.ventana": 'window {x} · +/- zoom',
+        "car.dia": 'day',
+        "car.leyenda": '█ tool  ▒ long wait  ▄ writing  ∴ reasoning  ─ alive  » request  ◆ launched by its orchestrator  ? question  ✗ failed  ⇪ PR  ✓ delivered',
+        "ciclo.pensar": 'think',
+        "ciclo.actuar": 'act',
+        "ciclo.observar": 'observe',
+        "ciclo.fuera": '  ⏸ outside the cycle: {x}',
+        "ciclo.ritmo": '  ·  {x:.1f} tools/min  ·  ',
+        "ciclo.sondeo": 'polling ×{n}',
+        "ciclo.sin_loop": 'no loop',
+        "ciclo.turnos": '  turns:',
+        "ciclo.vueltas": ' {n:3} rounds · {d:>6}',
+        "ciclo.fallos": ' · {n} failures',
+        "conv.resultado": 'result',
+        "conv.lanza": 'launches: ',
+        "conv.fallo": '✗ failed',
+        "conv.entrega": 'delivers',
+        "conv.sin": 'No messages between agents for this family (no delegate workers or recorded subagents).',
+        "conv.subagentes": 'subagents',
+        "bn.cuentas": 'a accounts',
+        "bn.ver": '⏎ view',
+        "bn.responder": 'r reply',
+        "bn.agotada": 'account {c} exhausted ({n} {pct} %){edad} · back {reset}',
+        "bn.en": ', in {x}',
+        "bn.est_hace": '{nombre} · {est} {edad} ago{extra}',
+        "bn.flecha_hace": '{nombre} → {est} {edad} ago{extra}',
+        "bn.input_hace": '{nombre} · waiting for your input {edad} ago{extra}',
+        "bn.entregaron": ', with {n} that already delivered',
+        "salud.loop": '{sid} in loop ×{n}',
+        "salud.colgado": '{sid} stalled for {edad}',
+        "salud.contexto": '{sid} context {p}',
+        "salud.sin_guard": '{sid} bypass without guard',
+        "salud.sondea": '{sid} polling for {x}',
+        "bn.titulo": 'NEED YOU ({n})',
+        "bn.antigua": ' · oldest {x}',
+        "bn.mas": '    … and {n} more (filter f → attention)',
+        "bn.salud": 'health: ',
+        "tipo.escritorio": 'desktop',
+        "tipo.terminal": 'terminal',
+        "tipo.headless": 'headless',
+        "grupo_nom.0": 'attention',
+        "grupo_nom.1": 'working',
+        "grupo_nom.2": 'your input',
+        "grupo_nom.3": 'done',
+        "grupo_nom.4": 'idle',
+        "ay.k0": '↑ ↓ ← → h j k',
+        "ay.d0": 'move the selection (the wheel too)',
+        "ay.k1": 'Enter v',
+        "ay.d1": 'open the detail (or double click; v in steps) and go back from it',
+        "ay.k2": '; 1-9',
+        "ay.d2": 'jump: a letter picks (repeat it or Enter opens) · 1-9 item of «Need you»',
+        "ay.k3": 'm l p n a',
+        "ay.d3": 'map · lanes · PRs · alerts · accounts and memory',
+        "ay.k4": 't',
+        "ay.d4": 'cycle through all views',
+        "ay.k5": 'u',
+        "ay.d5": 'open the agent of the last alert (in alerts: arrows and Enter)',
+        "ay.k6": '+ - D',
+        "ay.d6": 'lanes: zoom (30 min, 2 h, 8 h) and D the whole day; cards: finished ones',
+        "ay.k7": 'd',
+        "ay.d7": 'group by state ↔ by folder ↔ ungrouped (click on the title folds)',
+        "ay.k8": 'Space i',
+        "ay.d8": 'quick view: question or result, PR · ↑ ↓ session · 1-9 option · x x stops',
+        "ay.k9": 'g z s',
+        "ay.d9": 'families (in launch order, not by state) · compact · split with activity',
+        "ay.k10": 'o f /',
+        "ay.d10": 'sort · filter · search',
+        "ay.k11": 'a: s: n: o:',
+        "ay.d11": 'in the search (/): a: account · s: state (or its group)',
+        "ay.k12": '',
+        "ay.d12": 'n: name (or the one you gave it) · o: origin (folder, branch, type)',
+        "ay.k13": '* e',
+        "ay.d13": 'pin on top or release · rename the chosen card (only in jAIv)',
+        "ay.k14": 'r x c',
+        "ay.d14": 'reply to or stop a worker · copy the id',
+        "ay.k15": 'y w b',
+        "ay.d15": 'copy the resume command · open the last PR · relaunch the brief',
+        "ay.k16": 'in the detail',
+        "ay.d16": 'Tab v l → next tab · h ← previous · 1-6 tab',
+        "ay.k17": '',
+        "ay.d17": '↑ ↓ j k scroll · Enter Esc back',
+        "ay.k18": '? q',
+        "ay.d18": 'this help (any key closes it) · quit',
+        "ay.d14b": 'copy the id',
+        "bt.detalle": '⏎ detail',
+        "bt.m": 'm map',
+        "bt.l": 'l lanes',
+        "bt.p": 'p prs',
+        "bt.n": 'n alerts',
+        "bt.salto": '; jump',
+        "bt.ayuda": '? help',
+        "bt.q": 'q quit',
+        "bd.volver": '⏎ back',
+        "bd.pestana": '⇥ tab',
+        "bd.subir": '↑ up',
+        "bd.bajar": '↓ down',
+        "bd.r": 'r reply',
+        "bd.x": 'x stop',
+        "bd.c": 'c copy',
+        "bd.q": 'q quit',
+        "aviso.salto": 'jump: a letter picks · repeat it or Enter opens the detail · Esc exits',
+        "aviso.mouse": 'No click? In Terminal.app: View → Allow Mouse Reporting (⌘R)',
+        "ayuda.titulo": 'Keys',
+        "rap.titulo": 'Quick view',
+        "rap.elige": 'Pick a card with the arrows.',
+        "rap.pregunta": 'Question',
+        "rap.resultado": 'Result',
+        "rap.ultimo": 'Last message',
+        "rap.sin_estado": 'no status',
+        "rap.resp_n": '1-{n} reply',
+        "rap.resp1": '1 reply',
+        "rap.escribir": 'r write',
+        "rap.xx": 'x x stop',
+        "rap.brief": 'b relaunch brief',
+        "rap.resume": 'y copy resume',
+        "rap.pr": 'w open PR',
+        "rap.otra": '↑ ↓ another session',
+        "rap.cierra": 'Space closes',
+        "a.elige": 'Pick a card first (arrows or click).',
+        "a.elige_largo": 'Pick a card first (arrows or click, in cards, map, lanes, prs or the detail).',
+        "a.sin_opcion": 'This session has no option {n}.',
+        "a.opciones_ventana": "Options are answered in that session's window: jAIv only replies to delegate workers.",
+        "a.ocupado": '«{x}» is still working: wait for it to finish or stop it with x. Nothing was sent.',
+        "a.ocupado_q": '{quien} is still working: wait for it to finish or stop it with x. Nothing was sent.',
+        "a.hay_procesos": 'There are {n} processes with session {sid}: I am not stopping any.',
+        "a.ya_no_corre": 'Worker {sid} is no longer running: nothing was stopped.',
+        "a.no_pude_detener": 'Could not stop pid {pid}: {error}',
+        "a.detenido": 'Worker {sid} stopped (SIGTERM to {pid}).',
+        "a.pulsa_x": 'Press x again (within {s} s) to stop «{x}».',
+        "a.solo_detener": 'Stop only works on running delegate workers.',
+        "a.sin_portapapeles": 'No clipboard, copy by hand: {x}',
+        "a.copiado": 'Copied: {x}',
+        "a.retomar": 'Resume only works on sessions of this machine that are not subagents.',
+        "a.sin_pr": 'This session has not opened any PR.',
+        "a.abierto": 'Opened: {x}',
+        "a.no_navegador": 'Could not open the browser, open it by hand: {x}',
+        "a.sin_brief": "There is no brief to relaunch: only a delegator's workers have it in their transcript.",
+        "a.nada_enviado": 'Nothing was sent.',
+        "a.relanzar": "Relaunch the last brief to {quien}? «{brief}» Type 'yes' to confirm:",
+        "a.solo_responder": 'Reply only works with delegate workers (the others are answered in their own window).',
+        "a.cancelada": 'Reply cancelled.',
+        "a.enviar": "Send «{msg}» to {quien}? Type 'yes' to confirm:",
+        "a.no_corre": '{quien} is not running: replying starts a new turn.\n{pide}Message (Enter sends, Esc cancels):',
+        "a.no_detuvo": 'Nothing was stopped.',
+        "a.detener_remoto": "Stop {quien} on {maquina}? Type 'yes' to confirm:",
+        "a.hay_pids": 'There are {n} processes with session {sid} (pids {pids}): I am not stopping any.',
+        "a.ya_no_pid": 'Worker {sid} no longer runs with pid {pid}: nothing was stopped.',
+        "a.detener_pid": "Stop {quien}, pid {pid}? Type 'yes' to confirm:",
+        "a.reply_lanzado": 'Reply launched to {sid}; if it fails you will see it here. Output in {log}',
+        "a.no_lanzar": 'Could not launch {x}: {error}',
+        "a.ya_hay": 'There is already a {que} of {sid} in progress: wait for it to finish. Nothing was sent.',
+        "a.maquina_ya_no": 'The machine {x} is no longer in the config: nothing was sent.',
+        "a.no_ssh": 'Could not launch ssh: {x}',
+        "a.enviado": 'Sent to {m} ({que} {sid}); if it fails you will see it here. Output in {log}',
+        "a.reply_fallo": 'The reply to {sid} failed (code {rc}): see {log}',
+        "a.ssh_salio": 'ssh exited with code {rc}: see {log}',
+        "c.no_worker": '{sid} is not a delegate worker of this machine.',
+        "c.trabajando": '{sid} is still working: wait for it to finish or stop it. Nothing was sent.',
+        "c.lanzada": 'Reply launched to {sid}. Output in {log}',
+        "c.no_corre": 'Worker {sid} is not running: nothing was stopped.',
+        "lim.semana": 'week',
+        "uso.ritmo100": '100 % in ~{x}',
+        "uso.en_corto": 'in {x}',
+        "uso.edad": ' ({x} ago)',
+        "uso.evento": 'Account {cuenta}: {n} at {pct}% (resets {reset})',
+        "mem.ev_libre": '{x:.1f} GB available',
+        "mem.ev_critica": 'Memory: critical pressure, {libre}',
+        "mem.ev_warn": 'Memory: warn pressure, {libre}',
+        "mem.ev_swap": 'Memory: swap used {x:.1f} GB',
+        "mem.ev_disp": 'Memory: {libre} left',
+        "cu.cuenta": 'account',
+        "cu.plan": 'plan',
+        "cu.semana": 'week',
+        "cu.reinicia": 'resets',
+        "cu.agentes": 'agents (work./need you/deliv.)',
+        "cu.orquesta": 'orchestrates',
+        "cu.tokens": 'tokens 24 h',
+        "cu.familias": '{n} families ({w} workers)',
+        "cu.sin_cuenta": 'no account',
+        "cu.cruces": 'crossings: ',
+        "cu.cruce": '{a} orchestrates {n} in {b}',
+        "cu.ninguno": 'none',
+        "cu.reinicia_det": '   resets {x}',
+        "cu.antes_reinicio": ' ⚠ before the reset ({x})',
+        "cu.sin_comando": '  usage not available: no command for /usage (see jaiv doctor)',
+        "cu.leyendo": '  reading /usage…',
+        "cu.sin_datos": '  no usage data',
+        "cu.agentes_det": '  agents {n}: ',
+        "cu.atencion": 'attention {n}',
+        "cu.trabajando": 'working {n}',
+        "cu.input": 'your input {n}',
+        "cu.terminados": 'done {n}',
+        "cu.ventana": ' · ${x:.2f} in the window',
+        "cu.tok24": ' · tokens 24 h {x}',
+        "cu.orquesta_fila": ' orchestrates {r} ',
+        "cu.reparto": '{n} in {k}',
+        "cu.maquina": 'whole machine, per /usage: ',
+        "resumen.pedido": 'Summarize in ONE single line of fewer than 100 characters, in English, what this Claude Code session does and where it stands. Reply with that line only, without quotes or prefixes.',
+        "resumen.accion": 'Last action: {x}',
+        "resumen.mensaje": 'Last message: {x}',
+        "ssh.codigo": 'ssh exited with code {rc}',
+        "ssh.no_json": 'response that is not JSON',
+        "ssh.inesperada": 'unexpected response',
+        "ssh.version": 'version {v} not supported',
+        "ssh.sin_respuesta": 'no response in {x:g} s',
+        "ssh.no_lanzar": 'could not launch ssh: {x}',
+        "arbol.ilegible": 'unreadable tree: {tipo} {error}',
+        "plegadas.mas1": '  … {n} done (click or + to see them)',
+        "plegadas.masn": '  … {n} done (click or + to see them)',
+        "sin_avisos_agentes": 'There are no agent alerts yet.',
+        "fijar.soltada": 'Unpinned: «{x}»',
+        "fijar.fijada": 'Pinned on top: «{x}»',
+        "prompt.nombre": 'Name for «{x}» (only in jAIv; empty Enter restores the original, Esc cancels):',
+        "prompt.buscar": 'Search (title, repo, branch, id; empty Enter clears, Esc cancels):',
+        "nodo.pr": 'opened PR #{n}',
+        "nodo.compacto": 'compacted the context',
+        "nodo.final": 'final answer',
+        "resumen.pedido_x": 'Request: {x}',
+        "resumen.estado": 'State: {x}',
+        "pestana.espera": '{n} waiting for you · ',
+        "pestana.esperan": '{n} waiting for you · ',
+        "tipo.subagente": 'subagent',
+        "pr.fallando": 'failing',
+        "pr.borrador": 'draft',
+        "pr.aprobado": 'approved',
+        "pr.mergeado": 'merged',
+        "pr.cerrado": 'closed',
+        "est.ejecutando_sin": 'running tool',
+        "cancelado": 'Cancelled.',
+        "accion.detener": 'stop',
+        "accion.reply": 'reply',
+    },
+}
+# </textos>
 
 
 def oauth_de(carpeta):
@@ -156,7 +1194,7 @@ def leer_config():
         d = tomllib.loads(texto_) if tomllib else json.loads(texto_)
         validar_config(d)
     except (ValueError, AttributeError, TypeError) as error:
-        return {}, f"No pude leer la config {f}: {error}. Uso la autodetección."
+        return {}, t("cfg.no_leida", f=f, error=error)
     return d, ""
 
 
@@ -169,23 +1207,23 @@ def maquinas_de(conf):
     """Las [[maquina]] bien escritas y un aviso por cada una que se ignora: una máquina mal escrita no tumba la config."""
     crudas = conf.get("maquina", [])
     if not isinstance(crudas, list):
-        return [], ["[[maquina]] debe ser una lista de tablas; las ignoro"]
+        return [], [t("cfg.maquina_lista")]
     lista, avisos, nombres = [], [], set()
     for i, x in enumerate(crudas, 1):
         try:
             if not isinstance(x, dict):
-                raise ValueError("no es una tabla")
+                raise ValueError(t("cfg.no_tabla"))
             if not (isinstance(x.get("ssh"), str) and x["ssh"].strip()):
-                raise ValueError("necesita ssh, un texto como usuario@host")
+                raise ValueError(t("cfg.maquina_ssh"))
             if "nombre" in x and not isinstance(x["nombre"], str):
-                raise ValueError("nombre debe ser texto")
+                raise ValueError(t("cfg.nombre_texto"))
             cada = x.get("cada_s", MAQUINA_CADA_S)
             if not (isinstance(cada, (int, float)) and not isinstance(cada, bool) and cada > 0):
-                raise ValueError("cada_s debe ser un número mayor que 0")
+                raise ValueError(t("cfg.cada_s"))
             if nombre_maquina(x) in nombres:
-                raise ValueError(f"el nombre {nombre_maquina(x)} ya lo usa otra")
+                raise ValueError(t("cfg.nombre_repetido", x=nombre_maquina(x)))
         except ValueError as error:
-            avisos.append(f"[[maquina]] n.º {i}: {error}; la ignoro")
+            avisos.append(t("cfg.maquina_ignorada", i=i, error=error))
         else:
             nombres.add(nombre_maquina(x))
             lista.append({"nombre": nombre_maquina(x), "ssh": x["ssh"].strip(), "cada_s": cada})
@@ -198,32 +1236,38 @@ def validar_config(d):
     lista_ = lambda v: isinstance(v, list) and all(isinstance(a, str) for a in v)
     for x in d.get("cuenta", []):
         if not texto_(x.get("config_dir")):
-            raise ValueError("cada [[cuenta]] necesita config_dir")
+            raise ValueError(t("cfg.cuenta_dir"))
         for k in ("nombre", "alias", "color"):
             if k in x and not texto_(x[k]):
-                raise ValueError(f"{k} de una cuenta debe ser texto")
+                raise ValueError(t("cfg.cuenta_texto", k=k))
         comando = x.get("comando")
         if comando is not None and not (lista_(comando) or texto_(comando) and shlex.split(comando) is not None):  # split: comilla sin cerrar
-            raise ValueError("comando debe ser un texto o una lista de textos")
+            raise ValueError(t("cfg.comando"))
     seccion = lambda k: d.get(k) if isinstance(d.get(k), dict) else {}
     cada, registro, responder, cola = seccion("uso").get("cada_s"), seccion("delegador").get("registro"), \
         seccion("delegador").get("responder"), seccion("memoria").get("cola")
     cuenta_r, activo_r, tema = seccion("resumen").get("cuenta"), seccion("resumen").get("activo"), seccion("panel").get("tema")
-    for ok, que in ((cada is None or isinstance(cada, (int, float)) and not isinstance(cada, bool), "[uso] cada_s debe ser un número"),
-                    (registro is None or texto_(registro), "[delegador] registro debe ser texto"),
-                    (responder is None or lista_(responder), "[delegador] responder debe ser una lista de textos"),
-                    (cola is None or lista_(cola), "[memoria] cola debe ser una lista de textos"),
-                    (cuenta_r is None or texto_(cuenta_r), "[resumen] cuenta debe ser texto"),
-                    (activo_r is None or isinstance(activo_r, bool), "[resumen] activo debe ser true o false"),
-                    (tema is None or texto_(tema), "[panel] tema debe ser texto")):
+    for ok, que in ((cada is None or isinstance(cada, (int, float)) and not isinstance(cada, bool), t("cfg.uso_cada")),
+                    (registro is None or texto_(registro), t("cfg.registro")),
+                    (responder is None or lista_(responder), t("cfg.responder")),
+                    (cola is None or lista_(cola), t("cfg.cola")),
+                    (cuenta_r is None or texto_(cuenta_r), t("cfg.resumen_cuenta")),
+                    (activo_r is None or isinstance(activo_r, bool), t("cfg.resumen_activo")),
+                    (tema is None or texto_(tema), t("cfg.tema_texto"))):
         if not ok:
             raise ValueError(que)
+
+
+def fijar_idioma(conf):
+    global IDIOMA
+    IDIOMA = conf.get("idioma") if conf.get("idioma") in IDIOMAS else None
 
 
 def setup():
     """Cuentas, carpetas y ajustes: lo que dice la config y, para lo que no diga, lo que se detecta."""
     global _PROYECTOS, _REGISTROS, TEMA
     conf, error = leer_config()
+    fijar_idioma(conf)  # uno inválido se avisa abajo y se usa LANG
     declaradas = conf.get("cuenta") or [{"config_dir": str(d)} for d in carpetas_detectadas()]
     lista, nombres, letras = [], set(), set()
     for i, x in enumerate(declaradas):
@@ -261,15 +1305,17 @@ def setup():
     _PROYECTOS = list(dict.fromkeys((x["dir"] / "projects").resolve() for x in lista if (x["dir"] / "projects").is_dir()))
     cola = memoria.get("cola")
     maquinas, avisos_config = maquinas_de(conf)
+    if "idioma" in conf and IDIOMA is None:
+        avisos_config.append(t("cfg.idioma", x=conf["idioma"]))
     cuenta_r = resumen.get("cuenta")
     if cuenta_r and resumen.get("activo", True):
         x = next((x for x in lista if x["nombre"] == cuenta_r), None)
         if not x:
-            avisos_config.append(f"[resumen] la cuenta «{cuenta_r}» no existe; no hay resúmenes")
+            avisos_config.append(t("cfg.resumen_sin_cuenta", x=cuenta_r))
         elif not x["comando"]:
-            avisos_config.append(f"[resumen] la cuenta «{cuenta_r}» no tiene comando (falta en el PATH); no hay resúmenes")
+            avisos_config.append(t("cfg.resumen_sin_comando", x=cuenta_r))
     if tema not in (None, "oscuro") and tema not in TEMAS:
-        avisos_config.append(f"[panel] tema «{tema}» no existe (oscuro, claro o contraste); uso el de siempre")
+        avisos_config.append(t("cfg.tema_inexistente", x=tema))
     return {"ts": time.time(), "cuentas": lista, "maquinas": maquinas, "error": error, "avisos": avisos_config,
             "resumen": {"cuenta": resumen.get("cuenta"), "activo": resumen.get("activo", True)},
             "delegador": bool(RUNS or registros_), "responder": deleg.get("responder") or RESPONDER,
@@ -637,19 +1683,19 @@ def edad(ts):
 def cabecera(sid, info, estado, extra, eventos, nombre):
     """Línea de una sesión; agrega a eventos lo que merece aviso."""
     quieto = time.time() - info["mtime"]
-    est = c(COLOR.get(estado, "0"), estado)
+    est = c(COLOR.get(estado, "0"), est_ui(estado))
     if estado == "corriendo" and quieto > STALL_S:
-        est += c("31", " ¿colgado?")
+        est += c("31", t("est.colgado"))
         if quieto < AVISO_COLGADO_MAX:
-            eventos.append((f"{sid}:colgado", f"{nombre} lleva {edad(info['mtime'])} sin actividad"))
+            eventos.append((f"{sid}:colgado", t("arbol.sin_actividad", nombre=nombre, edad=edad(info["mtime"]))))
     if estado in ALERTA:
-        eventos.append((f"{sid}:{estado}", f"{nombre}: {estado}"))
+        eventos.append((f"{sid}:{estado}", f"{nombre}: {est_ui(estado)}"))
     loop = ""
     if info["loop"]:
         loop = c("1;31", f" LOOP×{info['loop']}")
-        eventos.append((f"{sid}:loop", f"{nombre} repite {info['loop']}× {info['ultima']}"))
+        eventos.append((f"{sid}:loop", t("arbol.repite", nombre=nombre, n=info["loop"], ultima=info["ultima"])))
     return (f"{c('1', sid[:8])} {extra}[{info['cuenta']}·{info['modelo']}] {est} "
-            f"hace {edad(info['mtime'])} · {info['n_tools']} tools{loop}")
+            f"{t('arbol.hace', edad=edad(info['mtime']))} · {info['n_tools']} tools{loop}")
 
 
 def render(horas, segs=None):
@@ -659,7 +1705,7 @@ def render(horas, segs=None):
     conf = setup()
     filas = leer_padres(horas)
     if not filas:
-        return f"Sin delegaciones en las últimas {horas} h ({ruta_run('padres.tsv')}).", []
+        return t("arbol.sin_delegaciones", horas=horas, ruta=ruta_run("padres.tsv")), []
     hijos, meta = {}, {}
     for r in sorted(filas, key=lambda r: r["rol"] == "reply"):  # un reply no cambia de quién cuelga el worker
         if r["rol"] != "reply" or r["hijo"] not in meta:
@@ -697,7 +1743,7 @@ def render(horas, segs=None):
         if mt.get("model"):
             info["modelo"] = mt["model"].replace("claude-", "")
         estado = "terminado" if mt.get("finished") else "corriendo"
-        nombre = f"subagente {mt.get('agentType', '?')}"
+        nombre = t("arbol.nombre_sub", tipo=mt.get("agentType", "?"))
         extra = c("33", f"⤷ {mt.get('agentType', '?')} ") + c("90", f"{corto(mt.get('description', ''), 40)} ")
         out.append(f"{pref}{rama}{cabecera(s['id'], info, estado, extra, eventos, nombre)}")
         if not mt.get("description"):
@@ -713,15 +1759,15 @@ def render(horas, segs=None):
         cont = "" if raiz else ("   " if ultimo else "│  ")
         info, subs = None, []
         if sid == "sin-padre":
-            out.append(c("1", "(lanzados fuera de Claude)"))
+            out.append(c("1", t("arbol.fuera")))
         elif sid not in rutas:
-            out.append(f"{pref}{rama}{sid[:8]} (transcript no encontrado)")
+            out.append(f"{pref}{rama}{t('arbol.no_transcript', sid=sid[:8])}")
         else:
             info = analizar(rutas[sid])
             subs = subagentes(rutas[sid])
             if raiz:
                 estado = "activo" if time.time() - info["mtime"] < 120 else "inactivo"
-                extra, nombre = c("35", "orquestador "), f"orquestador {sid[:8]}"
+                extra, nombre = c("35", t("arbol.orquestador")), t("arbol.nombre_orq", sid=sid[:8])
             else:
                 m = meta[sid]
                 estado = estado_worker(sid, procesos, max(r["ts"] for r in filas if r["hijo"] == sid))
@@ -742,7 +1788,7 @@ def render(horas, segs=None):
             nodo_sub(s, info["cuenta"], pref + cont, k == total)
         if ocultos:
             k += 1
-            out.append(f"{pref}{cont}{'└─ ' if k == total else '├─ '}{c('90', f'… {ocultos} subagentes terminados más')}")
+            out.append(f"{pref}{cont}{'└─ ' if k == total else '├─ '}{c('90', t('arbol.mas_terminados', n=ocultos))}")
         for h in ws:
             k += 1
             nodo(h, pref + cont, k == total, False)
@@ -767,7 +1813,7 @@ def titulo_ventana():
 def titulo_pestana(n):
     """«3 te esperan · jAIv-<pid>»: los asuntos de «Te necesitan». Sin ninguno queda el título único de siempre,
     del que depende el click en una notificación."""
-    return (f"{n} te {'espera' if n == 1 else 'esperan'} · " if n else "") + titulo_ventana()
+    return (t("pestana.espera" if n == 1 else "pestana.esperan", n=n) if n else "") + titulo_ventana()
 
 
 def ruta_saltar():
@@ -851,7 +1897,6 @@ ESPERA_LARGA = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else)\s)\s*(?:watch|sleep
 SONDEO_S = 60        # un comando que declara más de esto, o que tardó más, repetido sin errores es un sondeo
 ERROR_ATENCION_S = 900  # un turno que terminó en error de API pide atención este rato
 ESPERA_MAX_S = 1200  # 2× el tiempo máximo de Bash: más allá, ni una espera explica el silencio
-GRUPO_TITULO = {0: "te necesitan", 1: "trabajando", 2: "esperan tu input", 3: "terminadas", 4: "quietas"}
 TERMINADAS_VISIBLES = 4  # agrupado por estado, las terminadas muestran estas y un «… N más»
 AGRUPADOS = ("", "estado", "directorio")  # tecla d: sin agrupar → por estado → por carpeta
 TOKENS_PRESUPUESTO_S = 0.2  # tiempo por cuadro para leer transcripts de las últimas 24 h al abrir la vista cuentas
@@ -1043,50 +2088,50 @@ class Seguidor:
             if hash(uid) in self._uuids:
                 return
             self._uuids.add(hash(uid))
-        t = e.get("type")
+        tipo_e = e.get("type")
         ts = ts_epoch(e.get("timestamp"))
         if ts and not self.inicio:
             self.inicio = ts
         if ts and not self.nacio:
             self.nacio = ts
-        if t == "session-owner":
+        if tipo_e == "session-owner":
             self.cuenta = mapa.get(e.get("accountUuid"))
-        elif t == "ai-title":
+        elif tipo_e == "ai-title":
             self.titulo = e.get("aiTitle") or self.titulo
-        elif t == "permission-mode":
+        elif tipo_e == "permission-mode":
             self.modo = e.get("permissionMode") or self.modo
-        elif t == "cost-state":
+        elif tipo_e == "cost-state":
             self.costo = e.get("totalCostUSD", self.costo)
             self.mas, self.menos = e.get("totalLinesAdded") or 0, e.get("totalLinesRemoved") or 0
             if e.get("startTime"):
                 self.inicio = e["startTime"] / 1000
-        elif t == "pr-link":
+        elif tipo_e == "pr-link":
             if e.get("prNumber") and e["prNumber"] not in self.prs:
                 self.prs.append(e["prNumber"])
                 self.pr_repo[e["prNumber"]] = (e.get("prRepository") or "").split("/")[-1]
                 self.pr_url[e["prNumber"]] = e.get("prUrl") or ""
                 self.pr_ts[e["prNumber"]] = ts or self.mtime
-                self._nodo(ts, "⇪", f"abrió PR #{e['prNumber']}")["pr"] = e["prNumber"]
-        elif t == "system":
+                self._nodo(ts, "⇪", t("nodo.pr", n=e["prNumber"]))["pr"] = e["prNumber"]
+        elif tipo_e == "system":
             sub = e.get("subtype")
             if sub == "api_error":
                 self.api_reintentos += 1
                 self.fase = "api_error"
-                self._nodo(ts, "!", "error de API")
+                self._nodo(ts, "!", t("est.api"))
             elif sub == "compact_boundary":
                 self.compactaciones += 1
                 self.ctx_fin.clear()  # el contexto vuelve a empezar: el ritmo de antes ya no sirve
                 meta = e.get("compactMetadata") if isinstance(e.get("compactMetadata"), dict) else {}
                 if meta.get("trigger") == "auto" and isinstance(meta.get("preTokens"), int):
                     anota_ventana(self.modelo, meta["preTokens"])
-                self._nodo(ts, "~", "compactó el contexto")
+                self._nodo(ts, "~", t("nodo.compacto"))
             elif sub == "turn_duration" and not self.pendientes and self.fase not in ("vacía", "error_final"):
                 self._cierra_turno(ts)
-        elif t == "attachment":  # a mitad de turno el fin de una tarea no llega como "user", sino por aquí
+        elif tipo_e == "attachment":  # a mitad de turno el fin de una tarea no llega como "user", sino por aquí
             self._terminadas((e.get("attachment") or {}).get("prompt"))
-        elif t == "queue-operation":
+        elif tipo_e == "queue-operation":
             self._terminadas(e.get("content"))
-        if t not in ("user", "assistant"):
+        if tipo_e not in ("user", "assistant"):
             return
         self.cwd = e.get("cwd") or self.cwd
         self.cwd_inicial = self.cwd_inicial or self.cwd
@@ -1095,7 +2140,7 @@ class Seguidor:
         self.modo = e.get("permissionMode") or self.modo
         msg = e.get("message") or {}
         content = msg.get("content")
-        if t == "user":
+        if tipo_e == "user":
             self._terminadas(content)
             if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
                 ids = set()
@@ -1186,7 +2231,7 @@ class Seguidor:
                     self.razon_oculta += 1  # Claude Code guarda solo la firma cifrada
             elif b.get("type") == "tool_use" and b.get("name") == "StructuredOutput":
                 cierre = True  # respuesta final de un headless (delegate): no es trabajo pendiente
-                self._nodo(ts, "✓", "respuesta final")["k"] = self.n_finales  # orden absoluto, no el de la cola
+                self._nodo(ts, "✓", t("nodo.final"))["k"] = self.n_finales  # orden absoluto, no el de la cola
                 self.n_finales += 1
             elif b.get("type") == "tool_use":
                 nombre = b.get("name")
@@ -1355,6 +2400,67 @@ def recortar(linea, w):
 
 def envolver(txt, w):
     return [l for par in (txt.splitlines() or [""]) for l in (textwrap.wrap(par, max(10, w)) or [""])]
+
+
+ESTADOS_UI = ("est.espera_input", "est.pregunta", "est.plan", "est.necesita", "est.pensando", "est.ejecutando_sin", "est.ejecutando", "est.espera_larga",
+              "est.sondeando", "est.max", "est.sub1", "est.subn", "est.bg1", "est.bgn", "est.durmiendo", "est.despierta",
+              "est.api_reint", "est.api", "est.interrumpida", "est.vacia", "est.turno_sin", "est.sin_res", "est.terminado",
+              "est.pregunta_w", "est.bloqueado", "est.error", "est.corriendo", "est.activo", "est.inactivo", "est.terminando",
+              "est.ilegible")
+ALARMAS_UI = {"compactar": "alarma.compactar", "¿colgado?": "alarma.colgado", "bypass sin guard": "alarma.sin_guard"}
+
+
+def est_ui(est):
+    """El estado interno (en español: el código lo compara en todas partes) en el idioma elegido, solo para mostrarlo.
+    Lo que no reconoce, como lo escribió un worker, queda tal cual."""
+    if idioma() == "es":
+        return est
+    permiso = est.endswith(" (¿permiso?)")
+    trozos = []
+    for seg in est.removesuffix(" (¿permiso?)").split(" · "):
+        for k in ESTADOS_UI:
+            trozos_es = re.split(r"\{(\w+)\}", TEXTOS["es"][k])  # literal, campo, literal…
+            patron = "".join(f"(?P<{x}>.+)" if i % 2 else re.escape(x) for i, x in enumerate(trozos_es))
+            mt = re.fullmatch(patron, seg)
+            if mt:
+                seg = t(k, **mt.groupdict())
+                break
+        trozos.append(seg)
+    return " · ".join(trozos) + (f" ({t('est.permiso')})" if permiso else "")
+
+
+def lim_ui(nombre):
+    """El nombre de un límite de /usage: «semana» es el semanal de todos los modelos; los demás (5h, un modelo) van tal cual."""
+    return t("lim.semana") if nombre == "semana" else nombre
+
+
+PR_UI = {"listo para revisar": "pr.listo", "esperando CI": "pr.ci", "cambios pedidos": "pr.cambios", "fallando": "pr.fallando",
+         "borrador": "pr.borrador", "aprobado": "pr.aprobado", "mergeado": "pr.mergeado", "cerrado": "pr.cerrado"}
+
+
+def pr_ui(estado):
+    """El estado de un PR (interno) en el idioma elegido; lo que no es de jAIv (MERGED, CLOSED…) queda tal cual."""
+    return t(PR_UI[estado]) if estado in PR_UI else estado
+
+
+def tipo_ui(tipo):
+    return t("tipo." + tipo) if tipo in ("escritorio", "terminal", "headless") else tipo
+
+
+def alarma_ui(alarma):
+    return t(ALARMAS_UI[alarma]) if alarma in ALARMAS_UI else alarma
+
+
+def motivo_ui(motivo):
+    """El motivo de un aviso (interno, en español) en el idioma elegido."""
+    if idioma() == "es":
+        return motivo
+    if motivo == "¿permiso?":
+        return t("est.permiso")
+    if motivo.startswith("abrió PR #"):
+        return t("pr_abrio", n=motivo.split("#", 1)[1])
+    return t({"loop": "motivo.loop", "compactar el contexto": "motivo.compactar"}[motivo]) if motivo in ("loop", "compactar el contexto") \
+        else alarma_ui(motivo) if motivo in ALARMAS_UI else est_ui(motivo)
 
 
 ATENCION = {"te pregunta", "plan: espera OK", "¿permiso?", "te necesita", "pregunta", "bloqueado", "error"}
@@ -1575,6 +2681,11 @@ def tarjeta(w, h, color, titulo, marca, lineas, seleccionada, parpadeo, derecha=
     return filas
 
 
+def nom(nombre):
+    """El nombre interno (de vista, filtro u orden) en el idioma elegido."""
+    return t("nom.cuenta_x", x=nombre.removeprefix("cuenta ")) if nombre.startswith("cuenta ") else t("nom." + nombre.replace(" ", "_"))
+
+
 GRUPO_NOMBRE = {0: "atención", 1: "trabajando", 2: "tu input", 3: "terminado", 4: "quieto"}
 PREFIJO_BUSQUEDA = re.compile(r"(?:^|(?<=\s))([asno]):(\S+)", re.I)
 
@@ -1588,7 +2699,7 @@ def busqueda_con_prefijos(q):
 def coincide(it, prefijos, resto):
     """a: cuenta · s: estado (o el nombre de su grupo) · n: nombre (o id) · o: origen (carpeta, rama, tipo); el resto, como siempre."""
     s = it["s"]
-    campos = {"a": it["cuenta"], "s": f"{it['est']} {GRUPO_NOMBRE.get(it['grupo'], '')}", "n": f"{titulo_de(it)} {it['sid']}",
+    campos = {"a": it["cuenta"], "s": f"{it['est']} {est_ui(it['est'])} {GRUPO_NOMBRE.get(it['grupo'], '')} {t('grupo_nom.' + str(it['grupo']))}", "n": f"{titulo_de(it)} {it['sid']}",
               "o": f"{s.cwd} {s.rama} {it['tipo']}"}
     if any(v not in campos[k].lower() for k, v in prefijos.items()):
         return False
@@ -1611,35 +2722,16 @@ VISTAS = ["tarjetas", "mapa", "carriles", "prs", "actividad", "cuentas", "árbol
 NAVEGABLES = ("tarjetas", "mapa", "carriles", "prs")
 SALTABLES = ("tarjetas", "mapa", "carriles")  # vistas con etiquetas de salto (tecla ;)
 LETRAS = "abcdefghijklmnopqrstuvwxyz"
-AVISO_SALTO = "salto: una letra elige · repetirla o Enter abre el detalle · Esc sale"
 AVISO_MOUSE_S = 30
-AVISO_MOUSE = "¿Sin click? En Terminal.app: Visualización → Permitir informe del ratón (⌘R)"
-BOTONES = [("⏎ detalle", "\r"), ("m mapa", "m"), ("l carriles", "l"), ("p prs", "p"), ("n avisos", "n"),
-           ("; salto", ";"), ("? ayuda", "?"), ("q salir", "q")]
-AYUDA = [("↑ ↓ ← → h j k", "mover la selección (la rueda también)"),
-         ("Enter v", "abrir el detalle (o doble click; v en pasos) y volver de él"),
-         ("; 1-9", "salto: una letra elige (repetirla o Enter abre) · 1-9 asunto de «Te necesitan»"),
-         ("m l p n a", "mapa · carriles · PRs · avisos · cuentas y memoria"),
-         ("t", "rotar todas las vistas"),
-         ("u", "abrir el agente del último aviso (en avisos: flechas y Enter)"),
-         ("+ - D", "carriles: zoom (30 min, 2 h, 8 h) y D la jornada; tarjetas: terminadas"),
-         ("d", "agrupar por estado ↔ por carpeta ↔ sin agrupar (click en el título pliega)"),
-         ("Espacio i", "vista rápida: pregunta o resultado, PR · ↑ ↓ sesión · 1-9 opción · x x detiene"),
-         ("g z s", "familias (en orden de lanzamiento, no de estado) · compacto · dividir con actividad"),
-         ("o f /", "orden · filtro · buscar"),
-         ("a: s: n: o:", "en la búsqueda (/): a: cuenta · s: estado (o su grupo)"),
-         ("", "n: nombre (o el que le pusiste) · o: origen (carpeta, rama, tipo)"),
-         ("* e", "fijar arriba o soltar · renombrar la tarjeta elegida (solo en jAIv)"),
-         ("r x c", "responder o detener un worker · copiar el id"),
-         ("y w b", "copiar el comando para retomar · abrir el último PR · relanzar el brief"),
-         ("en el detalle", "Tab v l → pestaña siguiente · h ← anterior · 1-6 pestaña"),
-         ("", "↑ ↓ j k desplazar · Enter Esc volver"),
-         ("? q", "esta ayuda (cualquier tecla la cierra) · salir")]
-BOTONES_DETALLE = [("⏎ volver", "\r"), ("⇥ pestaña", "\t"), ("↑ subir", "\x1b[A"), ("↓ bajar", "\x1b[B"),
-                   ("r responder", "r"), ("x detener", "x"), ("c copiar", "c"), ("q salir", "q")]
+BOTONES = [("bt.detalle", "\r"), ("bt.m", "m"), ("bt.l", "l"), ("bt.p", "p"), ("bt.n", "n"), ("bt.salto", ";"), ("bt.ayuda", "?"), ("bt.q", "q")]
+AYUDA = [(f"ay.k{i}", f"ay.d{i}") for i in range(19)]
+BOTONES_DETALLE = [("bd.volver", "\r"), ("bd.pestana", "\t"), ("bd.subir", "\x1b[A"), ("bd.bajar", "\x1b[B"),
+                   ("bd.r", "r"), ("bd.x", "x"), ("bd.c", "c"), ("bd.q", "q")]
 ZOOMS = ((30, 5, "30 min"), (120, 15, "2 h"), (480, 60, "8 h"))  # carriles: (minutos, marca del eje cada, nombre)
 DIA = (1440, 180, "día")  # la tecla D de carriles: la jornada entera, con cada familia junta
-SEVERIDAD_MEDIA = re.compile(r"(?:: (?:loop|compactar el contexto|¿colgado\?|bypass sin guard|error de API.*))$|^(?:Cuenta|Memoria:) ")
+_sev = lambda *ks: "|".join(re.escape(TEXTOS[l][k]) for l in TEXTOS for k in ks)  # los avisos salen en el idioma elegido: valen los dos
+SEVERIDAD_MEDIA = re.compile(rf"(?:: (?:{_sev('motivo.loop', 'motivo.compactar', 'alarma.colgado', 'alarma.sin_guard')}|{_sev('est.api')}.*))$"
+                             rf"|^(?:{_sev('sev.cuenta', 'sev.memoria')}) ")
 SEVERIDAD_GLIFO = {2: ("♪ ", "1;33"), 1: ("▲ ", "33"), 0: ("  ", "0")}
 
 
@@ -1810,8 +2902,8 @@ class Uso:
             return None
         ritmo, falta = proy
         hasta_reset = segundos_hasta(reset, ahora) if reset else None
-        return (f"+{round(ritmo, 1):g} %/h", f"100 % en ~{dur(falta)}", hasta_reset is not None and falta < hasta_reset,
-                f"en {dur(hasta_reset)}" if hasta_reset is not None else "")
+        return (f"+{round(ritmo, 1):g} %/h", t("uso.ritmo100", x=dur(falta)), hasta_reset is not None and falta < hasta_reset,
+                t("uso.en_corto", x=dur(hasta_reset)) if hasta_reset is not None else "")
 
     def tick(self):
         ahora = time.time()
@@ -1879,7 +2971,7 @@ class Uso:
 
     @staticmethod
     def edad(d, ahora):
-        return f" (hace {dur(ahora - d['ts'])})" if d and d["limites"] and ahora - d["ts"] > USO_VIEJO_S else ""
+        return t("uso.edad", x=dur(ahora - d["ts"])) if d and d["limites"] and ahora - d["ts"] > USO_VIEJO_S else ""
 
     @staticmethod
     def _leer(out, ahora):
@@ -1901,7 +2993,7 @@ class Uso:
             for n, pct, reset in d["limites"]:
                 for umbral in (90, 100):
                     if pct >= umbral:
-                        ev[f"uso:{cuenta}:{n}:{umbral}"] = f"Cuenta {cuenta}: {n} al {pct}% (reinicia {reset})"
+                        ev[f"uso:{cuenta}:{n}:{umbral}"] = t("uso.evento", cuenta=cuenta, n=lim_ui(n), pct=pct, reset=reset)
         return ev
 
 
@@ -2011,8 +3103,6 @@ RESUMEN_EN_PARALELO = 2  # llamadas a la vez
 RESUMEN_POR_HORA = 30    # tope de llamadas por hora y por panel, sean cuantas sean las sesiones
 RESUMEN_LARGO = 110      # caracteres de la línea
 RESUMEN_GUARDA = 200     # sesiones que recuerda resumen.json
-RESUMEN_PEDIDO = ("Resume en UNA sola línea de menos de 100 caracteres, en español, qué hace esta sesión de Claude Code y en qué "
-                  "punto está. Responde solo con esa línea, sin comillas ni prefijos.")
 
 
 class Resumenes:
@@ -2059,8 +3149,8 @@ class Resumenes:
     @staticmethod
     def extracto(it):
         s = it["s"]
-        return "\n".join([f"Pedido: {corto(s.primer or s.input, 600)}", f"Estado: {it['est']}",
-                          f"Última acción: {corto(s.accion, 200)}", f"Último mensaje: {corto(s.texto_entero or s.texto, 800)}"])
+        return "\n".join([t("resumen.pedido_x", x=corto(s.primer or s.input, 600)), t("resumen.estado", x=est_ui(it["est"])),
+                          t("resumen.accion", x=corto(s.accion, 200)), t("resumen.mensaje", x=corto(s.texto_entero or s.texto, 800))])
 
     def tick(self, items):
         if not self.comando:
@@ -2103,7 +3193,7 @@ class Resumenes:
             binario, *resto = self.comando
             # sin herramientas ni MCP ni skills, en la carpeta de estado (no en la del panel), con el extracto por stdin; --tools va
             # al final porque toma varios valores
-            args = [ejecutable(binario) or binario, *resto, "-p", RESUMEN_PEDIDO, "--model", "haiku", "--no-session-persistence",
+            args = [ejecutable(binario) or binario, *resto, "-p", t("resumen.pedido"), "--model", "haiku", "--no-session-persistence",
                     "--strict-mcp-config", "--disable-slash-commands", "--tools", ""]
             try:
                 self.procs[it["sid"]] = (subprocess.Popen(args, stdin=entrada, stdout=salida, stderr=subprocess.DEVNULL, env=env, text=True,
@@ -2214,15 +3304,15 @@ class Memoria:
         d, ev = self.datos, {}
         if not d:
             return ev
-        libre = f"{d['disponible']:.1f} GB disponibles"
+        libre = t("mem.ev_libre", x=d["disponible"])
         if d["presion"] >= 4:
-            ev["mem:critica"] = f"Memoria: presión crítica, {libre}"
+            ev["mem:critica"] = t("mem.ev_critica", libre=libre)
         elif d["presion"] >= 2:
-            ev["mem:warn"] = f"Memoria: presión warn, {libre}"
+            ev["mem:warn"] = t("mem.ev_warn", libre=libre)
         if d["swap"] >= MEM_SWAP_MAX:
-            ev["mem:swap"] = f"Memoria: swap usado {d['swap']:.1f} GB"
+            ev["mem:swap"] = t("mem.ev_swap", x=d["swap"])
         if d["disponible"] < MEM_MIN:
-            ev["mem:disponible"] = f"Memoria: quedan {libre}"
+            ev["mem:disponible"] = t("mem.ev_disp", libre=libre)
         return ev
 
 
@@ -2312,15 +3402,15 @@ def leer_snapshot(rc, salida, err):
     """Lo que devolvió `ssh host jaiv --json` → (sesiones, "") o (None, motivo corto de por qué no sirve)."""
     if rc:
         ultima = next((ln.strip() for ln in reversed(err.splitlines()) if ln.strip()), "")
-        return None, limpio(ultima, 70) or f"ssh salió con código {rc}"
+        return None, limpio(ultima, 70) or t("ssh.codigo", rc=rc)
     try:
         d = json.loads(salida)
     except ValueError:
-        return None, "respuesta que no es JSON"
+        return None, t("ssh.no_json")
     if not isinstance(d, dict) or not isinstance(d.get("sesiones"), list):
-        return None, "respuesta inesperada"
+        return None, t("ssh.inesperada")
     if d.get("version") != SNAPSHOT_VERSION:
-        return None, f"versión {limpio(str(d.get('version')), 10)} no soportada"
+        return None, t("ssh.version", v=limpio(str(d.get("version")), 10))
     return sorted(filter(None, map(sesion_remota, d["sesiones"])), key=lambda s: (s["inicio"], s["sid"])), ""
 
 
@@ -2340,9 +3430,9 @@ def probar_maquina(x):
         r = subprocess.run(ssh_args(x["ssh"], ["jaiv", "--json"]), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            errors="replace", timeout=MAQUINA_MAX_S)
     except subprocess.TimeoutExpired:
-        return None, f"sin respuesta en {MAQUINA_MAX_S:g} s"
+        return None, t("ssh.sin_respuesta", x=MAQUINA_MAX_S)
     except OSError as error:
-        return None, f"no pude lanzar ssh: {error.strerror or error}"
+        return None, t("ssh.no_lanzar", x=error.strerror or error)
     sesiones, motivo = leer_snapshot(r.returncode, r.stdout, r.stderr)
     return (len(sesiones) if sesiones is not None else None), motivo
 
@@ -2384,7 +3474,7 @@ class Maquinas:
                                          stderr=e["err"], start_new_session=True)
         except OSError as error:
             self._soltar(e)
-            self._fallo(x, e, ahora, f"no pude lanzar ssh: {error.strerror or error}")
+            self._fallo(x, e, ahora, t("ssh.no_lanzar", x=error.strerror or error))
         else:
             e["t0"] = ahora
 
@@ -2405,7 +3495,7 @@ class Maquinas:
                     continue
                 if rc is None:
                     self._soltar(e)
-                    self._fallo(x, e, ahora, f"sin respuesta en {MAQUINA_MAX_S:g} s")
+                    self._fallo(x, e, ahora, t("ssh.sin_respuesta", x=MAQUINA_MAX_S))
                 else:
                     salida, err = (e[k].seek(0) or e[k].read() for k in ("salida", "err"))
                     self._soltar(e)
@@ -2595,7 +3685,7 @@ class Panel:
                                          "fijadas": self.fijadas, "nombres": self.nombres}, ensure_ascii=False))
             os.replace(nuevo, ESTADO / "panel.json")
         except OSError:
-            self.aviso = "No pude guardar tus preferencias (fijadas, nombres, agrupado)."
+            self.aviso = t("pref.no_guardo")
 
     def seguidor(self, ruta, mapa):
         s = self.seg.get(ruta)
@@ -2613,7 +3703,7 @@ class Panel:
         except OSError:
             pass
         return dict(sid=sid, s=s, cuenta="?", est="ilegible", grupo=4, alarmas=[], tipo="?", subs=0,
-                    desc=f"ilegible: {type(error).__name__} {error}", padre=padre, worker=False, dir="", final="")
+                    desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="")
 
     def recargar_setup(self):
         """La config se relee cada minuto. Lo que ya leyó el panel sigue a su cuenta aunque cambie de nombre."""
@@ -2621,7 +3711,7 @@ class Panel:
             nuevo = setup()
         except Exception as error:  # una config que no se puede usar no cierra un panel que ya corre
             self.setup["ts"] = time.time()
-            self.aviso = f"No pude releer la config: {error}. Sigo con la anterior."
+            self.aviso = t("cfg.no_releida", error=error)
             return
         if nuevo["error"] != self.setup["error"]:
             self.aviso = nuevo["error"]
@@ -2741,7 +3831,7 @@ class Panel:
                 if est in ("espera tu input", "terminado", "abierta, sin turnos"):
                     est, grupo = "terminando", (0 if alarmas else 1)
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
-                                  est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', 'subagente')}",
+                                  est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
                                   subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final=""))
             except Exception as error:
                 items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre))
@@ -2823,15 +3913,15 @@ class Panel:
         if not ritmo or s.frac_ctx <= 0.5 or ritmo[1] > LLENA_MAX_TURNOS:
             return ""
         n = round(ritmo[1])
-        return f" · +{miles(int(ritmo[0]))}/turno · " + ("<1 turno" if ritmo[1] < 0.5 else "~1 turno" if n == 1 else f"~{n} turnos")
+        return t("llena.pre", x=miles(int(ritmo[0]))) + (t("llena.menos1") if ritmo[1] < 0.5 else t("llena.uno") if n == 1 else t("llena.n", n=n))
 
     def consejo_ctx(self, it):
         """Qué hacer con el contexto alto: a un headless no se le puede pedir /compact."""
         if "compactar" in it["alarmas"]:
-            return " · compacta ahora"
+            return t("tarj.compacta")
         s = it["s"]
         if s.entry == "sdk-cli" and s.frac_ctx > CTX_ALTO and not it["tipo"].startswith("⤷"):
-            return " · pídele cierre o relévalo"
+            return t("tarj.cierre")
         return ""
 
     def varias(self):
@@ -2865,19 +3955,20 @@ class Panel:
         turnos = [e for sid in workers for e in self.estados_runs.get(sid, [])]
         replies = sum(1 for _, _, hijo, rol, _ in self.filas_padres if rol == "reply" and hijo in workers)
         api, reintentos = sum(it["s"].api_fallos for it in miembros), sum(it["s"].api_reintentos for it in miembros)
-        partes = ([f"fallos de herramienta {round(fallos * 100 / llamadas)} %"] if llamadas else []) \
-            + ([f"{round(sum(e in ('pregunta', 'bloqueado') for e in turnos) * 100 / len(turnos))} % de los turnos volvió con pregunta o bloqueo"]
+        coma = (lambda x: x.replace(".", ",")) if idioma() == "es" else (lambda x: x)  # decimales como se escriben en cada idioma
+        partes = ([t("salud.herr", p=round(fallos * 100 / llamadas))] if llamadas else []) \
+            + ([t("salud.turnos", p=round(sum(e in ("pregunta", "bloqueado") for e in turnos) * 100 / len(turnos)))]
                if turnos else []) \
-            + ([f"{replies / len(workers):.1f} replies por worker".replace(".", ",")] if workers else []) \
-            + ([f"{api} error{'es' if api > 1 else ''} de API" + (f" ({reintentos} reintentos)" if reintentos else "")] if api
-               else [f"{reintentos} reintentos de API"] if reintentos else [])
+            + ([t("salud.replies", x=coma(f"{replies / len(workers):.1f}"))] if workers else []) \
+            + ([t("salud.apin" if api > 1 else "salud.api1", n=api) + (t("salud.reint", n=reintentos) if reintentos else "")] if api
+               else [t("salud.reint_api", n=reintentos)] if reintentos else [])
         return " · ".join(partes) if fallos or turnos or replies or api or reintentos else ""
 
     @staticmethod
     def reparto(e):
         """«orquestador 80 % / workers 20 %»; el porcentaje del orquestador, redondeado, y el resto para los workers."""
         pct = round(e["orq"] * 100 / e["total"])
-        return f"orquestador {pct} % / workers {100 - pct} %"
+        return t("reparto", p=pct, q=100 - pct)
 
     def pieza_tokens(self):
         """Cabecera: tokens de lo que se ve, parte del orquestador en las familias (ámbar sobre ORQ_AMBAR %) y PR abiertos."""
@@ -2889,34 +3980,34 @@ class Panel:
         en_fam = [it for it in its if it["fam"]]
         de_fam, orq = tok(en_fam), tok([it for it in en_fam if it["sid"] == it["fam"]])
         prs = len({(it["s"].pr_repo.get(n, ""), n) for it in its for n in it["s"].prs})
-        texto_ = f"{miles(total)} tok" + (f" · orq {round(orq * 100 / de_fam)} %" if de_fam else "") \
+        texto_ = f"{miles(total)} tok" + (f" · {t('orq')} {round(orq * 100 / de_fam)} %" if de_fam else "") \
             + (f" · {prs} PR" + ("s" if prs > 1 else "") if prs else "") + "  "
         return [(2, texto_, "33" if de_fam and orq * 100 > de_fam * ORQ_AMBAR else "0")]
 
     def borde_derecho(self, it):
-        rol = it["tipo"].removeprefix("worker ")
+        rol = tipo_ui(it["tipo"]).removeprefix("worker ")
         return f"{rol} · {it['s'].modelo.split('-')[0]}"
 
     def linea_familia(self, it, ahora):
         """Hijo: de qué orquestador viene. Orquestador: cómo van sus hijos."""
         if it["padre"] == "sin-padre":
-            return "↳ lanzado fuera de Claude"
+            return t("fam.fuera")
         if it["padre"]:
             p = self._por_sid.get(it["padre"])
             nombre = titulo_de(p) if p else it["padre"][:8]
-            return f"↳ de «{nombre}»" + (f" ({p['cuenta']})" if p and self.varias() else "")
+            return t("fam.de", x=nombre) + (f" ({p['cuenta']})" if p and self.varias() else "")
         hijos = [h for h in self.items if h["padre"] == it["sid"]]
         if not hijos:
             return ""
         sin_res = sum(1 for h in hijos if h["est"].endswith("sin resultado"))  # cerrado sin respuesta: no es una entrega
         g = collections.Counter(h["grupo"] for h in hijos if not h["est"].endswith("sin resultado"))
-        partes = [f"{g[1]} trabajando"] + ([f"{g[3]} entregaron"] if g[3] else []) + \
-                 ([f"{sin_res} sin resultado"] if sin_res else []) + \
-                 ([f"{g[0]} te necesitan"] if g[0] else []) + ([f"{g[2] + g[4]} quietos"] if g[2] + g[4] else [])
+        partes = [t("fam.trabajando", n=g[1])] + ([t("fam.entregaron", n=g[3])] if g[3] else []) + \
+                 ([t("fam.sin_res", n=sin_res)] if sin_res else []) + \
+                 ([t("fam.necesitan", n=g[0])] if g[0] else []) + ([t("fam.quietos", n=g[2] + g[4])] if g[2] + g[4] else [])
         e = self.economia(it["fam"]) if it["fam"] else None
         if e and e["total"]:
-            partes += [f"{miles(e['total'])} tok", f"orq {round(e['orq'] * 100 / e['total'])} %"]
-        return f"orquesta {len(hijos)}: " + " · ".join(partes)
+            partes += [f"{miles(e['total'])} tok", f"{t('orq')} {round(e['orq'] * 100 / e['total'])} %"]
+        return t("fam.orquesta", n=len(hijos)) + " · ".join(partes)
 
     def por_responder(self, it):
         """Lo que la sesión espera que le contestes, entero; None si no está esperando respuesta."""
@@ -2966,7 +4057,7 @@ class Panel:
         icono, color = glifo_de(it, ahora)
         repo = repo_de(s.cwd) if s.cwd else "?"
         lugar = repo + (f" · {s.rama}" if s.rama and s.rama != "HEAD" else "")
-        alarmas = ("  " + " ".join(it["alarmas"])) if it["alarmas"] else ""
+        alarmas = ("  " + " ".join(map(alarma_ui, it["alarmas"]))) if it["alarmas"] else ""
         activo = s.fase in ("pensando", "herramienta") and it["grupo"] in (0, 1) \
             and it["est"] not in ("te pregunta", "plan: espera OK")  # esperar tu respuesta no es trabajar
         if it["est"] == "te pregunta" and s.pregunta:
@@ -2976,20 +4067,20 @@ class Panel:
         elif s.fase == "herramienta" and s.pendientes:
             hacer = (f"▶ {s.accion} · {dur(ahora - s.t_tool)}", "1")
         elif s.accion:
-            hacer = (f"✓ último: {s.accion}", "90")
+            hacer = (t("tarj.ultimo", x=s.accion), "90")
         else:
             hacer = ("▶ —", "90")
         if s.loop:
-            medio = (f"↻ LOOP ×{s.loop} repitiendo: {s.loop_txt}", "1;31")
+            medio = (t("tarj.loop", n=s.loop, x=s.loop_txt), "1;31")
         else:
             col = "1;31" if s.frac_ctx > CTX_ALTO else "33" if s.frac_ctx > 0.6 else "90"
             aviso = self.consejo_ctx(it)  # va antes de "out" y con barra corta, para que no se corte
             medio = (f"ctx {barra(s.frac_ctx, 4 if aviso else 10)} {miles(s.ctx)}/{ventana_txt(s.ventana_ctx)}{self.llenado(s)}{aviso}"
                      f" · out {miles(s.out)}" + (f" · {s.compactaciones} compact." if s.compactaciones else ""), col)
-        ritmo = (f"{sparkline(s.t_tools, ahora)} │ últimas: {' '.join(s.recientes) or '—'}", "36")
-        tiempos = [f"⏱ sesión {dur((ahora if activo else s.mtime) - s.inicio)}" if s.inicio else "⏱ —"]
+        ritmo = (sparkline(s.t_tools, ahora) + t("tarj.ultimas", x=" ".join(s.recientes) or "—"), "36")
+        tiempos = [t("tarj.sesion", x=dur((ahora if activo else s.mtime) - s.inicio)) if s.inicio else "⏱ —"]
         if activo and s.t_turno:
-            tiempos.append(f"turno {dur(ahora - s.t_turno)}")
+            tiempos.append(t("tarj.turno", x=dur(ahora - s.t_turno)))
         if s.costo is not None:
             tiempos.append(f"${s.costo:.2f}")
         if s.mas or s.menos:
@@ -3000,7 +4091,7 @@ class Panel:
         titulo = ("★ " if it["sid"] in self.fijadas else "") + titulo_de(it)
         if s.prs:
             est_pr = self.estado_de_pr(it, s.prs[-1])
-            cuarta = ("⇪ " + "  ".join(f"#{n} {s.pr_repo.get(n, '')}".rstrip() for n in s.prs[-3:]) + (f" · {est_pr}" if est_pr else ""),
+            cuarta = ("⇪ " + "  ".join(f"#{n} {s.pr_repo.get(n, '')}".rstrip() for n in s.prs[-3:]) + (f" · {pr_ui(est_pr)}" if est_pr else ""),
                       PR_COLOR.get(est_pr, "1;32"))
         elif self.resumenes.texto(it["sid"]):
             cuarta = (f"≈ {self.resumenes.texto(it['sid'])}", "36")
@@ -3009,11 +4100,11 @@ class Panel:
         else:
             cuarta = ("", "90")
         desde = self.espera_de(it)
-        cuanto = f"esperando {dur(ahora - desde)}" if desde else f"hace {edad(s.mtime)}"
-        estado = (f"{icono} {it['est']} · {cuanto}{alarmas}", color)
+        cuanto = t("tarj.esperando", x=dur(ahora - desde)) if desde else t("tarj.hace", x=edad(s.mtime))
+        estado = (f"{icono} {est_ui(it['est'])} · {cuanto}{alarmas}", color)
         pide = self.por_responder(it)
         if pide is not None:
-            estado = (f"? falta tu respuesta · {it['est']} · {cuanto}{alarmas}", "1;31" if it["alarmas"] else "1;33")
+            estado = (t("tarj.falta", est=est_ui(it["est"]), cuanto=cuanto, alarmas=alarmas), "1;31" if it["alarmas"] else "1;33")
             if pide:
                 hacer = (f"? {corto(pide, 400)}", "1;33")
         lineas = [
@@ -3042,7 +4133,7 @@ class Panel:
     def revisar_mouse(self, ahora):
         """Una sola vez: si a los 30 s no llegó ningún evento de mouse, di cómo activarlo."""
         if not (self.hubo_mouse or self.aviso_mouse_dado) and ahora - self.abierto >= AVISO_MOUSE_S:
-            self.aviso, self.aviso_mouse_dado = AVISO_MOUSE, True
+            self.aviso, self.aviso_mouse_dado = t("aviso.mouse"), True
 
     def card(self, it, w, i, interactivo, ahora):
         color, titulo, lineas, icono = self.lineas_de(it, ahora)
@@ -3072,22 +4163,22 @@ class Panel:
         t0 = next((t for t, v in self.hist_costo if ahora - t <= 600), ahora)
         por_hora = (total - viejo) / max(1, ahora - t0) * 3600 if viejo is not None and ahora - t0 > 60 else None
         actividad = sparkline([t for it in self.items for t in it["s"].t_tools], ahora, 20)
-        modos = [VISTAS[self.vista], self.filtros()[self.filtro][0], "orden " + ORDENES[self.orden_i][0]]
+        modos = [nom(VISTAS[self.vista]), nom(self.filtros()[self.filtro][0]), t("cab.orden", x=nom(ORDENES[self.orden_i][0]))]
         if self.agrupar:
-            modos.append("familias")
+            modos.append(t("nom.familias"))
         if self.compacto:
-            modos.append("compacto")
+            modos.append(t("nom.compacto"))
         if self.busqueda:
-            modos.append(f"busca '{self.busqueda}'")
+            modos.append(t("cab.busca", q=self.busqueda))
         # (prioridad para quitar si no cabe: más alta se va primero, texto, color)
         piezas = [(0, f"{time.strftime('%H:%M:%S')} ", "0"), (3, " · ".join(modos) + " · ", "0"),
-                  (0, f"{len(its)}/{len(self.items)} agentes · ", "0"),
+                  (0, t("cab.agentes", n=len(its), m=len(self.items)), "0"),
                   # precio de API (no gasto de la suscripción) y solo de sesiones que ya escribieron cost-state
                   (1, f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") + "  ", "0"),
                   *self.pieza_tokens(),
                   *self.pieza_memoria(),
-                  (5, actividad + "  ", "36"), (0, f"te necesitan {len(self.bandeja())} ", "33"), (2, f"trabajando {n[1]} ", "36"),
-                  (1, f"tu input {n[2]} ", "35"), (4, f"terminados {n[3]} ", "32"), (6, f"quietos {n[4]}", "90")]
+                  (5, actividad + "  ", "36"), (0, t("cab.necesitan", n=len(self.bandeja())), "33"), (2, t("cab.trabajando", n=n[1]), "36"),
+                  (1, t("cab.input", n=n[2]), "35"), (4, t("cab.terminados", n=n[3]), "32"), (6, t("cab.quietos", n=n[4]), "90")]
         while sum(ancho(t) for _, t, _ in piezas) > W and any(p for p, _, _ in piezas):
             piezas.pop(max(range(len(piezas)), key=lambda i: piezas[i][0]))
         linea = "".join(c(col, t) for _, t, col in piezas)
@@ -3098,7 +4189,7 @@ class Panel:
     def eventos_aviso(self):
         """clave única → (mensaje, con sonido). Suena lo que entra en «Te necesitan» y la memoria crítica."""
         # un aviso por agente y motivo (los motivos no llevan tiempos que cambien solos)
-        ev = {f"{it['sid']}:{m}": (f"{corto(titulo_de(it), 60)}: {m}", m in ATENCION)
+        ev = {f"{it['sid']}:{m}": (f"{corto(titulo_de(it), 60)}: {motivo_ui(m)}", m in ATENCION)
               for it in self.items if not it["extra"] for m in motivos(it)}
         ev.update({k: (msg, k.endswith(":100")) for k, msg in self.uso.eventos().items()})
         ev.update({k: (msg, k in ("mem:critica", "mem:swap")) for k, msg in self.memoria.eventos().items()})
@@ -3142,16 +4233,16 @@ class Panel:
     def dib_avisos(self, W, H, interactivo):
         self.rects = []
         if not self.avisos:
-            return [c("90", "Sin avisos desde que abriste jAIv.")]
+            return [c("90", t("sin_avisos"))]
         alto = max(1, H)
         self.sel = max(0, min(self.sel, len(self.avisos) - 1))
         self.scroll = max(self.sel - alto + 1, min(self.scroll, self.sel, len(self.avisos) - alto), 0)
         out = []
-        for i, (t, msg, sonido, _) in enumerate(list(self.avisos)[self.scroll:self.scroll + alto], self.scroll):
+        for i, (ts_, msg, sonido, _) in enumerate(list(self.avisos)[self.scroll:self.scroll + alto], self.scroll):
             glifo, color = SEVERIDAD_GLIFO[severidad(msg, sonido)]
             col = "7;1" if interactivo and i == self.sel else color
             self.rects.append((1, W, self._y0 + len(out), self._y0 + len(out), i))
-            out.append(c("90", time.strftime("%H:%M:%S ", time.localtime(t)))
+            out.append(c("90", time.strftime("%H:%M:%S ", time.localtime(ts_)))
                        + c(col, ajustar(glifo + msg, W - 9).rstrip()))
         return out
 
@@ -3161,7 +4252,7 @@ class Panel:
             self.ayuda = False
             self.cerrar_salto()
         else:
-            self.aviso = "ese agente ya no está en la ventana"
+            self.aviso = t("agente_fuera")
 
     def abrir_aviso(self, i):
         """Enter o doble click en el historial: su agente; los de cuenta o memoria, la vista cuentas."""
@@ -3189,29 +4280,28 @@ class Panel:
         d = self.memoria.datos
         if not d:
             return []
-        t = f"RAM {d['disponible']:.1f}/{d['total']:.0f}G libre · claude {d['claude']:.1f}G"
+        txt = t("mem.pieza", a=d["disponible"], t=d["total"], c=d["claude"])
         if d["swap"] >= MEM_SWAP_MAX:
-            t += f" · swap {d['swap']:.1f}G"
+            txt += f" · swap {d['swap']:.1f}G"
         if d["cola"]:
-            t += f" · cola {d['cola']}"
+            txt += t("mem.pieza_cola", n=d["cola"])
         col = "1;31" if d["presion"] >= 4 or d["swap"] >= MEM_SWAP_MAX else \
               "33" if d["presion"] >= 2 or d["disponible"] < MEM_MIN else "0"
-        return [(2, t + "  ", col)]
+        return [(2, txt + "  ", col)]
 
     def dib_memoria(self, W):
         d = self.memoria.datos
         if not d and (self.memoria.medido or not self.memoria.activo):
             return []  # no se puede medir (o está apagada): se oculta
-        out = [c("1", "━━ memoria " + "━" * max(0, W - 11))]
+        out = [c("1", t("mem.titulo") + "━" * max(0, W - 11))]
         if not d:
-            return out + [c("90", "  midiendo…")]
-        presion = {1: "normal", 2: "warn", 4: "crítica"}.get(d["presion"], str(d["presion"]))
-        out.append(ajustar(f"  disponible {d['disponible']:.1f} de {d['total']:.0f} GB · presión {presion} · swap usado "
-                           f"{d['swap']:.1f} GB · claude {d['claude']:.1f} GB en {len(d['procesos'])} procesos"
-                           + (f" · {d['cola']} en la cola de mem-gate" if self.memoria.hay_cola else ""), W).rstrip())
+            return out + [c("90", t("mem.midiendo"))]
+        presion = {1: t("mem.normal"), 2: t("mem.warn"), 4: t("mem.critica")}.get(d["presion"], str(d["presion"]))
+        out.append(ajustar(t("mem.detalle", a=d["disponible"], t=d["total"], p=presion, s=d["swap"], c=d["claude"], n=len(d["procesos"]))
+                           + (t("mem.detalle_cola", n=d["cola"]) if self.memoria.hay_cola else ""), W).rstrip())
         for rss, pid, sid in d["procesos"][:5]:
             it = self._por_sid.get(sid)
-            quien = f"{sid[:8]} {titulo_de(it) if it else ''}" if sid else "sin id de sesión en sus argumentos"
+            quien = f"{sid[:8]} {titulo_de(it) if it else ''}" if sid else t("mem.sin_id")
             out.append(ajustar(f"  pid {pid:<7} {rss:5.2f} GB  {quien}", W).rstrip())
         return out
 
@@ -3230,7 +4320,7 @@ class Panel:
                 continue
             visibles.append(x)
         if ocultas:
-            self.aviso = f"{'Cuentas' if len(ocultas) > 1 else 'Cuenta'} {', '.join(ocultas)}: sin datos de /usage tras 2 intentos; oculto su uso."
+            self.aviso = t("uso.ocultan" if len(ocultas) > 1 else "uso.oculta1", x=", ".join(ocultas))
         if len(visibles) > 2:
             return self._uso_corto(visibles, W, ahora)
         for nivel in range(4):
@@ -3238,30 +4328,30 @@ class Panel:
             for cuenta in (x["nombre"] for x in visibles):
                 d = self.uso.datos.get(cuenta)
                 if not d and self.uso.activo:
-                    partes.append(c("90", f"{cuenta}: leyendo uso…"))
+                    partes.append(c("90", t("uso.leyendo", x=cuenta)))
                     continue
                 if not d or not d["limites"]:
-                    partes.append(c("90", f"{cuenta}: sin datos de uso"))
+                    partes.append(c("90", t("uso.sin_datos", x=cuenta)))
                     continue
                 segs = []
                 for n, pct, reset in d["limites"]:
                     if pct >= 100:  # agotada: se ve distinto y dice cuánto falta en todos los niveles
                         falta = segundos_hasta(reset, ahora)
-                        cuando = f" en {dur(falta)}" if falta else f" vuelve {reset}" if reset else ""
-                        fecha = f" (reinicia {reset})" if nivel == 0 and falta else ""
-                        segs.append(f"{n} " + c("7;1;31", "AGOTADA") + c("31", cuando) + c("90", fecha))
+                        cuando = t("uso.en", x=dur(falta)) if falta else t("uso.vuelve", x=reset) if reset else ""
+                        fecha = t("uso.reinicia", x=reset) if nivel == 0 and falta else ""
+                        segs.append(f"{lim_ui(n)} " + c("7;1;31", t("uso.agotada")) + c("31", cuando) + c("90", fecha))
                         continue
                     col = "1;31" if pct >= 90 else "33" if pct >= 70 else "32"
                     b = "" if nivel == 3 else barra(pct / 100, 8 if nivel < 2 else 4) + " "
-                    reinicio = c("90", f" (reinicia {reset})") if nivel == 0 and reset else ""
+                    reinicio = c("90", t("uso.reinicia", x=reset)) if nivel == 0 and reset else ""
                     ritmo = self.uso.ritmo_txt(cuenta, n, reset, ahora)
                     if ritmo and nivel == 0:  # completo; más angosto, solo el aviso
-                        reinicio += c("90", f" · {ritmo[0]} · {ritmo[1]}") + (c("1;33", " ⚠ antes del reinicio") if ritmo[2] else "")
+                        reinicio += c("90", f" · {ritmo[0]} · {ritmo[1]}") + (c("1;33", t("uso.antes_reinicio")) if ritmo[2] else "")
                     elif ritmo and ritmo[2]:
                         reinicio += c("1;33", f" ⚠~{ritmo[1].split('~')[1]}")
-                    segs.append(f"{n} " + c(col, f"{b}{pct}%") + reinicio)
+                    segs.append(f"{lim_ui(n)} " + c(col, f"{b}{pct}%") + reinicio)
                 partes.append(c("1", cuenta) + c("33", Uso.edad(d, ahora)) + " " + " · ".join(segs))
-            linea = "uso  " + ("   │   " if nivel < 2 else " │ ").join(partes)
+            linea = t("uso.etiqueta") + ("   │   " if nivel < 2 else " │ ").join(partes)
             plano = re.sub(r"\x1b\[[0-9;]*m", "", linea)
             if ancho(plano) <= W:
                 return linea
@@ -3270,7 +4360,7 @@ class Panel:
     def lineas_maquinas(self, W):
         """Una línea gris por máquina que no responde; sus tarjetas, si ya se leyó algo, quedan con esa última lectura."""
         ahora = time.time()
-        return [c("90", ajustar(f"máquina {n}: sin conexión ({motivo})" + (f" · última lectura hace {dur(ahora - ts)}" if ts else ""), W).rstrip())
+        return [c("90", ajustar(t("maq.caida", n=n, motivo=motivo) + (t("maq.ultima", x=dur(ahora - ts)) if ts else ""), W).rstrip())
                 for n, motivo, ts in self.maquinas.caidas()]
 
     def _uso_corto(self, visibles, W, ahora):
@@ -3279,17 +4369,17 @@ class Panel:
         for x in visibles:
             d = self.uso.datos.get(x["nombre"])
             if not d or not d["limites"]:
-                texto_ = c("90", "leyendo…" if not d and self.uso.activo else "sin datos")
+                texto_ = c("90", t("uso.leyendo_corto") if not d and self.uso.activo else t("uso.sin_datos_corto"))
             else:
                 n, pct, reset = max(d["limites"], key=lambda l: l[1])
                 if pct >= 100:
                     falta = segundos_hasta(reset, ahora)
-                    texto_ = c("7;1;31", "AGOTADA") + c("31", f" en {dur(falta)}" if falta else f" {reset}".rstrip())
+                    texto_ = c("7;1;31", t("uso.agotada")) + c("31", t("uso.en", x=dur(falta)) if falta else f" {reset}".rstrip())
                 else:
-                    texto_ = f"{n} " + c("1;31" if pct >= 90 else "33" if pct >= 70 else "32", f"{pct}%")
+                    texto_ = f"{lim_ui(n)} " + c("1;31" if pct >= 90 else "33" if pct >= 70 else "32", f"{pct}%")
                 texto_ += c("33", Uso.edad(d, ahora))
             partes.append(c("1;" + x["color"], x["letra"]) + " " + texto_)
-        return recortar("uso  " + " · ".join(partes), W)
+        return recortar(t("uso.etiqueta") + " · ".join(partes), W)
 
     def tokens_24h(self, presupuesto=TOKENS_PRESUPUESTO_S):
         """(cuenta → tokens de las últimas 24 h, ¿completo?). Lee con los seguidores de siempre los transcripts de las últimas
@@ -3335,8 +4425,8 @@ class Panel:
         """Una fila por cuenta, la fila de los agentes sin cuenta y los cruces entre cuentas."""
         lista, ahora = self.setup["cuentas"], time.time()
         w = max([10] + [len(x["nombre"]) for x in lista])
-        out = [c("90", f"    {'cuenta':{w}}  {'plan':8}  {'semana':12}  {'5h':4}  {'reinicia':14}  "
-                       f"{'agentes (trab./te nec./entreg.)':31}  {'orquesta':24}  tokens 24 h")]
+        out = [c("90", f"    {t('cu.cuenta'):{w}}  {t('cu.plan'):8}  {t('cu.semana'):12}  {'5h':4}  {t('cu.reinicia'):14}  "
+                       f"{t('cu.agentes'):31}  {t('cu.orquesta'):24}  {t('cu.tokens')}")]
         tok, completo = self._tok24 or self.tokens_24h(None if self.una else self.presupuesto24)
         cuanto = lambda n: miles(n) + ("" if completo else "…")
         agentes = lambda its: (f"{sum(i['grupo'] == 1 for i in its)} / {sum(i['grupo'] == 0 for i in its)} / "
@@ -3347,19 +4437,19 @@ class Panel:
             d = self.uso.datos.get(x["nombre"]) or {}
             lim = {n: (pct, reset) for n, pct, reset in d.get("limites", [])}
             semana, cinco = lim.get("semana"), lim.get("5h")
-            sem = "—" if not semana else f"AGOTADA {semana[0]}%" if semana[0] >= 100 else f"{semana[0]}%"
+            sem = "—" if not semana else f"{t('uso.agotada')} {semana[0]}%" if semana[0] >= 100 else f"{semana[0]}%"
             agotado = next((r for p, r in lim.values() if p >= 100), "")
             reinicia = agotado or (semana[1] if semana else "") or "—"
             suyas = [r["sid"] for r in raices if r["cuenta"].rstrip("?") == x["nombre"]]
             workers = sum(1 for i in self.items if i["fam"] in suyas and i["sid"] != i["fam"])
-            orquesta = f"{len(suyas)} familias ({workers} workers)" if suyas else "—"
+            orquesta = t("cu.familias", n=len(suyas), w=workers) if suyas else "—"
             nombre = c("7;1" if k == self.cuenta_i else "0", f"{x['nombre']:{w}}")
             out.append(f"{marca_cuenta(x)} {nombre}  {ajustar(x['plan'] or '—', 8)}  {ajustar(sem, 12)}  "
                        f"{ajustar(f'{cinco[0]}%' if cinco else '—', 4)}  {ajustar(reinicia, 14)}  "
                        f"{agentes(de(x['nombre'])):31}  {ajustar(orquesta, 24)}  {cuanto(tok[x['nombre']])}")
         nombres = {x["nombre"] for x in lista}
         sin = [i for i in self.items if i["cuenta"].rstrip("?") not in nombres and "maquina" not in i]
-        out.append(f" ?  {'sin cuenta':{w}}  {'':8}  {'':12}  {'':4}  {'':14}  {agentes(sin)}")
+        out.append(f" ?  {t('cu.sin_cuenta'):{w}}  {'':8}  {'':12}  {'':4}  {'':14}  {agentes(sin)}")
         cruces = collections.Counter()
         for r in raices:
             origen = r["cuenta"].rstrip("?")
@@ -3367,7 +4457,7 @@ class Panel:
                 destino = i["cuenta"].rstrip("?")
                 if i["fam"] == r["sid"] and origen in nombres and destino in nombres - {origen}:
                     cruces[(origen, destino)] += 1
-        out.append("cruces: " + ("; ".join(f"{a} orquesta {n} en {b}" for (a, b), n in cruces.items()) or "ninguno"))
+        out.append(t("cu.cruces") + ("; ".join(t("cu.cruce", a=a, n=n, b=b) for (a, b), n in cruces.items()) or t("cu.ninguno")))
         return out + [""]
 
     def dib_cuentas(self, W, H):
@@ -3390,32 +4480,32 @@ class Panel:
             for n, pct, reset in (d or {}).get("limites", []):
                 col = "1;31" if pct >= 90 else "33" if pct >= 70 else "32"
                 ritmo = self.uso.ritmo_txt(cuenta, n, reset, time.time())
-                out.append(f"  {n:7} " + c(col, f"{barra(pct / 100, 30)} {pct:3}%") + c("90", f"   reinicia {reset}")
-                           + (c("90", f"   {ritmo[0]} · {ritmo[1]}") + (c("1;33", f" ⚠ antes del reinicio ({ritmo[3]})") if ritmo[2] else "")
+                out.append(f"  {lim_ui(n):7} " + c(col, f"{barra(pct / 100, 30)} {pct:3}%") + c("90", t("cu.reinicia_det", x=reset))
+                           + (c("90", f"   {ritmo[0]} · {ritmo[1]}") + (c("1;33", t("cu.antes_reinicio", x=ritmo[3])) if ritmo[2] else "")
                               if ritmo else ""))
             if not x["comando"]:
-                out.append(c("90", "  uso no disponible: no hay comando para /usage (ver jaiv doctor)"))
+                out.append(c("90", t("cu.sin_comando")))
             elif not d:
-                out.append(c("90", "  leyendo /usage…" if self.uso.activo else "  sin datos de uso"))
+                out.append(c("90", t("cu.leyendo") if self.uso.activo else t("cu.sin_datos")))
             g = collections.Counter(it["grupo"] for it in its)
             costo = sum(it["s"].costo or 0 for it in its if not it["tipo"].startswith("⤷"))
-            out.append(f"  agentes {len(its)}: " + c("33", f"atención {g[0]}") + " · " + c("36", f"trabajando {g[1]}")
-                       + " · " + c("35", f"tu input {g[2]}") + " · " + c("32", f"terminados {g[3]}") + f" · ${costo:.2f} en la ventana"
-                       + f" · tokens 24 h {miles(self._tok24[0][cuenta])}")
+            out.append(t("cu.agentes_det", n=len(its)) + c("33", t("cu.atencion", n=g[0])) + " · " + c("36", t("cu.trabajando", n=g[1]))
+                       + " · " + c("35", t("cu.input", n=g[2])) + " · " + c("32", t("cu.terminados", n=g[3])) + t("cu.ventana", x=costo)
+                       + t("cu.tok24", x=miles(self._tok24[0][cuenta])))
             # qué orquesta esta cuenta: familias cuya raíz es de esta cuenta, con sus miembros por cuenta
             raices = {it["fam"] for it in self.items if it["fam"] and it["sid"] == it["fam"] and it["cuenta"].rstrip("?") == cuenta}
             for r in sorted(raices):
                 miembros = [it for it in self.items if it["fam"] == r]
                 por_cuenta = collections.Counter(it["cuenta"].rstrip("?") for it in miembros if it["sid"] != r)
                 raiz = next(it for it in miembros if it["sid"] == r)
-                reparto = ", ".join(f"{n} en {k}" for k, n in por_cuenta.items())
-                out.append("  " + c(color_familia(r), "■") + f" orquesta {r[:8]} "
+                reparto = ", ".join(t("cu.reparto", n=n, k=k) for k, n in por_cuenta.items())
+                out.append("  " + c(color_familia(r), "■") + t("cu.orquesta_fila", r=r[:8])
                            + ajustar(raiz["s"].titulo or raiz["s"].input, 50).rstrip() + c("90", f"  → {reparto}"))
             out.append("")
         out += self.dib_memoria(W) + [""]
         extra = next((d["extra"] for d in self.uso.datos.values() if d.get("extra")), "")
         if extra:
-            out.append(c("90", "toda la máquina, según /usage: " + extra))
+            out.append(c("90", t("cu.maquina") + extra))
         return out[: max(1, H)]
 
     def filas_pie(self, W):
@@ -3424,6 +4514,7 @@ class Panel:
         botones = BOTONES_DETALLE if self.detalle else BOTONES
         if not self.setup["delegador"]:
             botones = [b for b in botones if b[1] not in ("r", "x")]
+        botones = [(t(k), tecla) for k, tecla in botones]
         # si no caben en una fila con aire a los lados, van sin él
         self._aire = 2 if sum(ancho(e) + 3 for e, _ in botones) - 1 <= W else 0
         for etiqueta, tecla in botones:
@@ -3472,7 +4563,7 @@ class Panel:
             for k in range(h):
                 out.append("".join(card[k] for card in fila))
         if len(its) > len(bloque):
-            out.append(c("90", f"tarjetas {desde + 1}–{desde + len(bloque)} de {len(its)} (flechas o rueda)"))
+            out.append(c("90", t("grilla.rango", a=desde + 1, b=desde + len(bloque), n=len(its))))
         return out
 
     def grupos(self, its):
@@ -3481,15 +4572,15 @@ class Panel:
         estable = lambda it: (it["s"].nacio, it["sid"])
         fijas = [it for it in its if it["sid"] in self.fijadas]
         resto = [it for it in its if it["sid"] not in self.fijadas]
-        grupos = [("fijadas", "★ fijadas", "1;33", fijas)] if fijas else []
+        grupos = [("fijadas", t("grupo.fijadas"), "1;33", fijas)] if fijas else []
         if self.agrupar_por == "estado":
-            grupos += [(f"estado:{g}", GRUPO_TITULO[g], GRUPO_COLOR[g], sorted((it for it in resto if it["grupo"] == g), key=estable))
+            grupos += [(f"estado:{g}", t(f"grupo.{g}"), GRUPO_COLOR[g], sorted((it for it in resto if it["grupo"] == g), key=estable))
                        for g in GRUPO_COLOR]
         else:
             por = {}
             for it in sorted(resto, key=estable):
                 por.setdefault(it["s"].cwd_inicial or it["s"].cwd or "?", []).append(it)
-            grupos += [(f"dir:{k}", corta_home(Path(k)) if k != "?" else "sin carpeta", "1", por[k])
+            grupos += [(f"dir:{k}", corta_home(Path(k)) if k != "?" else t("grupo.sin_carpeta"), "1", por[k])
                        for k in sorted(por, key=lambda k: (k == "?", k))]
         return [g for g in grupos if g[3]]
 
@@ -3528,14 +4619,14 @@ class Panel:
                 out.append(c(f[3], f[2]))
             elif f[0] == "m":
                 self.zonas.append((1, W, y, "+"))
-                out.append(c("90", f"  … {f[1]} más (click o + para ver todas)"))
+                out.append(c("90", t("grupo.mas", n=f[1])))
             else:
                 cards = [self.card(orden[i], w, i, interactivo, ahora) for i in f[1]]
                 for k, i in enumerate(f[1]):
                     self.rects.append((k * w + 1, (k + 1) * w, y, y + h - 1, i))
                 out.extend("".join(card[k] for card in cards) for k in range(h))
         if (primera, ultima) != (0, len(filas) - 1):
-            out.append(c("90", f"grupos: filas {primera + 1}–{ultima + 1} de {len(filas)} (flechas o rueda)"))
+            out.append(c("90", t("grupo.filas", a=primera + 1, b=ultima + 1, n=len(filas))))
         return out
 
     def dib_familias(self, its, W, H, interactivo, ahora):
@@ -3612,14 +4703,14 @@ class Panel:
             if n == primera or not sigue:
                 if fam and not sigue:
                     e = self.economia(fam)
-                    base = f"■ familia de {fam[:8]} · {e['n']} agente{'s' if e['n'] != 1 else ''}" + (f" · {miles(e['total'])} tokens · " + (f"≈${e['costo']:.0f} · " if e["costo"] else "") if e["total"] else "")
+                    base = t("familia.titulo1" if e["n"] == 1 else "familia.titulon", f=fam[:8], n=e["n"]) + (f" · {miles(e['total'])} tokens · " + (f"≈${e['costo']:.0f} · " if e["costo"] else "") if e["total"] else "")
                     pr = f" · {e['prs']} PR" + ("s" if e["prs"] > 1 else "") if e["prs"] else ""
                     out.append(c(col_fam, base) + (c("33" if e["ambar"] else col_fam, self.reparto(e)) if e["total"] else "")
                                + c(col_fam, pr))
                     if salud[fam]:
                         out.append(c("90", "  " + salud[fam]))
                 else:
-                    out.append(c(col_fam, f"■ familia de {fam[:8]} (sigue)" if fam else "sin familia"))
+                    out.append(c(col_fam, t("familia.sigue", f=fam[:8]) if fam else t("familia.sin")))
             cards = [self.card(orden[i], ancho_c, i, interactivo, ahora) for i in celdas]
             y0 = self._y0 + len(out)
             for j, i in enumerate(celdas):
@@ -3634,7 +4725,7 @@ class Panel:
                         pref += " │   " if k < h // 2 or ramas[-1] else " " * SANGRIA
                 out.append((c(col_fam, pref) if pref else "") + " ".join(card[k] for card in cards))
         if ultima - primera + 1 < len(filas):
-            out.append(c("90", f"familias: filas {primera + 1}–{ultima + 1} de {len(filas)}"))
+            out.append(c("90", t("familias.filas", a=primera + 1, b=ultima + 1, n=len(filas))))
         return out
 
     def dib_prs(self, its, W, H, interactivo):
@@ -3645,17 +4736,17 @@ class Panel:
         self.orden, self._cols, self.rects = [it for _, _, it in filas], 1, []
         self.seguir_sel(self.orden)
         if not filas:
-            return [c("90", "Sin PRs en los agentes visibles.")]
+            return [c("90", t("prs.sin"))]
         repo_w, titulo_w = min(24, max(10, W // 6)), min(36, max(12, W // 4))
-        out, rects = [c("1", f"PRs de los agentes visibles ({len(filas)})")], []
+        out, rects = [c("1", t("prs.titulo", n=len(filas)))], []
         n_listos = sum(1 for f in filas if listo(f))
         for idx, (ts, n, it) in enumerate(filas):
             s = it["s"]
             if n_listos and idx in (0, n_listos):
-                out.append(c(PR_COLOR["listo para revisar"], f"LISTO PARA REVISAR ({n_listos})") if idx == 0 else c("90", "los demás"))
+                out.append(c(PR_COLOR["listo para revisar"], t("prs.listos", n=n_listos)) if idx == 0 else c("90", t("prs.demas")))
             est_pr = self.estado_de_pr(it, n)
             fila = (f"{time.strftime('%H:%M', time.localtime(ts))}  {f'#{n}':<7}{ajustar(s.pr_repo.get(n, ''), repo_w)}  "
-                    f"{ajustar(titulo_de(it), titulo_w)}  {ajustar(it['est'], 22)}" + (f"  {ajustar(est_pr, 18)}" if est_pr else ""))
+                    f"{ajustar(titulo_de(it), titulo_w)}  {ajustar(est_ui(it['est']), 22)}" + (f"  {ajustar(pr_ui(est_pr), 18)}" if est_pr else ""))
             url = s.pr_url.get(n, "")
             if url and ancho(fila) + 2 + len(url) <= W:  # una URL cortada no sirve: entera o nada
                 fila += "  " + url
@@ -3679,9 +4770,9 @@ class Panel:
         for ts, it, col, marca, txt in evs:
             hora = time.strftime("%H:%M:%S", time.localtime(ts))
             colm = "1;32" if marca == "⇪" else "31" if marca == "!" else "0"
-            pref = f"{hora} " + c(col, "■") + f" {it['sid'][:8]} {ajustar(it['tipo'], 18)} " + c(colm, marca) + " "
+            pref = f"{hora} " + c(col, "■") + f" {it['sid'][:8]} {ajustar(tipo_ui(it['tipo']), 18)} " + c(colm, marca) + " "
             out.append(pref + c(colm, ajustar(txt, max(10, W - 42))))
-        return out or [c("90", "Sin actividad en la ventana.")]
+        return out or [c("90", t("act.sin"))]
 
     def dib_grafo(self, it, W, H, ahora):
         """Grafo del flujo de una sesión: cada pedido es un nodo y sus herramientas cuelgan como ramas."""
@@ -3698,7 +4789,7 @@ class Panel:
                 elif n["error"]:
                     est, col = f"✗ {dur(n['fin'] - n['ts'])}", "31"
                 elif n.get("fondo"):  # el resultado inmediato solo confirma que arrancó
-                    est, col = "⇢ en segundo plano", "35"
+                    est, col = t("act.fondo"), "35"
                 else:
                     est, col = f"✓ {dur(n['fin'] - n['ts'])}", "32"
                 rama = "├─⤷ " if n["tipo"] == "⤷" else "├─ "
@@ -3709,30 +4800,31 @@ class Panel:
             else:
                 colm = "1;32" if n["tipo"] == "⇪" else "31" if n["tipo"] == "!" else "33"
                 out.append(c("90", f"│  {hora} ") + c(colm, f"{n['tipo']} {n['texto']}"))
-        return out[-max(1, H):] or [c("90", "Sin pasos registrados todavía.")]
+        return out[-max(1, H):] or [c("90", t("pasos.sin"))]
 
     def _texto_tab(self, it, W, ahora):
         s, tab, out = it["s"], TABS[self.tab], []
         if tab == "prompt":
             if not s.prompts:
-                return [c("90", "Sin pedidos registrados (o la sesión empezó antes de la ventana leída).")]
+                return [c("90", t("prompt.sin"))]
             for k, (ts, txt) in enumerate(s.prompts, 1):
-                out.append(c("1;35", f"◆ pedido {k} · {time.strftime('%H:%M:%S', time.localtime(ts))} · {len(txt)} caracteres"))
+                out.append(c("1;35", t("prompt.pedido", k=k, hora=time.strftime("%H:%M:%S", time.localtime(ts)), n=len(txt))))
                 out += envolver(txt, W - 2) + [""]
         elif tab == "comando":
             infos = list(s.pend_info.values())
-            titulo = "en curso"
+            en_curso_ = bool(infos)
+            titulo = t("cmd.en_curso")
             if not infos and s.ult_info:
-                infos, titulo = [s.ult_info], "última herramienta (ya terminó)"
+                infos, titulo = [s.ult_info], t("cmd.ultima")
             if not infos:
-                return [c("90", "Todavía no usó herramientas.")]
+                return [c("90", t("cmd.sin"))]
             for nombre, inp, ts in infos:
-                out.append(c("1;36", f"▶ {nombre} · {titulo} · lleva {dur(ahora - ts)}" if titulo == "en curso"
+                out.append(c("1;36", t("cmd.lleva", nombre=nombre, titulo=titulo, x=dur(ahora - ts)) if en_curso_
                              else f"✓ {nombre} · {titulo} · {time.strftime('%H:%M:%S', time.localtime(ts))}"))
                 if inp.get("description"):
-                    out.append(c("1", "descripción: ") + inp["description"])
+                    out.append(c("1", t("cmd.descripcion")) + inp["description"])
                 if "command" in inp:
-                    out.append(c("90", "comando:"))
+                    out.append(c("90", t("cmd.comando")))
                     out += [c("33", "$ ") + l for l in envolver(str(inp["command"]), W - 4)]
                 otros = {k: v for k, v in inp.items() if k not in ("command", "description")}
                 if otros:
@@ -3744,8 +4836,7 @@ class Panel:
                 out.append(c("1;34", f"∴ {time.strftime('%H:%M:%S', time.localtime(ts))}"))
                 out += [c("37", l) for l in envolver(txt, W - 2)] + [""]
             if s.razon_oculta:
-                out.append(c("90", f"{s.razon_oculta} bloques de razonamiento sin texto: Claude Code guarda solo su firma "
-                                   "cifrada, así que no se pueden leer."))
+                out.append(c("90", t("razon.oculta", n=s.razon_oculta)))
         return out
 
     def dib_pasos(self, it, W, H, ahora):
@@ -3754,10 +4845,10 @@ class Panel:
         if it["final"] and it["est"] in ("bloqueado", "error", "terminado"):  # la pregunta va arriba del detalle
             cab = [c(COLOR[it["est"]], l) for l in envolver(it["final"], W)]
         if s.archivos:
-            cab.append(c("36", ajustar("archivos editados: " + ", ".join(f"{Path(f).name}×{n}" if n > 1 else Path(f).name
+            cab.append(c("36", ajustar(t("det.editados") + ", ".join(f"{Path(f).name}×{n}" if n > 1 else Path(f).name
                                                                          for f, n in reversed(s.archivos.items())), W)))
         if s.fallos:
-            cab.append(c("31", ajustar("fallaron: " + " · ".join(t for _, t in list(s.fallos)[-4:]), W)))
+            cab.append(c("31", ajustar(t("det.fallaron") + " · ".join(f for _, f in list(s.fallos)[-4:]), W)))
         if len(cab) < H:
             self.scroll = 0  # no se desplaza: lo que sobre de ↓ no se guarda (el bloque de la pregunta ya tomó lo suyo)
             return cab + self.dib_grafo(it, W, H - len(cab), ahora)
@@ -3771,7 +4862,7 @@ class Panel:
         ver = max(1, alto - 1)
         self.scroll = max(0, min(self.scroll, len(texto) - ver))
         return texto[self.scroll:self.scroll + ver] + [
-            c("90", f"── líneas {self.scroll + 1}–{self.scroll + ver} de {len(texto)} · ↑↓ desplazar ──")]
+            c("90", t("det.lineas", a=self.scroll + 1, b=self.scroll + ver, n=len(texto)))]
 
     def tabs(self):
         """Pestañas del agente abierto: razonamiento solo si hay texto que leer."""
@@ -3782,36 +4873,36 @@ class Panel:
         it = next((x for x in self.items if x["sid"] == self.detalle), None)
         if not it:
             self.detalle = None
-            return [c("90", "La sesión salió de la ventana.")]
+            return [c("90", t("det.salio"))]
         s = it["s"]
         color, titulo, _, _ = self.lineas_de(it, ahora)
-        runtime = [f"sesión {dur((ahora if s.fase in ('pensando', 'herramienta') else s.mtime) - s.inicio)}" if s.inicio else ""]
+        runtime = [t("det.sesion", x=dur((ahora if s.fase in ("pensando", "herramienta") else s.mtime) - s.inicio)) if s.inicio else ""]
         if s.fase in ("pensando", "herramienta") and s.t_turno:
-            runtime.append(f"turno {dur(ahora - s.t_turno)}")
+            runtime.append(t("tarj.turno", x=dur(ahora - s.t_turno)))
         if s.pend_info:
-            runtime.append(f"herramienta {dur(ahora - max(t for _, _, t in s.pend_info.values()))}")
-        estado = f"estado: {it['est']}" + (f"  {' '.join(it['alarmas'])}" if it["alarmas"] else "")
+            runtime.append(t("det.herramienta", x=dur(ahora - max(ts_ for _, _, ts_ in s.pend_info.values()))))
+        estado = t("det.estado", x=est_ui(it["est"])) + (f"  {' '.join(map(alarma_ui, it['alarmas']))}" if it["alarmas"] else "")
         resto_estado = ("  ·  runtime: " + " · ".join(r for r in runtime if r)
-                        + f"  ·  modo {MODO_CORTO.get(s.modo, s.modo or '?')} · {s.modelo}"
+                        + t("det.modo", x=MODO_CORTO.get(s.modo, s.modo or "?")) + f" · {s.modelo}"
                         + (f"·{s.effort}" if s.effort else "") + f" · ctx {s.frac_ctx:.0%}{self.consejo_ctx(it)}")
         lugar = [repo_de(s.cwd) if s.cwd else "?"] + ([s.rama] if s.rama and s.rama != "HEAD" else [])
-        lugar += ([it["cuenta"]] if self.varias() else []) + [it["sid"][:8], f"archivos {len(s.archivos)}", f"fallos {s.n_fallos}"]
+        lugar += ([it["cuenta"]] if self.varias() else []) + [it["sid"][:8], t("det.archivos", n=len(s.archivos)), t("det.fallos", n=s.n_fallos)]
         if s.prs:
             lugar.append("PR " + " ".join(f"#{n}" for n in s.prs))
         if s.n_esperas:
-            lugar.append(f"esperándote {dur(s.espera_humana)} · {s.n_esperas} {'vez' if s.n_esperas == 1 else 'veces'}")
+            lugar.append(t("det.esperandote", x=dur(s.espera_humana), n=s.n_esperas, veces=t("det.vez" if s.n_esperas == 1 else "det.veces")))
         estado = ajustar(estado, W).rstrip()
         bloque, saltado = [], 0
         pide = self.por_responder(it)
         if pide is not None:
-            texto = envolver(pide or "(sin texto)", W)
+            texto = envolver(pide or t("det.sin_texto"), W)
             ver = max(3, H // 2 - 3)
             if len(texto) > ver:  # ↑↓ recorre primero la pregunta y después la pestaña
                 saltado = max(0, min(self.scroll, len(texto) - ver))
                 total, texto = len(texto), texto[saltado:saltado + ver]
-                texto.append(f"── líneas {saltado + 1}–{saltado + ver} de {total} · ↑↓ desplazar ──")
-            pista = "r responder" if it["worker"] and self.setup["delegador"] else "contéstala en su ventana"
-            bloque = [c("7;1;33", "Espera tu respuesta")] + [c("1;33", l) for l in texto] + [c("1;36", f"→ {pista}"), ""]
+                texto.append(t("det.lineas", a=saltado + 1, b=saltado + ver, n=total))
+            pista = t("det.pista_worker") if it["worker"] and self.setup["delegador"] else t("det.pista_ventana")
+            bloque = [c("7;1;33", t("det.espera"))] + [c("1;33", l) for l in texto] + [c("1;36", f"→ {pista}"), ""]
             self.scroll -= saltado
         cab = bloque + [c("1", ajustar(titulo, W).rstrip()),
                c(color, estado) + c("90", ajustar(resto_estado, max(0, W - ancho(estado))).rstrip()),
@@ -3819,8 +4910,8 @@ class Panel:
         tabs = self.tabs()
         self.tab = min(self.tab, len(tabs) - 1)
         pestañas, x = [], 1
-        for k, t in enumerate(tabs):
-            etiqueta = f" {k + 1} {t} "
+        for k, nombre_tab in enumerate(tabs):
+            etiqueta = f" {k + 1} {t('tab.' + nombre_tab)} "
             self.zonas.append((x, x + ancho(etiqueta) - 1, len(cab) + 3, str(k + 1)))
             pestañas.append(c("7;1", etiqueta) if k == self.tab else c("90", etiqueta))
             x += ancho(etiqueta) + 2
@@ -3838,8 +4929,8 @@ class Panel:
         else:
             cuerpo = self.desplazar(self._texto_tab(it, W, ahora), resto)
         self.scroll += saltado
-        return cab + cuerpo + ["", c("90", f"Tab/v/1-{len(tabs)} pestaña · ←→ pestaña · ↑↓ desplazar · Enter/Esc/doble click volver"
-                                 + (" · r responder · x detener" if self.setup["delegador"] else "") + " · c copiar id")]
+        return cab + cuerpo + ["", c("90", t("det.pie", n=len(tabs))
+                                 + (t("det.pie_worker") if self.setup["delegador"] else "") + t("det.pie_copiar"))]
 
     # ── vistas de grafos: mapa del enjambre, carriles, ciclo y conversación ──
     def _hijos(self):
@@ -3859,7 +4950,7 @@ class Panel:
         subs = [x for x in hijos.get(it["sid"], []) if x["tipo"].startswith("⤷")]
         l1 = f"{self.icono(it, ahora)} {it['sid'][:8]} {self.borde_derecho(it)}"
         l2 = titulo_de(it)
-        l3 = it["est"] + (f" · +{len(subs)} sub" if subs else "") + (f" · PR #{s.prs[-1]}" if s.prs else "")
+        l3 = est_ui(it["est"]) + (f" · +{len(subs)} sub" if subs else "") + (f" · PR #{s.prs[-1]}" if s.prs else "")
         letra = self.letra_de(it)
         cuenta = self.cuenta_de(it)
         sello = marca_cuenta(cuenta) if cuenta else ""
@@ -3880,7 +4971,7 @@ class Panel:
                       for x0, x1, y0, y1, i in rects if y0 >= desde and y1 < desde + alto]
         vis = out[desde:desde + alto]
         if len(out) > alto:
-            vis[-1:] = [c("90", f"── {desde + 1}–{desde + alto} de {len(out)} líneas · flechas o rueda ──")]
+            vis[-1:] = [c("90", t("det.rango", a=desde + 1, b=desde + alto, n=len(out)))]
         return vis
 
     def dib_mapa(self, its, W, H, interactivo, ahora):
@@ -3921,7 +5012,7 @@ class Panel:
 
         for fam, miembros in familias.items():
             col_fam = color_familia(fam)
-            out.append(c(col_fam, f"■ enjambre de {fam[:8]} · {len(miembros)} agentes visibles"))
+            out.append(c(col_fam, t("mapa.enjambre", f=fam[:8], n=len(miembros))))
             raiz = por_sid.get(fam)
             cx = W // 2
             if raiz and raiz["sid"] in vis:
@@ -3941,7 +5032,7 @@ class Panel:
                 g = collections.Counter(self.icono(x, ahora) for x in racimo)
                 caja_r = [c("33", "╭" + "┄" * (bw - 2) + "╮"),
                           c("33", "┆") + c("33", ajustar("◉" * min(len(racimo), bw - 4) + f" {len(racimo)}", bw - 2)) + c("33", "┆"),
-                          c("33", "┆") + ajustar(f"{len(racimo)} subagentes", bw - 2) + c("33", "┆"),
+                          c("33", "┆") + ajustar(t("mapa.subagentes", n=len(racimo)), bw - 2) + c("33", "┆"),
                           c("33", "┆") + c("90", ajustar(" ".join(f"{n}{i}" for i, n in g.items()), bw - 2)) + c("33", "┆"),
                           c("33", "╰" + "┄" * (bw - 2) + "╯")]
                 elementos.append((None, caja_r))
@@ -3974,7 +5065,7 @@ class Panel:
                 poner_cajas(fila, 0)
             out.append("")
         if solos:
-            out.append(c("90", "sin familia"))
+            out.append(c("90", t("familia.sin")))
             por_fila = max(1, (W + 2) // (bw + 2))
             for r in range(0, len(solos), por_fila):
                 fila = []
@@ -3984,7 +5075,7 @@ class Panel:
                 poner_cajas(fila, 0)
         self._cols = 1
         self.seguir_sel(self.orden)
-        return self._ventana(out, rects, H) or [c("90", "Sin agentes en la ventana.")]
+        return self._ventana(out, rects, H) or [c("90", t("mapa.sin"))]
 
     def dib_carriles(self, its, W, H, interactivo, ahora):
         """Carriles: un agente por fila en el tiempo (+/- cambia la ventana); █ trabajando, ▄ escribiendo, ─ vivo sin actividad."""
@@ -4006,11 +5097,11 @@ class Panel:
         marcas = []
         for m in range(minutos, -1, -cada):
             k = min(ancho_t - 1, col(ahora - m * 60))
-            etiqueta = "ahora" if m == 0 else time.strftime("%H:%M", time.localtime(ahora - m * 60))
+            etiqueta = t("car.ahora") if m == 0 else time.strftime("%H:%M", time.localtime(ahora - m * 60))
             k = max(0, min(k, ancho_t - len(etiqueta)))
             if all(e == " " for e in eje[k:k + len(etiqueta) + 1]):
                 eje[k:k + len(etiqueta)] = list(etiqueta)
-        out = [c("90", ajustar(f"ventana {nombre_zoom} · +/- zoom", etiqueta_w)) + " " + c("90", "".join(eje)),
+        out = [c("90", ajustar(t("car.ventana", x=t("car.dia") if nombre_zoom == "día" else nombre_zoom), etiqueta_w)) + " " + c("90", "".join(eje)),
                " " * etiqueta_w + " " + c("90", "".join("┬" if ch != " " and (k == 0 or eje[k - 1] == " ") else "─" for k, ch in enumerate(eje)))]
         rects = []
         colores = {"█": None, "▒": "90", "▄": "37", "─": "90", "✗": "1;31", "?": "1;33", "»": "1;35", "⇪": "1;32", "◆": "1;97", "!": "31", "∴": "34"}
@@ -4070,7 +5161,7 @@ class Panel:
             rects.append((1, W, len(out), len(out), idx))
             out.append(etiqueta + " " + carril)
         out.append("")
-        out.append(c("90", "█ herramienta  ▒ espera larga  ▄ escribe  ∴ razona  ─ vivo  » pedido  ◆ lo lanzó su orquestador  ? pregunta  ✗ falló  ⇪ PR  ✓ entregó"))
+        out.append(c("90", t("car.leyenda")))
         return self._ventana(out, rects, H)
 
     def dib_turnos(self, it, W, H, ahora):
@@ -4080,24 +5171,24 @@ class Panel:
         ultimo = s.nodos[-1] if s.nodos else None
         if fase == "pensar" and ultimo and ultimo["tipo"] in ("$", "⤷") and ultimo["fin"] and ahora - ultimo["fin"] < 3:
             fase = "observar"
-        actuar = "actuar"
+        actuar = t("ciclo.actuar")
         if s.fase == "herramienta":
             actuar += f" · {', '.join(sorted(set(s.pendientes.values()) - {None}))} {dur(ahora - s.t_tool)}"
         piezas = []
-        for n, txt in (("pensar", "pensar"), ("actuar", actuar), ("observar", "observar")):
+        for n, txt in (("pensar", t("ciclo.pensar")), ("actuar", actuar), ("observar", t("ciclo.observar"))):
             piezas += [(" → " if piezas else "  ", "90"), (f"[{txt}]" if n == fase else txt, "7;1" if n == fase else "90")]
         if fase == "esperar":
-            piezas.append((f"  ⏸ fuera del ciclo: {it['est']}", "1;35"))
+            piezas.append((t("ciclo.fuera", x=est_ui(it["est"])), "1;35"))
         ritmo = sum(1 for t in s.t_tools if ahora - t <= 600) / 10
-        piezas.append((f"  ·  {ritmo:.1f} herramientas/min  ·  ", "0"))
+        piezas.append((t("ciclo.ritmo", x=ritmo), "0"))
         piezas.append((f"LOOP ×{s.loop}: {s.loop_txt}", "1;31") if s.loop else
-                      (f"sondeo ×{s.sondeo}", "33") if s.sondeo else ("sin loop", "32"))
+                      (t("ciclo.sondeo", n=s.sondeo), "33") if s.sondeo else (t("ciclo.sin_loop"), "32"))
         linea, libre = "", W
         for txt, col in piezas:  # lo que no cabe se corta: la línea no puede envolver
             if libre > 0:
                 txt = ajustar(txt, min(libre, ancho(txt)))
                 linea, libre = linea + c(col, txt), libre - ancho(txt)
-        out = [linea, "  turnos:"]
+        out = [linea, t("ciclo.turnos")]
         # turnos: cada pedido y cuántas vueltas dio hasta terminar
         turnos, actual = [], None
         for n in s.nodos:
@@ -4108,10 +5199,10 @@ class Panel:
                 actual["tools"] += 1
                 actual["errores"] += n["error"]
                 actual["fin"] = n["fin"] or ahora
-        for t in turnos[-max(1, H - len(out)):]:
-            hora = time.strftime("%H:%M", time.localtime(t["ts"]))
-            out.append(f"  {hora} " + c("1;35", "»") + f" {t['tools']:3} vueltas · {dur(t['fin'] - t['ts']):>6}"
-                       + (c("31", f" · {t['errores']} fallos") if t["errores"] else "") + "  " + c("90", ajustar(t["texto"], W - 40)))
+        for turno in turnos[-max(1, H - len(out)):]:
+            hora = time.strftime("%H:%M", time.localtime(turno["ts"]))
+            out.append(f"  {hora} " + c("1;35", "»") + t("ciclo.vueltas", n=turno["tools"], d=dur(turno["fin"] - turno["ts"]))
+                       + (c("31", t("ciclo.fallos", n=turno["errores"])) if turno["errores"] else "") + "  " + c("90", ajustar(turno["texto"], W - 40)))
         return out[:max(1, H)]
 
     def dib_conversacion(self, it, W, H, ahora):
@@ -4135,16 +5226,16 @@ class Panel:
             for n in finales:
                 k = n.get("k", -1)
                 est = estados[k] if 0 <= k < len(estados) else "resultado"
-                msgs.append((n["ts"], w_id, raiz, est, "33" if est == "pregunta" else "31" if est in ("bloqueado", "error") else "32"))
+                msgs.append((n["ts"], w_id, raiz, t("conv.resultado") if est == "resultado" else est_ui(est), "33" if est == "pregunta" else "31" if est in ("bloqueado", "error") else "32"))
         r = por_sid.get(raiz)
         if r:
             for n in r["s"].nodos:
                 if n["tipo"] == "⤷":
-                    msgs.append((n["ts"], raiz, "_sub", "lanza: " + n["texto"].split(": ", 1)[-1], "33"))
+                    msgs.append((n["ts"], raiz, "_sub", t("conv.lanza") + n["texto"].split(": ", 1)[-1], "33"))
                     if n["fin"]:
-                        msgs.append((n["fin"], "_sub", raiz, "✗ falló" if n["error"] else "entrega", "31" if n["error"] else "32"))
+                        msgs.append((n["fin"], "_sub", raiz, t("conv.fallo") if n["error"] else t("conv.entrega"), "31" if n["error"] else "32"))
         if not msgs:
-            return [c("90", "Sin mensajes entre agentes para esta familia (ni workers de delegate ni subagentes registrados).")]
+            return [c("90", t("conv.sin"))]
         cols = [raiz] + workers + (["_sub"] if any(m[1] == "_sub" or m[2] == "_sub" for m in msgs) else [])
         maxc = max(2, (W - 4) // 22)
         if len(cols) > maxc:  # quedarse con los workers más recientes
@@ -4152,7 +5243,7 @@ class Panel:
             cols = [raiz] + [w for w in workers if w in recientes] + ["_sub"]
         cw = (W - 2) // len(cols)
         centro = {cid: k * cw + cw // 2 for k, cid in enumerate(cols)}
-        nombre = lambda cid: "subagentes" if cid == "_sub" else ajustar(("◆ " if cid == raiz else "") + (
+        nombre = lambda cid: t("conv.subagentes") if cid == "_sub" else ajustar(("◆ " if cid == raiz else "") + (
             titulo_de(por_sid[cid]) if cid in por_sid else cid[:8]), max(8, (W - 2) // len(cols) - 2)).rstrip()
         cab = [" "] * W
         for cid, x in centro.items():
@@ -4190,25 +5281,25 @@ class Panel:
             for n, pct, reset in d.get("limites", []):
                 if pct >= 100:
                     falta = segundos_hasta(reset, ahora)
-                    cuentas_.append(dict(ts=0, sid=None, tecla="a cuentas",
-                                         texto=f"cuenta {cuenta} agotada ({n} {pct} %){Uso.edad(d, ahora)} · vuelve {reset}"
-                                               + (f", en {dur(falta)}" if falta else "")))
+                    cuentas_.append(dict(ts=0, sid=None, tecla=t("bn.cuentas"),
+                                         texto=t("bn.agotada", c=cuenta, n=lim_ui(n), pct=pct, edad=Uso.edad(d, ahora), reset=reset)
+                                               + (t("bn.en", x=dur(falta)) if falta else "")))
         hijos = self._hijos()
         for it in self.items:
             s, nombre = it["s"], f"{it['sid'][:8]} {titulo_de(it)}"
             if it["est"] in ("te pregunta", "plan: espera OK") or it["est"].startswith("te necesita") or pide_permiso(it["est"], s.modo):
                 extra = f': "{corto(s.pregunta, 90)}"' if s.pregunta else ""
-                asuntos.append(dict(ts=s.t_tool or s.mtime, sid=it["sid"], tecla="⏎ ver",
-                                    texto=f"{nombre} · {it['est']} hace {edad(s.t_tool or s.mtime)}{extra}"))
+                asuntos.append(dict(ts=s.t_tool or s.mtime, sid=it["sid"], tecla=t("bn.ver"),
+                                    texto=t("bn.est_hace", nombre=nombre, est=est_ui(it["est"]), edad=edad(s.t_tool or s.mtime), extra=extra)))
             elif it["worker"] and it["est"] in ("pregunta", "bloqueado", "error"):
                 extra = f': "{corto(it["final"], 90)}"' if it["final"] else ""
-                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla="r responder",
-                                    texto=f"{nombre} → {it['est']} hace {edad(s.mtime)}{extra}"))
+                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla=t("bn.responder"),
+                                    texto=t("bn.flecha_hace", nombre=nombre, est=est_ui(it["est"]), edad=edad(s.mtime), extra=extra)))
             elif it["est"] == "espera tu input" and it["grupo"] == 2:
                 entregaron = [h for h in hijos.get(it["sid"], []) if h["grupo"] in (0, 3)]
-                extra = f", con {len(entregaron)} que ya entregaron" if entregaron else ""
-                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla="⏎ ver",
-                                    texto=f"{nombre} · espera tu input hace {edad(s.mtime)}{extra}"))
+                extra = t("bn.entregaron", n=len(entregaron)) if entregaron else ""
+                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla=t("bn.ver"),
+                                    texto=t("bn.input_hace", nombre=nombre, edad=edad(s.mtime), extra=extra)))
         return cuentas_ + sorted(asuntos, key=lambda e: e["ts"])
 
     def salud(self):
@@ -4218,15 +5309,15 @@ class Panel:
             s, sid8 = it["s"], it["sid"][:8]
             for a in it["alarmas"]:
                 if a.startswith("LOOP"):
-                    partes.append(f"{sid8} en loop ×{s.loop}")
+                    partes.append(t("salud.loop", sid=sid8, n=s.loop))
                 elif a == "¿colgado?":
-                    partes.append(f"{sid8} sin avanzar hace {edad(s.mtime)}")
+                    partes.append(t("salud.colgado", sid=sid8, edad=edad(s.mtime)))
                 elif a == "compactar":
-                    partes.append(f"{sid8} contexto {s.frac_ctx:.0%}")
+                    partes.append(t("salud.contexto", sid=sid8, p=f"{s.frac_ctx:.0%}"))
                 elif a == "bypass sin guard":
-                    partes.append(f"{sid8} bypass sin guard")
+                    partes.append(t("salud.sin_guard", sid=sid8))
             if s.sondeo and s.t_turno and ahora - s.t_turno > 3600:
-                partes.append(f"{sid8} sondea hace {dur(ahora - s.t_turno)}")
+                partes.append(t("salud.sondea", sid=sid8, x=dur(ahora - s.t_turno)))
         return " · ".join(partes)
 
     def saltar(self, k):
@@ -4245,15 +5336,15 @@ class Panel:
         out = []
         if entradas:
             esperas = [e["ts"] for e in entradas if e["ts"]]  # una cuenta agotada no tiene desde cuándo espera
-            out.append(c("1;33", f"TE NECESITAN ({len(entradas)})" + (f" · más antigua {edad(min(esperas))}" if esperas else "")))
+            out.append(c("1;33", t("bn.titulo", n=len(entradas)) + (t("bn.antigua", x=edad(min(esperas))) if esperas else "")))
             for k, e in enumerate(entradas[:5], 1):
                 pista = e["tecla"]
                 self.zonas.append((1, W, y_inicio + len(out), str(k)))
                 out.append(c("1;33", f" {k} ") + " " + ajustar(e["texto"], max(10, W - 7 - ancho(pista))) + "  " + c("90", pista))
             if len(entradas) > 5:
-                out.append(c("90", f"    … y {len(entradas) - 5} más (filtro f → atención)"))
+                out.append(c("90", t("bn.mas", n=len(entradas) - 5)))
         if sal:
-            out.append(c("90", ajustar("salud: " + sal, W)))
+            out.append(c("90", ajustar(t("bn.salud") + sal, W)))
         return out
 
     def dib_cuerpo(self, its, W, H, interactivo, ahora):
@@ -4289,7 +5380,7 @@ class Panel:
             try:
                 self._arbol = render(24, self.seg)[0].splitlines()
             except Exception as error:  # lee por su cuenta: un archivo raro tampoco tumba el panel
-                self._arbol = [c("31", f"árbol ilegible: {type(error).__name__} {error}")]
+                self._arbol = [c("31", t("arbol.ilegible", tipo=type(error).__name__, error=error))]
         return self._arbol[: H - 3]
 
     def plegada(self, it, ahora):
@@ -4302,7 +5393,7 @@ class Panel:
         if not n:
             return cuerpo
         self.zonas.append((1, W, self._y0 + len(cuerpo), "+"))
-        return cuerpo + [c("90", f"  … {n} terminada{'s' if n > 1 else ''} (click o + para verlas)")]
+        return cuerpo + [c("90", t("plegadas.masn" if n > 1 else "plegadas.mas1", n=n))]
 
     def hay_cambio(self, lineas):
         """Si el cuadro es el mismo que el último pintado no hay nada que repintar."""
@@ -4321,34 +5412,35 @@ class Panel:
         """El panel de Espacio: la pregunta (con opciones numeradas) o el resultado, los PR y lo que se puede hacer."""
         it = self.elegida()
         if not it:
-            return [c("1;36", "Vista rápida"), c("90", "Elige una tarjeta con las flechas.")]
+            return [c("1;36", t("rap.titulo")), c("90", t("rap.elige"))]
         s, (glifo, col) = it["s"], glifo_de(it, ahora)
         desde = self.espera_de(it)
-        cuanto = f"esperando {dur(ahora - desde)}" if desde else f"hace {edad(s.mtime)}"
-        out = [c("1;36", "Vista rápida") + c("90", f" · {it['tipo']} · {it['sid'][:8]}" + (f" · {it['cuenta']}" if self.varias() else "")),
+        cuanto = t("tarj.esperando", x=dur(ahora - desde)) if desde else t("tarj.hace", x=edad(s.mtime))
+        out = [c("1;36", t("rap.titulo")) + c("90", f" · {tipo_ui(it['tipo'])} · {it['sid'][:8]}" + (f" · {it['cuenta']}" if self.varias() else "")),
                c(col, glifo) + " " + c("1", ajustar(titulo_de(it), W - 2).rstrip()),
-               c("90", f"{it['est']} · {cuanto}")]
+               c("90", f"{est_ui(it['est'])} · {cuanto}")]
         cuerpo, opciones = self.pregunta_y_opciones(it)
         if cuerpo is not None:
-            out += [c("1;33", "Pregunta")] + [ajustar(l, W) for l in envolver(cuerpo, W - 2)[:max(2, H // 3)]]
+            out += [c("1;33", t("rap.pregunta"))] + [ajustar(l, W) for l in envolver(cuerpo, W - 2)[:max(2, H // 3)]]
             out += [c("1;33", f"  {n}  ") + ajustar(o, W - 5) for n, o in enumerate(opciones, 1)]
         else:
             resultado = it["final"] or s.texto_entero or s.texto
-            out += [c("1;32" if it["final"] else "1", "Resultado" if it["final"] else "Último mensaje")]
+            out += [c("1;32" if it["final"] else "1", t("rap.resultado") if it["final"] else t("rap.ultimo"))]
             out += [ajustar(l, W) for l in envolver(resultado or "—", W - 2)[:max(2, H // 3)]]
         if s.prs:
-            out += [c("1;32", "PR #{} {}".format(n, s.pr_repo.get(n, "")).rstrip()) + c("90", f" · {self.estado_de_pr(it, n) or 'sin estado'}") for n in s.prs[-3:]]
+            out += [c("1;32", "PR #{} {}".format(n, s.pr_repo.get(n, "")).rstrip()) + c("90", f" · {pr_ui(self.estado_de_pr(it, n)) or t('rap.sin_estado')}") for n in s.prs[-3:]]
         if self.resumenes.texto(it["sid"]):
             out += [c("36", "≈ " + self.resumenes.texto(it["sid"]))]
-        acciones = ([f"1-{len(opciones)} responder" if len(opciones) > 1 else "1 responder"] if opciones and it["worker"] else []) \
-            + (["r escribir", "x x detener"] if it["worker"] else []) + (["b relanzar brief"] if self.brief_de(it) else []) \
-            + ["y copiar resume"] + (["w abrir PR"] if s.prs else []) + ["↑ ↓ otra sesión", "Espacio cierra"]
+        acciones = ([t("rap.resp_n", n=len(opciones)) if len(opciones) > 1 else t("rap.resp1")] if opciones and it["worker"] else []) \
+            + ([t("rap.escribir"), t("rap.xx")] if it["worker"] else []) + ([t("rap.brief")] if self.brief_de(it) else []) \
+            + [t("rap.resume")] + ([t("rap.pr")] if s.prs else []) + [t("rap.otra"), t("rap.cierra")]
         return out[:max(3, H - 1)] + [c("90", " · ".join(acciones))]
 
     def ayuda_visible(self):
+        filas = [(t(k), t(d)) for k, d in AYUDA]
         if self.setup["delegador"]:
-            return AYUDA
-        return [("c", "copiar el id") if t == "r x c" else (t, d) for t, d in AYUDA]
+            return filas
+        return [("c", t("ay.d14b")) if k == "ay.k14" else fila for (k, _), fila in zip(AYUDA, filas)]
 
     def pantalla(self, W, H, interactivo=True):
         ahora = time.time()
@@ -4369,7 +5461,7 @@ class Panel:
             alto = max(CARD_H + 2, int(H * 0.62)) if self.dividida else H
             self.compacto = max(1, W // CARD_MIN_W) * max(0, (alto - 4) // CARD_H) < 4
         if self.ayuda:
-            cuerpo = [c("1", "Teclas")] + [c("1;36", f"  {t:15}") + ajustar(d, max(10, W - 17)).rstrip() for t, d in self.ayuda_visible()]
+            cuerpo = [c("1", t("ayuda.titulo"))] + [c("1;36", f"  {tecla:15}") + ajustar(d, max(10, W - 17)).rstrip() for tecla, d in self.ayuda_visible()]
         else:
             cuerpo = self.dib_cuerpo(its, W, H, interactivo, ahora)
         if self.salto is not None and not self.ayuda and not self.detalle and VISTAS[self.vista] in SALTABLES:
@@ -4437,7 +5529,7 @@ class Panel:
         for ch in TECLA_ESPECIAL.sub("", k):
             texto, escrito, seguir = self.prompt
             if ch == "\x1b":
-                self.prompt, self.aviso = None, "Cancelado."
+                self.prompt, self.aviso = None, t("cancelado")
             elif ch in "\r\n":
                 self.prompt, self.aviso = None, ""
                 seguir(escrito.strip())
@@ -4469,20 +5561,20 @@ class Panel:
         try:
             proc, log = lanzar_respuesta(args, sid, it["padre"])
         except OSError as error:
-            self.aviso = f"No se pudo lanzar {args[0]}: {error}"
+            self.aviso = t("a.no_lanzar", x=args[0], error=error)
             return
         self.replies[sid] = (proc, log)
-        self.aviso = f"Respuesta lanzada a {sid[:8]}; si falla lo verás aquí. Salida en {log}"
+        self.aviso = t("a.reply_lanzado", sid=sid[:8], log=log)
 
     def lanzar_ssh(self, it, remoto, tabla, que):
         """r y x sobre un worker de otra máquina: el mismo ssh de siempre con `jaiv responder|detener`, en segundo plano."""
         sid = it["sid"]
         if sid in tabla:  # el anterior sigue sin revisar: ni se pisa su proceso ni se trunca su log
-            self.aviso = f"Ya hay un {que} de {sid[:8]} en curso: espera a que termine. No se envió nada."
+            self.aviso = t("a.ya_hay", que=t("accion." + que), sid=sid[:8])
             return
         x = next((x for x in self.setup["maquinas"] if x["nombre"] == it["maquina"]), None)
         if not x:
-            self.aviso = f"La máquina {it['maquina']} ya no está en la config: no se envió nada."
+            self.aviso = t("a.maquina_ya_no", x=it["maquina"])
             return
         log = ESTADO / f"ssh-{que}-{sid}.log"
         try:
@@ -4490,9 +5582,9 @@ class Panel:
                 tabla[sid] = (subprocess.Popen(ssh_args(x["ssh"], remoto), stdin=subprocess.DEVNULL, stdout=salida,
                                                stderr=subprocess.STDOUT, start_new_session=True), log)
         except OSError as error:
-            self.aviso = f"No se pudo lanzar ssh: {error.strerror or error}"
+            self.aviso = t("a.no_ssh", x=error.strerror or error)
             return
-        self.aviso = f"Enviado a {it['maquina']} ({que} {sid[:8]}); si falla lo verás aquí. Salida en {log}"
+        self.aviso = t("a.enviado", m=it["maquina"], que=t("accion." + que), sid=sid[:8], log=log)
 
     def revisar_replies(self):
         for sid, (proc, log) in list(self.replies.items()):
@@ -4501,7 +5593,7 @@ class Panel:
                 continue
             del self.replies[sid]
             if rc:
-                self.aviso = f"El reply a {sid[:8]} falló (código {rc}): mira {log}"
+                self.aviso = t("a.reply_fallo", sid=sid[:8], rc=rc, log=log)
             self.refrescar_maquina(sid)
         for sid, (proc, log) in list(self.detenciones.items()):
             rc = proc.poll()
@@ -4512,7 +5604,7 @@ class Panel:
                 dicho = limpio(next((ln for ln in reversed(log.read_text(errors="replace").splitlines()) if ln.strip()), ""), 200)
             except OSError:
                 dicho = ""
-            self.aviso = dicho or f"ssh salió con código {rc}: mira {log}"
+            self.aviso = dicho or t("a.ssh_salio", rc=rc, log=log)
             self.refrescar_maquina(sid)
 
     def refrescar_maquina(self, sid):
@@ -4564,7 +5656,7 @@ def responder_cmd(sid, msg):
     conf = setup()
     worker = worker_de(sid)
     if not worker:
-        print(f"{sid[:8]} no es un worker de delegate de esta máquina.")
+        print(t("c.no_worker", sid=sid[:8]))
         return 1
     pidfile = ESTADO / f"reply-{sid}.pid"  # el delegate puede tardar en arrancar claude: pids_worker aún no lo ve
     try:
@@ -4575,21 +5667,21 @@ def responder_cmd(sid, msg):
     except (OSError, ValueError):
         en_vuelo = False
     if en_vuelo or pids_worker(sid):  # dos claude sobre la misma sesión se pisan el transcript
-        print(f"{sid[:8]} sigue trabajando: espera a que termine o detenlo. No se envió nada.")
+        print(t("c.trabajando", sid=sid[:8]))
         return 1
     padre, carpeta = worker
     args = args_reply(conf["responder"], sid, carpeta or str(HOME), msg)
     try:
         proc, log = lanzar_respuesta(args, sid, padre, stdin=subprocess.DEVNULL)
     except OSError as error:
-        print(f"No se pudo lanzar {args[0]}: {error}")
+        print(t("a.no_lanzar", x=args[0], error=error))
         return 1
     try:
         ESTADO.mkdir(parents=True, exist_ok=True)
         pidfile.write_text(str(proc.pid))
     except OSError:
         pass  # sin dónde anotarlo, solo queda la guarda por procesos claude
-    print(f"Respuesta lanzada a {sid[:8]}. Salida en {log}")
+    print(t("c.lanzada", sid=sid[:8], log=log))
     return 0
 
 
@@ -4597,21 +5689,21 @@ def detener_cmd(sid):
     """jaiv detener <id>: lo que hace la tecla x, sin preguntar (lo corre otro jAIv por ssh). SIGTERM a su único proceso."""
     setup()
     if not worker_de(sid):
-        print(f"{sid[:8]} no es un worker de delegate de esta máquina.")
+        print(t("c.no_worker", sid=sid[:8]))
         return 1
     pids = pids_worker(sid)
     if not pids:
-        print(f"El worker {sid[:8]} no está corriendo: no se detuvo nada.")
+        print(t("c.no_corre", sid=sid[:8]))
         return 1
     if len(pids) > 1:
-        print(f"Hay {len(pids)} procesos con la sesión {sid[:8]} (pids {', '.join(map(str, pids))}): no detengo ninguno.")
+        print(t("a.hay_pids", n=len(pids), sid=sid[:8], pids=", ".join(map(str, pids))))
         return 1
     try:
         os.kill(pids[0], signal.SIGTERM)
     except OSError as error:
-        print(f"No se pudo detener el pid {pids[0]}: {error.strerror or error}")
+        print(t("a.no_pude_detener", pid=pids[0], error=error.strerror or error))
         return 1
-    print(f"Worker {sid[:8]} detenido (SIGTERM a {pids[0]}).")
+    print(t("a.detenido", sid=sid[:8], pid=pids[0]))
     return 0
 
 
@@ -4644,7 +5736,7 @@ def pids_worker(sid):
 MOUSE_ON, MOUSE_OFF = "\033[?1000h\033[?1002h\033[?1006h", "\033[?1006l\033[?1002l\033[?1000l"
 
 
-SI = ("si", "sí")
+SI = ("si", "sí", "yes")  # confirmar una acción pide la palabra entera, nunca una letra
 
 
 PORTAPAPELES = (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])
@@ -4690,7 +5782,7 @@ def worker_ocupado(p, it):
 def abrir_rapida(p):
     it = p.elegida()
     if not it:
-        p.aviso = "Elige una tarjeta primero (flechas o click)."
+        p.aviso = t("a.elige")
         return
     p.sel_sid, p.rapida = it["sid"], True  # r, x, y y los números actúan sobre la que ves en el panel
 
@@ -4699,15 +5791,15 @@ def responder_opcion(p, n):
     """Con la vista rápida abierta, la tecla n envía la opción n de la pregunta a su worker."""
     it = p.fijada()
     if not it:
-        p.aviso = "Elige una tarjeta primero (flechas o click)."
+        p.aviso = t("a.elige")
         return
     opciones = p.pregunta_y_opciones(it)[1]
     if not 1 <= n <= len(opciones):
-        p.aviso = f"Esta sesión no tiene la opción {n}."
+        p.aviso = t("a.sin_opcion", n=n)
     elif not it["worker"]:
-        p.aviso = "Las opciones se contestan en la ventana de esa sesión: jAIv solo responde a workers de delegate."
+        p.aviso = t("a.opciones_ventana")
     elif worker_ocupado(p, it):
-        p.aviso = f"«{corto(titulo_de(it), 60)}» sigue trabajando: espera a que termine o detenlo con x. No se envió nada."
+        p.aviso = t("a.ocupado", x=corto(titulo_de(it), 60))
     else:
         p.lanzar_reply(it, opciones[n - 1])
 
@@ -4720,24 +5812,24 @@ def detener_ya(p, it):
         return
     pids = pids_worker(sid)
     if len(pids) != 1:
-        p.aviso = f"Hay {len(pids)} procesos con la sesión {sid[:8]}: no detengo ninguno." if pids else f"El worker {sid[:8]} ya no corre: no se detuvo nada."
+        p.aviso = t("a.hay_procesos", n=len(pids), sid=sid[:8]) if pids else t("a.ya_no_corre", sid=sid[:8])
         return
     try:
         os.kill(pids[0], signal.SIGTERM)
     except OSError as error:
-        p.aviso = f"No se pudo detener el pid {pids[0]}: {error.strerror or error}"
+        p.aviso = t("a.no_pude_detener", pid=pids[0], error=error.strerror or error)
     else:
-        p.aviso = f"Worker {sid[:8]} detenido (SIGTERM a {pids[0]})."
+        p.aviso = t("a.detenido", sid=sid[:8], pid=pids[0])
 
 
 def detener_doble(p):
     """x en la vista rápida: la primera pulsación arma, la segunda dentro de DOBLE_S segundos detiene."""
     it = p.fijada()
     if not it:
-        p.aviso = "Elige una tarjeta primero (flechas o click)."
+        p.aviso = t("a.elige")
         return
     if not it["worker"] or not (it["corriendo"] if "maquina" in it else pids_worker(it["sid"])):
-        p.aviso = "Detener solo funciona con workers de delegate que estén corriendo."
+        p.aviso = t("a.solo_detener")
         p.armado = None
         return
     ahora = time.time()
@@ -4746,109 +5838,108 @@ def detener_doble(p):
         detener_ya(p, it)
     else:
         p.armado = (it["sid"], ahora)
-        p.aviso = f"Pulsa x otra vez (en {DOBLE_S} s) para detener a «{corto(titulo_de(it), 60)}»."
+        p.aviso = t("a.pulsa_x", s=DOBLE_S, x=corto(titulo_de(it), 60))
 
 
 def accion(p, tecla, fd=None):
     it = p.elegida() if tecla in ("c", "y", "w") else p.fijada()
     if not it:
-        p.aviso = "Elige una tarjeta primero (flechas o click, en tarjetas, mapa, carriles, prs o el detalle)."
+        p.aviso = t("a.elige_largo")
         return
-    quien = f"«{corto(titulo_de(it), 60)}» ({it['tipo']} · {it['sid'][:8]})"
+    quien = f"«{corto(titulo_de(it), 60)}» ({tipo_ui(it['tipo'])} · {it['sid'][:8]})"
     sid = it["sid"]
     if tecla == "c":
-        p.aviso = f"Copiado: {it['sid']}" if copiar(it["sid"]) else f"Sin portapapeles, copia a mano: {it['sid']}"
+        p.aviso = t("a.copiado", x=it["sid"]) if copiar(it["sid"]) else t("a.sin_portapapeles", x=it["sid"])
     elif tecla == "y":
         if "maquina" in it or it["tipo"].startswith("⤷"):
-            p.aviso = "Retomar solo funciona con sesiones de esta máquina que no sean subagentes."
+            p.aviso = t("a.retomar")
             return
         cmd = comando_resume(p, it)
-        p.aviso = f"Copiado: {cmd}" if copiar(cmd) else f"Sin portapapeles, copia a mano: {cmd}"
+        p.aviso = t("a.copiado", x=cmd) if copiar(cmd) else t("a.sin_portapapeles", x=cmd)
     elif tecla == "w":
         s = it["s"]
         url = next((s.pr_url[n] for n in reversed(s.prs) if s.pr_url.get(n)), "")
         if not re.fullmatch(r"https://\S+", url):
-            p.aviso = "Esta sesión no ha abierto ningún PR."
+            p.aviso = t("a.sin_pr")
             return
-        p.aviso = f"Abierto: {url}" if abrir(url) else f"No pude abrir el navegador, abre a mano: {url}"
+        p.aviso = t("a.abierto", x=url) if abrir(url) else t("a.no_navegador", x=url)
     elif tecla == "b":
         brief = p.brief_de(it)
         if not brief:
-            p.aviso = "No hay brief que relanzar: solo los workers de un delegador lo tienen en su transcript."
+            p.aviso = t("a.sin_brief")
             return
-        ocupado = f"{quien} sigue trabajando: espera a que termine o detenlo con x. No se envió nada."
+        ocupado = t("a.ocupado_q", quien=quien)
         if worker_ocupado(p, it):
             p.aviso = ocupado
             return
 
         def relanzar(ok):
             if ok.lower() not in SI:
-                p.aviso = "No se envió nada."
+                p.aviso = t("a.nada_enviado")
             elif worker_ocupado(p, it):
                 p.aviso = ocupado
             else:
                 p.lanzar_reply(it, brief)
-        p.preguntar(f"¿Relanzar el último brief a {quien}? «{corto(brief, 200)}» Escribe 'si' para confirmar:", relanzar, fd)
+        p.preguntar(t("a.relanzar", quien=quien, brief=corto(brief, 200)), relanzar, fd)
     elif tecla == "r":
         if not it["worker"]:
-            p.aviso = "Responder solo funciona con workers de delegate (los otros se contestan en su propia ventana)."
+            p.aviso = t("a.solo_responder")
             return
-        ocupado = f"{quien} sigue trabajando: espera a que termine o detenlo con x. No se envió nada."
+        ocupado = t("a.ocupado_q", quien=quien)
         corre = (lambda: it["corriendo"]) if "maquina" in it else (lambda: bool(pids_worker(sid)))  # la otra máquina lo vuelve a mirar
         if sid in p.replies or corre():  # dos claude sobre la misma sesión se pisan el transcript
             p.aviso = ocupado
             return
-        pide = f"{it['est']}: {corto(it['final'], 300)}\n" if it["final"] else ""
+        pide = f"{est_ui(it['est'])}: {corto(it['final'], 300)}\n" if it["final"] else ""
 
         def confirmar(msg):
             if not msg:
-                p.aviso = "Respuesta cancelada."
+                p.aviso = t("a.cancelada")
                 return
 
             def enviar(ok):
                 if ok.lower() not in SI:
-                    p.aviso = "No se envió nada."
+                    p.aviso = t("a.nada_enviado")
                 elif corre():
                     p.aviso = ocupado
                 else:
                     p.lanzar_reply(it, msg)
-            p.preguntar(f"¿Enviar «{corto(msg, 200)}» a {quien}? Escribe 'si' para confirmar:", enviar, fd)
-        p.preguntar(f"{quien} no está corriendo: responder arranca un turno nuevo.\n{pide}"
-                    "Mensaje (Enter envía, Esc cancela):", confirmar, fd)
+            p.preguntar(t("a.enviar", msg=corto(msg, 200), quien=quien), enviar, fd)
+        p.preguntar(t("a.no_corre", quien=quien, pide=pide), confirmar, fd)
     elif tecla == "x" and "maquina" in it:
         if not (it["worker"] and it["corriendo"]):
-            p.aviso = "Detener solo funciona con workers de delegate que estén corriendo."
+            p.aviso = t("a.solo_detener")
             return
 
         def detener_remoto(ok):
             if ok.lower() not in SI:
-                p.aviso = "No se detuvo nada."
+                p.aviso = t("a.no_detuvo")
             else:
                 p.lanzar_ssh(it, ["jaiv", "detener", sid], p.detenciones, "detener")
-        p.preguntar(f"¿Detener a {quien} en {it['maquina']}? Escribe 'si' para confirmar:", detener_remoto, fd)
+        p.preguntar(t("a.detener_remoto", quien=quien, maquina=it["maquina"]), detener_remoto, fd)
     elif tecla == "x":
         pids = pids_worker(sid) if it["worker"] else []
         if not pids:
-            p.aviso = "Detener solo funciona con workers de delegate que estén corriendo."
+            p.aviso = t("a.solo_detener")
             return
         if len(pids) > 1:
-            p.aviso = f"Hay {len(pids)} procesos con la sesión {sid[:8]} (pids {', '.join(map(str, pids))}): no detengo ninguno."
+            p.aviso = t("a.hay_pids", n=len(pids), sid=sid[:8], pids=", ".join(map(str, pids)))
             return
         pid = pids[0]
 
         def detener(ok):
             if ok.lower() not in SI:
-                p.aviso = "No se detuvo nada."
+                p.aviso = t("a.no_detuvo")
             elif pids_worker(sid) != [pid]:  # la pregunta pudo estar abierta horas
-                p.aviso = f"El worker {sid[:8]} ya no corre con el pid {pid}: no se detuvo nada."
+                p.aviso = t("a.ya_no_pid", sid=sid[:8], pid=pid)
             else:
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except OSError as error:
-                    p.aviso = f"No se pudo detener el pid {pid}: {error.strerror or error}"
+                    p.aviso = t("a.no_pude_detener", pid=pid, error=error.strerror or error)
                 else:
-                    p.aviso = f"Worker {sid[:8]} detenido (SIGTERM a {pid})."
-        p.preguntar(f"¿Detener a {quien}, pid {pid}? Escribe 'si' para confirmar:", detener, fd)
+                    p.aviso = t("a.detenido", sid=sid[:8], pid=pid)
+        p.preguntar(t("a.detener_pid", quien=quien, pid=pid), detener, fd)
 
 
 MOUSE_RE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
@@ -4923,7 +6014,7 @@ def entrada(p, k, fd=None):
             p.cerrar_salto()
             return True
         if k in p.etiquetas:
-            p.salto, p.salto_sid, p.aviso = k, p.etiquetas[k], AVISO_SALTO
+            p.salto, p.salto_sid, p.aviso = k, p.etiquetas[k], t("aviso.salto")
             p.sel_sid = p.salto_sid
             p.sel = next((i for i, it in enumerate(p.orden) if it["sid"] == p.salto_sid), p.sel)
             return True
@@ -4931,7 +6022,7 @@ def entrada(p, k, fd=None):
     if k in ("q", "Q"):
         return False
     elif k == ";" and not p.detalle and VISTAS[p.vista] in SALTABLES:
-        p.salto, p.aviso = "", AVISO_SALTO
+        p.salto, p.aviso = "", t("aviso.salto")
     elif k == "?":
         p.ayuda = True
     elif k == "u":
@@ -4939,7 +6030,7 @@ def entrada(p, k, fd=None):
         if sid:
             p.abrir_agente(sid)
         else:
-            p.aviso = "Todavía no hay avisos de agentes."
+            p.aviso = t("sin_avisos_agentes")
     elif not p.detalle and VISTAS[p.vista] == "avisos" and k in ("\x1b[B", "j", "\x1b[A", "k"):
         p.sel = max(0, min(len(p.avisos) - 1, p.sel + (1 if k in ("\x1b[B", "j") else -1)))
     elif not p.detalle and VISTAS[p.vista] == "avisos" and k in ("\n", "\r"):
@@ -5014,16 +6105,16 @@ def entrada(p, k, fd=None):
     elif k == "*" and not p.detalle and VISTAS[p.vista] in NAVEGABLES:
         it = p.fijada()
         if not it:
-            p.aviso = "Elige una tarjeta primero (flechas o click)."
+            p.aviso = t("a.elige")
         else:
             suelta = it["sid"] in p.fijadas
             p.fijadas = [x for x in p.fijadas if x != it["sid"]] if suelta else p.fijadas + [it["sid"]]
-            p.aviso = f"{'Soltada' if suelta else 'Fijada arriba'}: «{corto(titulo_de(it), 60)}»"
+            p.aviso = t("fijar.soltada" if suelta else "fijar.fijada", x=corto(titulo_de(it), 60))
             p.guardar_preferencias()
     elif k == "e" and not p.detalle and VISTAS[p.vista] in NAVEGABLES:
         it = p.fijada()
         if not it:
-            p.aviso = "Elige una tarjeta primero (flechas o click)."
+            p.aviso = t("a.elige")
         else:
             def renombrar(nombre):
                 if nombre:
@@ -5032,7 +6123,7 @@ def entrada(p, k, fd=None):
                     p.nombres.pop(it["sid"], None)
                 it["alias"] = nombre
                 p.guardar_preferencias()
-            p.preguntar(f"Nombre para «{corto(titulo_de(it), 60)}» (solo en jAIv; Enter vacío restaura el original, Esc cancela):", renombrar, fd)
+            p.preguntar(t("prompt.nombre", x=corto(titulo_de(it), 60)), renombrar, fd)
     elif k == "z":
         p.compacto, p.sel, p.sel_sid, p.z_usado = not p.compacto, 0, None, True
     elif k == "s":
@@ -5058,7 +6149,7 @@ def entrada(p, k, fd=None):
     elif k == "/":
         def buscar(q):
             p.busqueda, p.sel, p.sel_sid = q, 0, None
-        p.preguntar("Buscar (título, repo, rama, id; Enter vacío limpia, Esc cancela):", buscar, fd)
+        p.preguntar(t("prompt.buscar"), buscar, fd)
     elif k == "x" and p.rapida and not p.detalle and VISTAS[p.vista] == "tarjetas":
         detener_doble(p)
     elif k in ("c", "r", "x", "y", "w", "b"):
@@ -5192,67 +6283,67 @@ def doctor(primer=False):
     conf, destino = setup(), ruta_config()
     fila = lambda nombre, valor: print(f"  {nombre:22} {valor}")
     herramienta = lambda *n: next((x for x in n if shutil.which(x)), None)
-    print("jAIv · " + ("primer arranque" if primer else "doctor"))
+    print(t("doc.titulo_primer" if primer else "doc.titulo"))
     fila(f"Python {sys.version_info[0]}.{sys.version_info[1]}", "✓")
     claude = ejecutable("claude")
-    fila("claude en el PATH", f"✓ {claude}" if claude else "✗ no está")
-    fila("config", conf["error"] or (f"✓ {destino}" if destino.exists() else "no hay: autodetección"))
+    fila(t("doc.claude"), f"✓ {claude}" if claude else t("doc.no_esta"))
+    fila(t("doc.config"), conf["error"] or (f"✓ {destino}" if destino.exists() else t("doc.config_no_hay")))
     for aviso in conf["avisos"]:
-        fila("⚠ config", aviso)
-    fila("cuentas detectadas", len(conf["cuentas"]))
+        fila("⚠ " + t("doc.config"), aviso)
+    fila(t("doc.cuentas"), len(conf["cuentas"]))
     for x in conf["cuentas"]:
         d, o = x["dir"], oauth_de(x["dir"])
         p = d / "projects"
         if not p.is_dir():
-            proy = "sin projects"
+            proy = t("doc.sin_projects")
         elif p.is_symlink():
-            proy = f"projects → {corta_home(p.resolve()) if p.resolve().is_relative_to(HOME) else p.resolve()} (compartido)"
+            proy = t("doc.projects_compartido", ruta=corta_home(p.resolve()) if p.resolve().is_relative_to(HOME) else p.resolve())
         else:
-            proy = f"projects propio ({len(list(p.glob('*/*.jsonl')))} transcripts)"
-        print(f"    {corta_home(d):20} {'✓ sesión iniciada' if o else '✗ sin sesión'} · {proy}")
+            proy = t("doc.projects_propio", n=len(list(p.glob("*/*.jsonl"))))
+        print(f"    {corta_home(d):20} {t('doc.sesion_ok') if o else t('doc.sesion_no')} · {proy}")
         uso = " ".join(x["comando"]) if x["comando"] and ejecutable(x["comando"][0]) else None
         falta = x["falta"] or (x["comando"][0] if x["comando"] else None)
-        print(f"      nombre: {x['nombre']} · " + (f"uso con: {uso}" if uso else
-              f"sin uso: no está {falta} en el PATH" if falta else "sin uso: no hay comando"))
+        print(t("doc.nombre", x=x["nombre"]) + (t("doc.uso_con", x=uso) if uso else
+              t("doc.sin_uso_falta", x=falta) if falta else t("doc.sin_uso_comando")))
         if o.get("emailAddress") and x["nombre"] != o["emailAddress"]:
-            print(f'      si quieres ver el correo como nombre: alias = "{o["emailAddress"]}"')
+            print(t("doc.alias", x=o["emailAddress"]))
         guard = next((f for f in settings_de(d) if declara_hook(f, "PreToolUse")), None)
-        print("      guard (PreToolUse): " + (f"✓ {corta_home(guard)}" if guard else "✗ ningún hook PreToolUse en sus settings"))
+        print(t("doc.guard") + (f"✓ {corta_home(guard)}" if guard else t("doc.guard_no")))
     tsv = [r / "padres.tsv" for r in registros() if (r / "padres.tsv").exists()]
     workers = len({f[2] for f in filas_registro()})
-    fila("delegador", f"✓ {', '.join(map(str, tsv))} ({workers} workers)" if tsv else "no detectado (sin r ni x)")
+    fila(t("doc.delegador"), t("doc.delegador_ok", x=", ".join(map(str, tsv)), n=workers) if tsv else t("doc.delegador_no"))
     if conf["maquinas"]:
-        fila("máquinas", len(conf["maquinas"]))
+        fila(t("doc.maquinas"), len(conf["maquinas"]))
         for x in conf["maquinas"]:
             n, motivo = probar_maquina(x)
-            print(f"    {x['nombre']:20} {x['ssh']} · " + (f"✓ {n} sesión" if n == 1 else f"✓ {n} sesiones" if n is not None else f"✗ {motivo}"))
+            print(f"    {x['nombre']:20} {x['ssh']} · " + (t("doc.maquina_sesion", n=n) if n == 1 else t("doc.maquina_sesiones", n=n) if n is not None else f"✗ {motivo}"))
     p = Panel(30)
     r = conf["resumen"]
     problema = next((a for a in conf["avisos"] if a.startswith("[resumen]")), None)
-    fila("resumen", "apagado (sin [resumen] cuenta)" if not r["cuenta"] or not r["activo"] else f"✗ {problema}" if problema
-         else f"✓ cuenta {r['cuenta']} (haiku, sin herramientas)")
+    fila(t("doc.resumen"), t("doc.resumen_apagado") if not r["cuenta"] or not r["activo"] else f"✗ {problema}" if problema
+         else t("doc.resumen_ok", x=r["cuenta"]))
     sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in p.recolectar() if "bypass sin guard" in it["alarmas"]]
     if sin_guard:
-        fila("⚠ bypass sin guard", ", ".join(sin_guard))
+        fila(t("doc.sin_guard"), ", ".join(sin_guard))
     activo = next((f for x in conf["cuentas"] for f in settings_de(x["dir"]) if declara_hook(f, "Notification", "jaiv hook")), None)
-    fila("hook de avisos", f"✓ {corta_home(activo)}" if activo else "no activado (marca «te necesita» al instante)")
+    fila(t("doc.hook"), f"✓ {corta_home(activo)}" if activo else t("doc.hook_no"))
     if not activo:
         gancho = [{"hooks": [{"type": "command", "command": "jaiv hook"}]}]
-        print("    para activarlo, agrega esto al settings.json de tu cuenta (jAIv no lo instala; `jaiv` debe estar en el PATH):")
+        print(t("doc.hook_como"))
         print("".join("      " + ln + "\n" for ln in json.dumps({"hooks": {"Notification": gancho, "Stop": gancho}}, indent=2).splitlines()), end="")
     aviso = herramienta("terminal-notifier", "osascript", "notify-send")
-    fila("avisos", f"✓ {aviso}" if aviso else "solo historial en pantalla y campana")
+    fila(t("doc.avisos"), f"✓ {aviso}" if aviso else t("doc.avisos_solo"))
     mem = "macOS" if shutil.which("vm_stat") else "Linux" if MEMINFO.exists() else None
-    fila("memoria", f"✓ {mem}" + (" · cola de mem-gate detectada" if conf["hay_cola"] else "") if mem else "no se puede medir")
-    fila("gh (estado de PR)", f"✓ {ejecutable(GH)}" if ejecutable(GH) else "no está: los PR salen sin estado")
+    fila(t("doc.memoria"), f"✓ {mem}" + (t("doc.memoria_cola") if conf["hay_cola"] else "") if mem else t("doc.memoria_no"))
+    fila(t("doc.gh"), f"✓ {ejecutable(GH)}" if ejecutable(GH) else t("doc.gh_no"))
     porta = herramienta(*(cmd[0] for cmd in PORTAPAPELES))
-    fila("portapapeles", f"✓ {porta}" if porta else "✗ el id se muestra en pantalla")
+    fila(t("doc.portapapeles"), f"✓ {porta}" if porta else t("doc.portapapeles_no"))
     if destino.exists() or not sys.stdin.isatty():
         return
-    if input(f"¿Guardar en {destino}? [s/n] ").strip().lower() in ("s", *SI):
+    if input(t("doc.guardar", x=destino)).strip().lower() in ("s", "y", *SI):
         destino.parent.mkdir(parents=True, exist_ok=True)
         destino.write_text(texto_config(conf))
-        print(f"Guardado en {destino}")
+        print(t("doc.guardado", x=destino))
 
 
 def primer_arranque():
@@ -5264,21 +6355,22 @@ def primer_arranque():
         ESTADO.mkdir(parents=True, exist_ok=True)
         marca.touch()
         doctor(primer=True)
-        input("Enter para abrir el panel… ")
+        input(t("doc.enter"))
     except (OSError, EOFError):
         pass
 
 
 def main(argv):
+    fijar_idioma(leer_config()[0])  # antes que la ayuda y los usos: también hablan en el idioma de la config
     if argv[:1] in (["responder"], ["detener"]):  # antes que la ayuda: el texto de una respuesta puede ser «-h»
         if argv[0] == "responder" and len(argv) >= 3:
             return responder_cmd(argv[1], " ".join(argv[2:]))
         if argv[0] == "detener" and len(argv) == 2:
             return detener_cmd(argv[1])
-        print(f"uso: jaiv {'responder <id> <texto>' if argv[0] == 'responder' else 'detener <id>'}", file=sys.stderr)
+        print(t("uso." + argv[0]), file=sys.stderr)
         return 2
     if any(a in ("-h", "--help") for a in argv):
-        print(__doc__.strip())
+        print(t("ayuda"))
         return
     if argv[:1] == ["hook"]:
         hook()
@@ -5316,7 +6408,7 @@ def main(argv):
                     avisados.add(k)
                     notificar(msg, k.rsplit(":", 1)[1] in ALERTA)  # colgado y loop, sin sonido
             sys.stdout.write("\033[H\033[2J" + time.strftime("%H:%M:%S") +
-                             f"  últimas {horas} h  (Ctrl-C sale)\n\n" + txt + "\n")
+                             t("arbol.ultimas", horas=horas) + txt + "\n")
             sys.stdout.flush()
             time.sleep(3)
     except KeyboardInterrupt:

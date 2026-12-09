@@ -18,6 +18,8 @@ def cargar():
 
 
 os.environ.pop("NO_COLOR", None)  # el entorno de quien corre los tests no cambia la paleta
+os.environ["LANG"] = "es_CL.UTF-8"  # los textos esperados son los de español, sea cual sea el idioma de quien corre los tests
+os.environ.pop("LC_ALL", None), os.environ.pop("LC_MESSAGES", None)
 m = cargar()
 
 
@@ -2494,6 +2496,14 @@ class AccionesSobreWorkers(Base):
             self.tecla("x", respuestas=[respuesta])
         self.assertEqual(self.muertos, [(PID, m.signal.SIGTERM)] * 2)
 
+    def test_x_solo_acepta_la_palabra_completa_de_confirmar(self):
+        self.ps = claude_de(HIJO)
+        for respuesta in ("y", "Y", "s", "n"):
+            self.tecla("x", respuestas=[respuesta])
+        self.assertEqual(self.muertos, [])
+        self.tecla("x", respuestas=["yes"])
+        self.assertEqual(len(self.muertos), 1)
+
     def test_x_sobre_quien_no_es_worker_no_hace_nada(self):
         self.ps = claude_de(RAIZ)
         self.tecla("x", RAIZ, ["si"])
@@ -4602,6 +4612,15 @@ class DoctorYDegradaciones(Maquina):
         txt, _, _ = self.main(["doctor"])
         self.assertRegex(txt, r"gh \(estado de PR\) +✓ \S+/gh-de-prueba")
 
+    def test_doctor_en_ingles_pregunta_y_n_y_acepta_y_o_yes(self):
+        for respuesta, guarda in (("y", True), ("yes", True), ("n", False)):
+            with self.subTest(respuesta=respuesta):
+                m.CONFIG.unlink(missing_ok=True)
+                with mock.patch.dict(os.environ, {"LANG": "en_US.UTF-8"}):
+                    _, preguntas, _ = self.main(["doctor"], tty=True, respuestas=[respuesta])
+                self.assertIn("[y/n]", preguntas[0])
+                self.assertEqual(m.CONFIG.exists(), guarda)
+
     def test_doctor_guarda_una_config_que_se_lee_igual(self):
         antes = m.setup()["cuentas"]
         self.cuenta(".claude", UUID_P, self.home / ".claude.json", emailAddress="alice@example.com")
@@ -5036,6 +5055,16 @@ class FamiliasArbol(Base):
         self.assertEqual(lineas[1], "  fallos de herramienta 25 % · 50 % de los turnos volvió con pregunta o bloqueo · "
                                     "0,5 replies por worker · 1 error de API (2 reintentos)")
         self.assertTrue(lineas[2].startswith("╭"))
+
+    def test_la_linea_de_salud_sale_en_ingles_con_punto_decimal(self):
+        m.CONFIG.write_text('idioma = "en"\n')
+        self.addCleanup(setattr, m, "IDIOMA", None)
+        llamadas = [e for k in range(4) for e in (tool(f"t{k}", "Bash", {"command": "x"}), resultado(f"t{k}", error=k == 0))]
+        lineas = self.salud(extra_orq=[{"type": "system", "subtype": "api_error"}, {"type": "system", "subtype": "api_error"},
+                                       {**con_uso("e1", hace(5)), "isApiErrorMessage": True}],
+                            calls_a=llamadas, turnos_a=["terminado", "pregunta", "bloqueado", "terminado"], replies=1)
+        self.assertEqual(lineas[1], "  tool failures 25 % · 50 % of the turns came back with a question or a block · "
+                                    "0.5 replies per worker · 1 API error (2 retries)")
 
     def test_los_reintentos_de_api_se_muestran_aunque_ningun_turno_haya_muerto(self):
         lineas = self.salud(extra_orq=[{"type": "system", "subtype": "api_error"}, {"type": "system", "subtype": "api_error"}])
@@ -6271,6 +6300,25 @@ HOME="{self.homes}/$host" ARBOL_PROJECTS="{self.homes}/$host/.claude/projects" A
         self.assertEqual(self.acciones(), [f"jaiv detener {R1}"])
         self.assertIn("detenido", p.aviso)
 
+    def test_x_remoto_no_acepta_y_y_el_aviso_nombra_la_accion_en_el_idioma_de_la_pantalla(self):
+        self.worker_en(R1, estado="corriendo")
+        proceso = self.claude_corriendo(R1)
+        self.maquinas(("srv", self.HOST))
+        m.CONFIG.write_text('idioma = "en"\n' + m.CONFIG.read_text())
+        self.addCleanup(setattr, m, "IDIOMA", None)
+        p = m.Panel(30)
+        self.addCleanup(p.maquinas.cerrar)
+        self.leer(p)
+        self.tecla(p, "x", R1, ["y"])
+        self.assertEqual((self.acciones(), proceso.poll()), ([], None))
+        self.tecla(p, "x", R1, ["yes"])
+        self.assertIn(f"(stop {R1[:8]})", p.aviso)
+        self.assertNotIn("(detener", p.aviso)  # el interno queda solo en el nombre del log
+        self.tecla(p, "x", R1, ["yes"])  # el anterior sigue sin revisar
+        self.assertIn(f"already a stop of {R1[:8]} in progress", p.aviso)
+        self.esperar_fin(p, p.detenciones)
+        self.assertEqual(self.acciones(), [f"jaiv detener {R1}"])
+
     def test_x_y_r_sobre_lo_que_no_es_un_worker_remoto_no_lanzan_nada(self):
         self.worker_en(R1)  # un worker que no corre
         self.sesion_en(R2, [user("x"), texto("listo")])
@@ -7441,6 +7489,193 @@ class TemaDeColor(Maquina):
         self.assertEqual(m.c("90", "x"), "\x1b[90mx\x1b[0m")
 
 
+class Idioma(Maquina):
+    """Textos en español e inglés: qué idioma se elige y que el otro no se cuele."""
+    ES = re.compile(r"\b(espera|sesión|sesiones|Sin|trabajando|terminados|quietos|necesitan|cuentas|detectadas|avisos|"
+                    r"memoria|portapapeles|delegador|ayuda|salir|iniciada|agentes|uso|máquinas|guardar)\b")
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, m, "IDIOMA", None)
+        self.sesion("a" * 8 + "-0000-0000-0000-000000000000",
+                    [{"type": "ai-title", "aiTitle": "Arreglar login"}, user("x"), texto("listo")], edad_s=100)
+
+    def cli(self, *args, config="", **entorno):
+        (self.home / ".config/jaiv").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config/jaiv/config.toml").write_text(config)
+        self.programa("ps")  # ni los claude de esta máquina
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "ARBOL_PROJECTS": str(self.proj.parent),
+               "ARBOL_RUNS": str(self.runs), **entorno}
+        r = subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env, timeout=60)
+        return sin_color(r.stdout + r.stderr)
+
+    def test_toda_clave_de_es_esta_en_en_y_los_placeholders_coinciden(self):
+        es, en = m.TEXTOS["es"], m.TEXTOS["en"]
+        self.assertEqual(sorted(set(es) ^ set(en)), [])
+        campos = lambda txt: sorted(re.findall(r"\{(\w+)", txt))
+        for clave in es:
+            with self.subTest(clave=clave):
+                self.assertEqual(campos(es[clave]), campos(en[clave]))
+
+    def test_t_formatea_en_el_idioma_fijado(self):
+        m.IDIOMA = "en"
+        self.assertEqual(m.t("sin_avisos"), m.TEXTOS["en"]["sin_avisos"])
+        m.IDIOMA = "es"
+        self.assertEqual(m.t("sin_avisos"), "Sin avisos desde que abriste jAIv.")
+        self.assertEqual(m.t("pr_abrio", n=7), "abrió PR #7")
+
+    def test_una_sale_en_el_idioma_elegido(self):
+        casos = [({"LANG": "en_US.UTF-8"}, "", "en"), ({"LANG": "es_CL.UTF-8"}, "", "es"), ({}, "", "es"),
+                 ({"LANG": "fr_FR.UTF-8"}, "", "en"), ({"LANG": "C.UTF-8"}, "", "en"),
+                 ({"LC_ALL": "en_US.UTF-8", "LANG": "es_CL.UTF-8"}, "", "en"),
+                 ({"LC_MESSAGES": "en_US.UTF-8", "LANG": "es_CL.UTF-8"}, "", "en"), ({"LANG": "ES_es"}, "", "es"),
+                 ({"LANG": "es_CL.UTF-8"}, 'idioma = "en"\n', "en"), ({"LANG": "en_US.UTF-8"}, 'idioma = "es"\n', "es")]
+        for entorno, config, esperado in casos:
+            with self.subTest(entorno=entorno, config=config):
+                txt = self.cli("--una", "--sin-uso", config=config, **entorno)
+                self.assertIn("Arreglar login", txt)
+                self.assertIn("agentes" if esperado == "es" else "agents", txt)
+                self.assertEqual(bool(self.ES.search(txt)), esperado == "es", txt)
+
+    def test_esc_en_un_prompt_cancela_en_el_idioma_de_la_pantalla(self):
+        for idioma, esperado in (("en", "Cancelled."), ("es", "Cancelado.")):
+            with self.subTest(idioma=idioma):
+                self.config(f'idioma = "{idioma}"\n')
+                p = m.Panel(30)
+                p.preguntar("x", lambda r: None, None)
+                p.teclear("\x1b")
+                self.assertEqual(p.aviso, esperado)
+
+    def test_los_nombres_internos_que_se_muestran_se_traducen(self):
+        m.IDIOMA = "en"
+        estados_pr = {"fallando": "failing", "esperando CI": "waiting for CI", "borrador": "draft", "cambios pedidos": "changes requested",
+                      "aprobado": "approved", "listo para revisar": "ready for review", "mergeado": "merged", "cerrado": "closed"}
+        self.assertEqual({k: m.pr_ui(k) for k in estados_pr}, estados_pr)
+        self.assertEqual((m.lim_ui("semana"), m.lim_ui("5h"), m.lim_ui("opus")), ("week", "5h", "opus"))
+        self.assertEqual((m.tipo_ui("escritorio"), m.tipo_ui("headless"), m.tipo_ui("worker implementar")), ("desktop", "headless", "worker implementar"))
+        self.assertEqual([m.nom(n) for n in ("tarjetas", "más largas", "atención", "cuenta work")],
+                         ["cards", "longest", "attention", "account work"])
+
+    def test_los_avisos_de_uso_y_memoria_salen_en_ingles_con_su_severidad(self):
+        self.config('idioma = "en"\n')
+        p = NadaPasaElAncho.poblar(self)
+        p.uso.datos = {"principal": {"ts": time.time(), "extra": "", "limites": [("semana", 95, "Dec 9 11pm")]}}
+        avisos_uso = list(p.uso.eventos().values())
+        self.assertEqual(avisos_uso, ["Account principal: week at 95% (resets Dec 9 11pm)"])
+        p.memoria.datos = {**p.memoria.datos, "presion": 4}
+        critica = p.memoria.eventos()["mem:critica"]
+        self.assertTrue(critica.startswith("Memory: critical pressure, "), critica)
+        for msg in (*avisos_uso, critica):
+            self.assertEqual(m.severidad(msg, False), 1, msg)
+
+    def test_se_busca_por_estado_en_el_idioma_de_la_pantalla_y_tambien_en_español(self):
+        self.config('idioma = "en"\n')
+        p = NadaPasaElAncho.poblar(self)
+        for consulta in ("s:blocked", "s:bloqueado"):
+            with self.subTest(consulta=consulta):
+                p.busqueda = consulta
+                self.assertEqual([it["sid"] for it in p.visibles()], [HIJO])
+
+    def test_ninguna_vista_ni_pestana_ni_la_ayuda_deja_texto_en_español_con_idioma_en(self):
+        palabras = ("espera|esperan|esperando|pregunta|trabajando|necesit|hace|sesión|fallos|herramienta|estado|carriles|mapa|tarjetas|"
+                    "turno|vueltas|agotada|reinicia|cuentas|atención|quietos|terminad|orquest|enjambre|familia|ventana|archivos|"
+                    "desplazar|volver|responder|detener|copiar|avisos|salud|antigua|máquina|sin|todavía|elige|teclas|vista rápida|semana|escritorio|borrador|aprobado|mergeado|cerrado|fallando|cancelado|lleva|descripción|comando|pedido|caracteres|última|último|firma|enviar|buscar")
+        es = re.compile(rf"\b({palabras})\b", re.I)
+        self.config('idioma = "en"\n')
+        self.sesion("d" * 8 + "-0000-0000-0000-000000000000", [user("x", entry="claude-desktop"), texto("ok", entry="claude-desktop")])
+        p = NadaPasaElAncho.poblar(self)
+        p.uso.datos["principal"]["limites"] = [("semana", 100, "Dec 9 11pm"), ("5h", 40, "")]
+        vistos = []
+        for vista in m.VISTAS:
+            p.vista, p.detalle, p.ayuda = m.VISTAS.index(vista), None, False
+            for agrupar, rapida in ((False, False), (True, False), (False, True)):
+                p.agrupar, p.rapida = agrupar, rapida
+                vistos.append((f"{vista} agrupar={agrupar} rapida={rapida}", "\n".join(sin_color(l) for l in p.pantalla(170, 60))))
+        p.agrupar, p.rapida, p.agrupar_por = False, False, "estado"
+        vistos.append(("grupos por estado", "\n".join(sin_color(l) for l in p.pantalla(170, 60))))
+        p.ayuda = True
+        vistos.append(("ayuda", "\n".join(sin_color(l) for l in p.pantalla(170, 60))))
+        p.ayuda = False
+        for sid in (RAIZ, HIJO):
+            p.detalle = sid
+            for k, nombre in enumerate(p.tabs()):
+                p.tab = k
+                vistos.append((f"detalle {sid[:4]} {nombre}", "\n".join(sin_color(l) for l in p.pantalla(170, 60))))
+        self.assertIn("cards · all · sort state · 3/3 agents", vistos[0][1])  # que de verdad se dibujó en inglés
+        p.detalle = None
+        p.preguntar("x", lambda r: None, None)
+        p.teclear("\x1b")
+        vistos.append(("Esc en un prompt", "\n".join(sin_color(l) for l in p.pantalla(170, 60))))
+        for donde, txt in vistos:
+            with self.subTest(donde=donde):
+                self.assertEqual(sorted(set(x.lower() for x in es.findall(txt))), [], txt)
+
+    def test_doctor_sale_en_el_idioma_elegido_y_avisa_de_un_idioma_invalido(self):
+        en = self.cli("doctor", LANG="en_US.UTF-8")
+        self.assertIn("accounts detected", en)
+        self.assertIsNone(self.ES.search(en), en)
+        self.assertIn("cuentas detectadas", self.cli("doctor", LANG="es_CL.UTF-8"))
+        self.assertIn("cuentas detectadas", self.cli("doctor"))
+        self.assertIn("cuentas detectadas", self.cli("doctor", config='idioma = "es"\n', LANG="en_US.UTF-8"))
+        malo = self.cli("doctor", config='idioma = "fr"\n', LANG="en_US.UTF-8")
+        self.assertIn("accounts detected", malo)  # usa LANG
+        self.assertIn("not valid", malo)
+        malo_es = self.cli("doctor", config='idioma = "fr"\n', LANG="es_CL.UTF-8")
+        self.assertIn("cuentas detectadas", malo_es)
+        self.assertIn("no es válido", malo_es)
+
+    def test_la_ayuda_y_el_uso_de_los_subcomandos_salen_en_el_idioma_elegido(self):
+        en, es = self.cli("--help", LANG="en_US.UTF-8"), self.cli("--help", LANG="es_CL.UTF-8")
+        self.assertIn("live panel", en)
+        self.assertNotIn("panel en vivo", en)
+        self.assertIn("panel en vivo", es)
+        self.assertIn("live panel", self.cli("--help", config='idioma = "en"\n', LANG="es_CL.UTF-8"))
+        self.assertIn("panel en vivo", self.cli("--help", config='idioma = "es"\n', LANG="en_US.UTF-8"))
+        self.assertIn("usage: jaiv responder <id> <text>", self.cli("responder", "x", config='idioma = "en"\n', LANG="es_CL.UTF-8"))
+        self.assertIn("uso: jaiv detener <id>", self.cli("detener", config='idioma = "es"\n', LANG="en_US.UTF-8"))
+        self.assertIn("usage: jaiv responder <id> <text>", self.cli("responder", "x", LANG="en_US.UTF-8"))
+        self.assertIn("uso: jaiv responder <id> <texto>", self.cli("responder", "x", LANG="es_CL.UTF-8"))
+
+    def test_los_estados_se_traducen_solo_al_mostrarlos(self):
+        casos = {"espera tu input": "waiting for your input", "te pregunta": "asks you", "plan: espera OK": "plan: awaiting OK",
+                 "te necesita · permission_prompt": "needs you · permission_prompt", "pensando": "thinking",
+                 "ejecutando Read, Bash": "running Read, Bash", "ejecutando Bash (¿permiso?)": "running Bash (permission?)",
+                 "ejecutando Bash · espera larga · sondeando ×3": "running Bash · long wait · polling ×3",
+                 "ejecutando Bash · máx 5m": "running Bash · max 5m", "ejecutando herramienta": "running tool",
+                 "ejecutando herramienta (¿permiso?)": "running tool (permission?)",
+                 "espera 1 subagente": "waiting for 1 subagent", "espera 2 subagentes": "waiting for 2 subagents",
+                 "espera 3 tareas en segundo plano": "waiting for 3 background tasks",
+                 "durmiendo (/loop) · despierta en 5m": "sleeping (/loop) · wakes in 5m", "error de API, reintentando": "API error, retrying",
+                 "interrumpida (Esc)": "interrupted (Esc)", "abierta, sin turnos": "open, no turns yet",
+                 "turno sin resultado": "turn without result", "terminado": "done", "pregunta": "question", "bloqueado": "blocked"}
+        for es, en in casos.items():
+            with self.subTest(estado=es):
+                m.IDIOMA = "en"
+                self.assertEqual(m.est_ui(es), en)
+                m.IDIOMA = "es"
+                self.assertEqual(m.est_ui(es), es)
+        m.IDIOMA = "en"
+        self.assertEqual(m.est_ui("estado inventado por un worker"), "estado inventado por un worker")  # lo que no conoce, tal cual
+
+    def test_las_alarmas_y_los_motivos_de_aviso_se_traducen(self):
+        m.IDIOMA = "en"
+        self.assertEqual([m.alarma_ui(a) for a in ("LOOP×4", "compactar", "¿colgado?", "bypass sin guard")],
+                         ["LOOP×4", "compact", "stuck?", "bypass without guard"])
+        self.assertEqual([m.motivo_ui(x) for x in ("te pregunta", "loop", "compactar el contexto", "abrió PR #3", "¿permiso?")],
+                         ["asks you", "loop", "compact the context", "opened PR #3", "permission?"])
+        m.IDIOMA = "es"
+        self.assertEqual(m.motivo_ui("abrió PR #3"), "abrió PR #3")
+
+    def test_la_severidad_de_un_aviso_no_depende_del_idioma(self):
+        for idioma in ("es", "en"):
+            m.IDIOMA = idioma
+            for motivo in ("loop", "compactar el contexto", "¿colgado?", "error de API"):
+                with self.subTest(idioma=idioma, motivo=motivo):
+                    self.assertEqual(m.severidad(f"Tarea: {m.motivo_ui(motivo)}", False), 1)
+            self.assertEqual(m.severidad("Tarea: " + m.motivo_ui("te pregunta"), True), 2)
+            self.assertEqual(m.severidad("Tarea: " + m.motivo_ui("abrió PR #3"), False), 0)
+
+
 class PanelEnPty(Maquina):
     """El panel de verdad, en un pseudo-terminal y con un HOME de mentira: arranca, abre la vista rápida y sale limpio."""
 
@@ -7449,8 +7684,8 @@ class PanelEnPty(Maquina):
         (self.home / ".config/jaiv").mkdir(parents=True, exist_ok=True)
         (self.home / ".config/jaiv/config.toml").write_text("")  # con config no hay primer arranque (que pregunta)
         self.programa("ps")  # sin procesos: ni los claude de esta máquina, ni sus CLAUDE_CONFIG_DIR, entran en la prueba
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
-               "LC_ALL": "en_US.UTF-8", **entorno}
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "es_CL.UTF-8",
+               "LC_ALL": "es_CL.UTF-8", **entorno}
         pid, fd = pty.fork()
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
@@ -7506,6 +7741,14 @@ class PanelEnPty(Maquina):
         self.poblar()
         antes, _, _ = self.correr(segundos=2.0)
         self.assertLessEqual(antes.count("\x1b[H"), 4)  # 8 ticks de 0,25 s: solo se repinta lo que cambió (el reloj, cada segundo)
+
+    def test_con_lang_en_la_cabecera_y_la_ayuda_salen_en_ingles(self):
+        self.poblar()
+        antes, todo, _ = self.correr(["?"], LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+        self.assertIn("agents", antes)
+        self.assertIn("working", antes)
+        self.assertIn("move the selection", todo)
+        self.assertIsNone(re.search(r"agentes|mover la selección|trabajando", todo))
 
     def test_con_no_color_no_sale_ningun_codigo_de_color_y_el_glifo_sigue(self):
         self.poblar()

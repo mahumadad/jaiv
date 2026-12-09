@@ -2,7 +2,7 @@
 """Synthetic data for jAIv: a throwaway HOME with two accounts and made-up sessions.
 
   python3 tools/demo.py                  build it, open the panel on it, delete it on exit
-  python3 tools/demo.py --screenshots    regenerate docs/screenshots/*.svg (and *.png if Chrome is installed)
+  python3 tools/demo.py --screenshots    regenerate docs/screenshots/*.svg: English (*-en) and Spanish (and *.png if Chrome is installed)
 
 Nothing is read from your own sessions: HOME points to a temporary folder, and ps, claude and the
 memory commands are replaced by stubs, so no real process shows up.
@@ -327,19 +327,20 @@ def last_frame(output):
     return min(reversed(frames[1:] or frames), key=lambda f: f.count("\x1b[7;"))
 
 
-SCREENSHOTS = (  # name, jaiv arguments, keys, title
-    ("cards", [], [], "jaiv"),
-    ("families", [], ["g", "z"], "jaiv — familias (g), compacto (z)"),
-    ("map", [], ["m"], "jaiv — mapa (m)"),
-    ("lanes", [], ["l"], "jaiv — carriles (l)"),
-    ("prs", [], ["p"], "jaiv — PRs (p)"),
-    ("activity", [], ["t", "t", "t", "t"], "jaiv — actividad (t)"),
-    ("accounts", [], ["a"], "jaiv — cuentas (a)"),
-    ("detail-question", [], ["2"], "jaiv — detalle"),
-    ("quick-view", [], [" "], "jaiv — vista rápida (Espacio)"),
-    ("tree", ["arbol"], [], "jaiv arbol"),
-    ("doctor", ["doctor"], [], "jaiv doctor"),
+SCREENSHOTS = (  # name, jaiv arguments, keys, title in English, title in Spanish
+    ("cards", [], [], "jaiv", "jaiv"),
+    ("families", [], ["g", "z"], "jaiv — families (g), compact (z)", "jaiv — familias (g), compacto (z)"),
+    ("map", [], ["m"], "jaiv — map (m)", "jaiv — mapa (m)"),
+    ("lanes", [], ["l"], "jaiv — lanes (l)", "jaiv — carriles (l)"),
+    ("prs", [], ["p"], "jaiv — PRs (p)", "jaiv — PRs (p)"),
+    ("activity", [], ["t", "t", "t", "t"], "jaiv — activity (t)", "jaiv — actividad (t)"),
+    ("accounts", [], ["a"], "jaiv — accounts (a)", "jaiv — cuentas (a)"),
+    ("detail-question", [], ["2"], "jaiv — detail", "jaiv — detalle"),
+    ("quick-view", [], [" "], "jaiv — quick view (Space)", "jaiv — vista rápida (Espacio)"),
+    ("tree", ["arbol"], [], "jaiv arbol", "jaiv arbol"),
+    ("doctor", ["doctor"], [], "jaiv doctor", "jaiv doctor"),
 )
+LANGUAGES = (("en", "-en", "en_US.UTF-8"), ("es", "", "es_CL.UTF-8"))  # code, file suffix, locale
 
 
 def chrome():
@@ -360,10 +361,11 @@ def screenshots():
     out_dir = REPO / "docs/screenshots"
     out_dir.mkdir(parents=True, exist_ok=True)
     browser = chrome()
-    for name, args, keys, title in SCREENSHOTS:
+    for (name, args, keys, *titles), (lang, suffix, locale) in ((s, l) for s in SCREENSHOTS for l in LANGUAGES):
+        title = titles[0] if lang == "en" else titles[1]
         with tempfile.TemporaryDirectory(prefix="jaiv-demo-") as tmp:
             home = Path(tmp).resolve()
-            env = build(home)
+            env = {**build(home), "LANG": locale, "LC_ALL": locale}
             if args:
                 text = run_in_pty(env, args, rows=H)
                 rows = None  # plain output: as tall as it is
@@ -374,10 +376,10 @@ def screenshots():
             text = text.replace(str(home), "~")
             if name == "doctor":
                 text = text.replace("~/bin/", "/usr/local/bin/")
-            (out_dir / f"{name}.svg").write_text(to_svg(text, W, rows, title))
+            (out_dir / f"{name}{suffix}.svg").write_text(to_svg(text, W, rows, title))
             if browser:
-                to_png(browser, out_dir / f"{name}.svg")
-            print(f"docs/screenshots/{name}.svg")
+                to_png(browser, out_dir / f"{name}{suffix}.svg")
+            print(f"docs/screenshots/{name}{suffix}.svg")
 
 
 def main(argv):

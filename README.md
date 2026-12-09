@@ -2,9 +2,10 @@
 
 *Pronounced "hive".* A terminal viewer for [Claude Code](https://claude.com/claude-code) sessions: every agent, worker and account in one live panel.
 
-> The interface is in Spanish. This README is in English.
+> The interface is available in English and Spanish (`idioma` in the config, or your `LANG`). This README is in English; the
+> screenshots show the English interface.
 
-![Cards view: one card per agent, with a tray of things that need you](docs/screenshots/cards.png)
+![Cards view: one card per agent, with a tray of things that need you](docs/screenshots/cards-en.png)
 
 ## Why
 
@@ -23,23 +24,23 @@ a plan waiting for approval, a worker that answered `pregunta` or `bloqueado`, a
 
 **Families.** When an orchestrator launches workers or subagents, jAIv groups them: `g` draws each family as a tree.
 
-![Families as a tree, compact cards](docs/screenshots/families.png)
+![Families as a tree, compact cards](docs/screenshots/families-en.png)
 
 **Swarm map** (`m`) and **lanes** (`l`). The map shows each orchestrator over its children; lanes put every agent on a
 timeline (tools, waits, questions, failures, PRs) that you can zoom from 30 minutes to 8 hours.
 
-![Swarm map](docs/screenshots/map.png)
-![Lanes](docs/screenshots/lanes.png)
+![Swarm map](docs/screenshots/map-en.png)
+![Lanes](docs/screenshots/lanes-en.png)
 
 **Detail with the pending question.** Open any agent to see its steps, turns, conversation with its orchestrator,
 prompts and the exact command running. If it is waiting for you, the question comes first, in full.
 
-![Detail of a worker that asked a question](docs/screenshots/detail-question.png)
+![Detail of a worker that asked a question](docs/screenshots/detail-question-en.png)
 
 **Accounts** (`a`). Any number of accounts, each with a letter and a color. Plan usage per account (5-hour and weekly
 limits, with reset time), who orchestrates whom across accounts, and memory use of the Claude processes.
 
-![Accounts](docs/screenshots/accounts.png)
+![Accounts](docs/screenshots/accounts-en.png)
 
 **Orchestration metrics.** The header and each family title show tokens (input, cache and output, counted once per
 response), the share spent by the orchestrator against its workers (amber above 60 %), cost and PRs. Under a family title:
@@ -52,7 +53,7 @@ compactions (`ventanas.json`) instead of a fixed table, and cards past half of i
 **State at a glance.** Every state is a glyph, a color and a weight, always the three together, so color is never the only
 signal (and with `NO_COLOR` set the glyph still tells them apart): `?` bold yellow needs you, `!` bold red alarm, `✗` bold
 red failed, a spinner when working, `◑` waiting for subagents or background tasks, dim `○` waiting for your input, green
-`✓` finished (it turns gray after 5 minutes and folds into `… N terminadas` after 15, without moving any other card),
+`✓` finished (it turns gray after 5 minutes and folds into `… N done` (`… N terminadas` in Spanish) after 15, without moving any other card),
 `■` stopped, dim `☾` a `/loop` asleep between rounds (it does not count as waiting for you), dim `·` idle. Animation only
 where it matters: the spinner, a slow blink on cards that need you and a 1.5 s flash when a card changes state; the
 screen is repainted only when something changed. `[panel] tema = "claro"` or `"contraste"` (light background, high
@@ -64,7 +65,7 @@ send that option as the reply, `r` types a free reply and `x` pressed twice with
 to resume the session (in its folder, with its account), `w` opens its last PR and, on a worker of a registered
 launcher, `b` re-sends its original brief, the worker's first request, never a later reply (read from its transcript; the action is not offered when there is none).
 
-![Quick view under the cards](docs/screenshots/quick-view.png)
+![Quick view under the cards](docs/screenshots/quick-view-en.png)
 
 **One line per session.** With `[resumen] cuenta = "work"` (a `[[cuenta]]` name) jAIv asks that account's `claude -p
 --model haiku` for a one-line summary of each session, in the background, at most every 30 s per session and only if
@@ -86,7 +87,7 @@ hours (`jaiv arbol -w` keeps it live).
 
 | | |
 |---|---|
-| ![PRs](docs/screenshots/prs.png) | ![Tree](docs/screenshots/tree.png) |
+| ![PRs](docs/screenshots/prs-en.png) | ![Tree](docs/screenshots/tree-en.png) |
 
 SVG versions of every screenshot are in [docs/screenshots](docs/screenshots). They are generated from synthetic data
 (see [Tests and demo](#tests-and-demo)), never from real sessions.
@@ -130,6 +131,8 @@ Everything is optional. Without a config file, jAIv uses `~/.claude` plus every 
 account. To choose accounts yourself, create `~/.config/jaiv/config.toml` (or let `jaiv doctor` write one):
 
 ```toml
+idioma = "en"                     # "en" or "es": the language of the whole interface (see below)
+
 [[cuenta]]                       # one block per account
 config_dir = "~/.claude"         # required: its CLAUDE_CONFIG_DIR (projects/, sessions/ and the identity live here)
 nombre = "personal"              # label shown in the UI (default: "principal" for ~/.claude, else from the folder)
@@ -166,6 +169,13 @@ activo = true
 [panel]
 tema = "oscuro"                  # oscuro (default), claro or contraste
 ```
+
+**Language.** `idioma = "es"` or `"en"` in `config.toml` wins. Without it, jAIv looks at `LC_ALL`, `LC_MESSAGES` and `LANG`
+(the first one that is set): a value starting with `es` gives Spanish, anything else gives English. With none of them set it
+is Spanish, as it always was. An invalid `idioma` is reported by `jaiv doctor` and the detection from `LANG` is used. It
+covers the panel, `--una`, `--help`, `jaiv doctor`, the alerts and the messages of every subcommand. Config keys, view
+names used as arguments and the subcommands (`responder`, `detener`, `arbol`) keep their Spanish names. Worker states
+that come from a launcher's own output are shown as it wrote them unless jAIv knows them.
 
 jAIv removes `CLAUDE_CONFIG_DIR` from the environment before it runs `comando`, so for any account other than
 `~/.claude` that command must set it itself. The usual way is a one-line wrapper, here `~/.local/bin/claude-work`:
@@ -349,8 +359,9 @@ jAIv only reads local files and opens no network connection of its own. The exce
 
 ## Known limitations
 
-- The UI is in Spanish only. There is no translation layer yet.
-- Old finished cards fold into `… N terminadas` in the plain card grid (the grouped views have their own `+` / `-`);
+- The UI exists in English and Spanish only. Texts live in one table per language (`TEXTOS` in `jaiv`); a new language is
+  a new dictionary with the same keys. Screenshots of the Spanish interface are the ones without the `-en` suffix.
+- Old finished cards fold into `… N done` in the plain card grid (the grouped views have their own `+` / `-`);
   the families tree never folds. A `/loop` is recognized as asleep only when it slept with `ScheduleWakeup`.
 - Claude Code's transcript format is not a public API. jAIv follows the format of the current release, and a future
   change may break a view until jAIv is updated.
@@ -379,7 +390,7 @@ jAIv only reads local files and opens no network connection of its own. The exce
 ```sh
 python3 -m unittest discover -s tests          # hundreds of tests, about 30 seconds
 python3 tools/demo.py                          # the panel on synthetic data, in a throwaway HOME
-python3 tools/demo.py --screenshots            # regenerate docs/screenshots (SVG, and PNG if Chrome is installed)
+python3 tools/demo.py --screenshots            # regenerate docs/screenshots: English (*-en) and Spanish (SVG, and PNG if Chrome is installed)
 ```
 
 The tests build their own transcripts in temporary folders: they do not read your sessions or run `/usage`. The demo
