@@ -396,7 +396,8 @@ TEXTOS = {
         "car.ahora": 'ahora',
         "car.ventana": 'ventana {x} · +/- zoom',
         "car.dia": 'día',
-        "car.leyenda": '█ herramienta  ▒ espera larga  ▄ escribe  ∴ razona  ─ vivo  » pedido  ◆ lo lanzó su orquestador  ? pregunta  ✗ falló  ⇪ PR  ✓ entregó',
+        "car.leyenda": '█ herramienta  ▒ espera larga  ▄ escribe  ∴ razona  ─ vivo  » pedido  ◆ lo lanzó su orquestador  ? pregunta  ✗ falló  ⇪ PR  ✓ entregó  │ ahora  · noche',
+        "lat.rango": 'agentes {a}–{b} de {n}',
         "ciclo.pensar": 'pensar',
         "ciclo.actuar": 'actuar',
         "ciclo.observar": 'observar',
@@ -447,7 +448,7 @@ TEXTOS = {
         "ay.k5": 'u',
         "ay.d5": 'abrir el agente del último aviso (en avisos: flechas y Enter)',
         "ay.k6": '+ - D',
-        "ay.d6": 'carriles: zoom (30 min, 2 h, 8 h) y D la jornada; tarjetas: terminadas',
+        "ay.d6": 'carriles: zoom (30 min, 2 h, 8 h; se recuerda) y D la jornada; tarjetas: terminadas',
         "ay.k7": 'd',
         "ay.d7": 'agrupar por estado ↔ por carpeta ↔ sin agrupar (click en el título pliega)',
         "ay.k8": 'Espacio i',
@@ -931,7 +932,8 @@ TEXTOS = {
         "car.ahora": 'now',
         "car.ventana": 'window {x} · +/- zoom',
         "car.dia": 'day',
-        "car.leyenda": '█ tool  ▒ long wait  ▄ writing  ∴ reasoning  ─ alive  » request  ◆ launched by its orchestrator  ? question  ✗ failed  ⇪ PR  ✓ delivered',
+        "car.leyenda": '█ tool  ▒ long wait  ▄ writing  ∴ reasoning  ─ alive  » request  ◆ launched by its orchestrator  ? question  ✗ failed  ⇪ PR  ✓ delivered  │ now  · night',
+        "lat.rango": 'agents {a}–{b} of {n}',
         "ciclo.pensar": 'think',
         "ciclo.actuar": 'act',
         "ciclo.observar": 'observe',
@@ -982,7 +984,7 @@ TEXTOS = {
         "ay.k5": 'u',
         "ay.d5": 'open the agent of the last alert (in alerts: arrows and Enter)',
         "ay.k6": '+ - D',
-        "ay.d6": 'lanes: zoom (30 min, 2 h, 8 h) and D the whole day; cards: finished ones',
+        "ay.d6": 'lanes: zoom (30 min, 2 h, 8 h; remembered) and D the whole day; cards: finished ones',
         "ay.k7": 'd',
         "ay.d7": 'group by state ↔ by folder ↔ ungrouped (click on the title folds)',
         "ay.k8": 'Space i',
@@ -3104,6 +3106,8 @@ BOTONES_DETALLE = [("bd.volver", "\r"), ("bd.pestana", "\t"), ("bd.subir", "\x1b
                    ("bd.r", "r"), ("bd.x", "x"), ("bd.c", "c"), ("bd.q", "q")]
 ZOOMS = ((30, 5, "30 min"), (120, 15, "2 h"), (480, 60, "8 h"))  # carriles: (minutos, marca del eje cada, nombre)
 DIA = (1440, 180, "día")  # la tecla D de carriles: la jornada entera, con cada familia junta
+NOCHE = (22, 7)  # carriles: el horario nocturno (hora local, fijo) que se sombrea: desde las 22:00 hasta las 07:00
+LATERAL_MIN_W, LATERAL_W = 160, 40  # detalle: con tantas columnas, las tarjetas compactas en una columna a la derecha
 _sev = lambda *ks: "|".join(re.escape(TEXTOS[l][k]) for l in TEXTOS for k in ks)  # los avisos salen en el idioma elegido: valen los dos
 SEVERIDAD_MEDIA = re.compile(rf"(?:: (?:{_sev('motivo.loop', 'motivo.compactar', 'alarma.colgado', 'alarma.sin_guard')}|{_sev('est.api')}.*))$"
                              rf"|^(?:{_sev('sev.cuenta', 'sev.memoria')}) ")
@@ -4000,6 +4004,9 @@ class Panel:
         self.detalle, self.detalle_grafo = None, True
         self.tab, self.scroll = 0, 0  # pestaña del detalle y desplazamiento en textos largos
         self.zoom = 0  # índice en ZOOMS
+        self.lateral = []  # los agentes de la columna lateral del detalle, en el orden de la grilla
+        self._lateral0 = 0  # primera tarjeta de la columna lateral del detalle: no salta mientras el abierto se vea
+        self.zoom_guardado = None  # el de panel.json: pasa a zoom al abrir carriles (alejar el zoom ensancha la ventana de todas las vistas)
         self.salto, self.salto_sid, self.etiquetas = None, None, {}  # salto None: apagado; "": esperando letra
         self.ayuda, self.z_usado, self._aire = False, False, 2
         self.abierto, self.hubo_mouse, self.aviso_mouse_dado = time.time(), False, False
@@ -4048,6 +4055,8 @@ class Panel:
         lista = lambda v: [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
         if d.get("agrupar_por") in AGRUPADOS:
             self.agrupar_por = d["agrupar_por"]
+        if type(d.get("zoom")) is int and 0 <= d["zoom"] < len(ZOOMS):
+            self.zoom_guardado = d["zoom"]
         self.plegados, self.fijadas = set(lista(d.get("plegados"))), lista(d.get("fijadas"))
         if isinstance(d.get("nombres"), dict):
             self.nombres = {k: v for k, v in d["nombres"].items() if isinstance(k, str) and isinstance(v, str) and v}
@@ -4057,10 +4066,18 @@ class Panel:
             ESTADO.mkdir(parents=True, exist_ok=True)
             nuevo = ESTADO / f"panel.json.{os.getpid()}"
             nuevo.write_text(json.dumps({"agrupar_por": self.agrupar_por, "plegados": sorted(self.plegados),
-                                         "fijadas": self.fijadas, "nombres": self.nombres}, ensure_ascii=False))
+                                         "fijadas": self.fijadas, "nombres": self.nombres,
+                                         "zoom": self.zoom if self.zoom_guardado is None else self.zoom_guardado}, ensure_ascii=False))
             os.replace(nuevo, ESTADO / "panel.json")
         except OSError:
             self.aviso = t("pref.no_guardo")
+
+    def tomar_zoom_guardado(self):
+        """Carriles arranca con el zoom de la vez anterior; True si lo tomó (hay que releer con la ventana nueva)."""
+        if self.zoom_guardado is None:
+            return False
+        self.zoom, self.zoom_guardado = self.zoom_guardado, None
+        return True
 
     def seguidor(self, ruta, mapa):
         s = self.seg.get(ruta)
@@ -4544,7 +4561,7 @@ class Panel:
         if not (self.hubo_mouse or self.aviso_mouse_dado) and ahora - self.abierto >= AVISO_MOUSE_S:
             self.aviso, self.aviso_mouse_dado = t("aviso.mouse"), True
 
-    def card(self, it, w, i, interactivo, ahora):
+    def card(self, it, w, i, interactivo, ahora, compacta=None):
         color, titulo, lineas, icono = self.lineas_de(it, ahora)
         marca = c(color_familia(it["fam"]), "■") if it["fam"] else None
         letra = self.letra_de(it)
@@ -4552,7 +4569,7 @@ class Panel:
             marca = c("7;1;33", letra)
         parpadeo = (it["grupo"] == 0 and int(ahora / PARPADEO_S) % 2 == 0) or ahora - self.cambios.get(it["sid"], (None, 0.0))[1] < DESTELLO_S
         sel = interactivo and i == self.sel
-        if self.compacto:
+        if self.compacto if compacta is None else compacta:
             s = it["s"]
             mini = [lineas[1],
                     lineas[2],
@@ -5543,7 +5560,8 @@ class Panel:
         out = [c("90", ajustar(t("car.ventana", x=t("car.dia") if nombre_zoom == "día" else nombre_zoom), etiqueta_w)) + " " + c("90", "".join(eje)),
                " " * etiqueta_w + " " + c("90", "".join("┬" if ch != " " and (k == 0 or eje[k - 1] == " ") else "─" for k, ch in enumerate(eje)))]
         rects = []
-        colores = {"█": None, "▒": "90", "▄": "37", "─": "90", "✗": "1;31", "?": "1;33", "»": "1;35", "⇪": "1;32", "◆": "1;97", "!": "31", "∴": "34"}
+        colores = {"█": None, "▒": "90", "▄": "37", "─": "90", "✗": "1;31", "?": "1;33", "»": "1;35", "⇪": "1;32", "◆": "1;97", "!": "31", "∴": "34", "│": "36"}
+        noche = {k for k in range(ancho_t) if not NOCHE[1] <= time.localtime(t0 + (k + 0.5) * seg_col).tm_hour < NOCHE[0]}
         for idx, it in enumerate(orden):
             s = it["s"]
             cells = [" "] * ancho_t
@@ -5583,6 +5601,8 @@ class Panel:
                 if 0 <= k < ancho_t - len(num) and cells[k] == "⇪" and all(cells[j] in (" ", "─") for j in libres):
                     cells[k + 1:k + 1 + len(num)] = num
                     numeros.update(libres)
+            if cells[-1] in " ─":
+                cells[-1] = "│"  # la regla de «ahora»: el borde derecho de la ventana; el spinner y los marcadores mandan
             col_fam = color_familia(it["fam"]) if it["fam"] else GRUPO_COLOR[it["grupo"]]
             sangria = "  " * min(it["prof"], 3) + ("└ " if it["prof"] else "")
             letra = self.letra_de(it)
@@ -5595,7 +5615,7 @@ class Panel:
                         + c(col_et, it["sid"][:8]))
             if letra:
                 etiqueta = c("7;1;33", letra) + " " + etiqueta
-            carril = "".join(" " if ch == " " else c("1;32" if j in numeros else colores.get(ch) or col_fam, ch)
+            carril = "".join((c("90", "·") if j in noche else " ") if ch == " " else c("1;32" if j in numeros else colores.get(ch) or col_fam, ch)
                              for j, ch in enumerate(cells))
             rects.append((1, W, len(out), len(out), idx))
             out.append(etiqueta + " " + carril)
@@ -5772,6 +5792,8 @@ class Panel:
         """La vista actual (o el detalle), sin cabecera, bandeja ni barra."""
         vista = VISTAS[self.vista]
         if self.detalle:
+            if interactivo and W >= LATERAL_MIN_W:
+                return self.con_lateral(its, W, H - 2, ahora)
             return self.dib_detalle(W, H - 2, ahora)
         if vista == "tarjetas":
             dib = self.dib_familias if self.agrupar else self.dib_grupos if self.agrupar_por else self.dib_grilla
@@ -5803,6 +5825,45 @@ class Panel:
             except Exception as error:  # lee por su cuenta: un archivo raro tampoco tumba el panel
                 self._arbol = [c("31", t("arbol.ilegible", tipo=type(error).__name__, error=error))]
         return self._arbol[: H - 3]
+
+    def orden_de_tarjetas(self, its, ahora):
+        """El orden en que la grilla (o el agrupado) pondría estas tarjetas: la dibuja de verdad, en pequeño, y deja intacto lo que el dibujo toca."""
+        plegadas = set() if self.agrupar or self.agrupar_por else {it["sid"] for it in its if self.plegada(it, ahora) and it["sid"] != self.detalle}
+        its = [it for it in its if it["sid"] not in plegadas]
+        dib = self.dib_familias if self.agrupar else self.dib_grupos if self.agrupar_por else self.dib_grilla
+        guardado = (self.orden, self._cols, list(self.rects), self._filas, list(self.zonas), self.sel, self.sel_sid)  # el dibujo agrega a rects y zonas
+        try:
+            dib(its, LATERAL_MIN_W, CARD_H_MINI + 4, False, ahora)
+            return self.orden
+        finally:
+            self.orden, self._cols, self.rects, self._filas, self.zonas, self.sel, self.sel_sid = guardado
+
+    def con_lateral(self, its, W, H, ahora):
+        """El detalle con las tarjetas compactas en una columna a su derecha, en el orden de la grilla; click en una abre ese agente."""
+        ancho_d = W - LATERAL_W - 1
+        detalle = self.dib_detalle(ancho_d, H, ahora)
+        if not self.detalle:  # el agente salió de la ventana
+            return detalle
+        self.lateral = self.orden_de_tarjetas(its, ahora)  # propio: la vista de fondo (avisos, PRs) conserva su orden y su selección
+        abierto = next((i for i, it in enumerate(self.lateral) if it["sid"] == self.detalle), None)
+        cabe = max(1, (H - 1) // CARD_H_MINI)
+        if abierto is not None:
+            self._lateral0 = max(min(self._lateral0, abierto), abierto - cabe + 1)
+        self._lateral0 = max(0, min(self._lateral0, len(self.lateral) - cabe))
+        desde = self._lateral0
+        bloque = self.lateral[desde:desde + cabe]
+        lado = []
+        for k, it in enumerate(bloque):
+            y0 = self._y0 + k * CARD_H_MINI
+            self.rects.append((ancho_d + 2, W, y0, y0 + CARD_H_MINI - 1, desde + k))
+            lado += self.card(it, LATERAL_W, self.sel if it["sid"] == self.detalle else -1, True, ahora, compacta=True)  # resalta al abierto
+        if len(bloque) < len(self.lateral):
+            lado.append(c("90", t("lat.rango", a=desde + 1, b=desde + len(bloque), n=len(self.lateral))))
+        out = []
+        for k in range(max(len(detalle), len(lado))):
+            izq, der = detalle[k] if k < len(detalle) else "", lado[k] if k < len(lado) else ""
+            out.append(izq + " " * (ancho_d + 1 - ancho(ANSI.sub("", izq))) + der if der else izq)
+        return out
 
     def plegada(self, it, ahora):
         """Una terminada hace rato, sin fijar ni elegida, se pliega en la línea «… N terminadas» de la grilla."""
@@ -5864,6 +5925,8 @@ class Panel:
         return [("c", t("ay.d14b")) if k == "ay.k14" else fila for (k, _), fila in zip(AYUDA, filas)]
 
     def pantalla(self, W, H, interactivo=True):
+        if interactivo and VISTAS[self.vista] == "carriles" and self.tomar_zoom_guardado():
+            self.recolectar()
         ahora = time.time()
         its = self.visibles()
         self.rects, self.zonas = [], []
@@ -6403,6 +6466,12 @@ def entrada(p, k, fd=None):
             p.cerrar_salto()
         if tipo == "M" and boton == 0:
             if p.detalle:
+                lateral = p.en(x, y)  # en el detalle, las únicas tarjetas con zona son las de la columna lateral
+                if lateral is not None:
+                    p.detalle = p.sel_sid = p.lateral[lateral]["sid"]
+                    p.tab, p.scroll = 0, 0
+                    p.ultimo_click = (0.0, None)
+                    return True
                 if time.time() - p.ultimo_click[0] < 0.4:
                     p.detalle = None
                 p.ultimo_click = (time.time(), None)
@@ -6560,7 +6629,9 @@ def entrada(p, k, fd=None):
     elif k == "n":
         p.vista, p.detalle, p.scroll, p.sel, p.sel_sid = VISTAS.index("avisos"), None, 0, 0, None
     elif k in ("+", "-") and not p.detalle and VISTAS[p.vista] == "carriles":
+        p.tomar_zoom_guardado()
         p.zoom, p.dia = max(0, min(len(ZOOMS) - 1, p.zoom + (1 if k == "-" else -1))), False
+        p.guardar_preferencias()
         p.recolectar()
     elif k == "D" and not p.detalle and VISTAS[p.vista] == "carriles":
         p.dia = not p.dia

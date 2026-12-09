@@ -29,13 +29,16 @@ Health alarms (loops, stalled sessions, high context) go on a separate line.
 ![Families as a tree, compact cards](docs/screenshots/families-en.png)
 
 **Swarm map** (`m`) and **lanes** (`l`). The map shows each orchestrator over its children; lanes put every agent on a
-timeline (tools, waits, questions, failures, PRs) that you can zoom from 30 minutes to 8 hours.
+timeline (tools, waits, questions, failures, PRs) that you can zoom from 30 minutes to 8 hours (jAIv remembers the zoom).
+A vertical rule marks "now" at the right edge, and the empty part of the night (22:00–07:00, local time) is lightly shaded.
 
 ![Swarm map](docs/screenshots/map-en.png)
 ![Lanes](docs/screenshots/lanes-en.png)
 
 **Detail with the pending question.** Open any agent to see its steps, turns, conversation with its orchestrator,
-prompts and the exact command running. If it is waiting for you, the question comes first, in full.
+prompts and the exact command running. If it is waiting for you, the question comes first, in full. On a terminal of 160
+columns or more, a column of compact cards sits to the right of the detail, in the same order as the grid; click one to
+open that agent.
 
 ![Detail of a worker that asked a question](docs/screenshots/detail-question-en.png)
 
@@ -94,7 +97,7 @@ line. Off unless configured; an account that does not exist or has no command is
 **Order and groups.** `d` groups cards by state or by folder (inside a group nothing moves unless its state changes,
 and only in the state grouping that moves it to another group), `Space` folds every group but the selected one in the
 grouped views (there `i` opens the quick view; click a title also folds), `+` / `-` show all or a few finished cards, `*` pins a card on top and `e` renames it (only inside
-jAIv). These choices are saved in `~/.local/state/jaiv/panel.json`. Search takes prefixes: `a:` account, `s:` state (or
+jAIv). These choices, and the lanes zoom, are saved in `~/.local/state/jaiv/panel.json`. Search takes prefixes: `a:` account, `s:` state (or
 its group), `n:` name, `o:` origin (folder, branch, kind), e.g. `a:work s:input o:api`.
 
 **More.** PRs opened by your agents (`p`), an activity feed (`t`), a history of alerts (`n`), desktop notifications
@@ -388,7 +391,7 @@ jAIv only reads local files and opens no network connection of its own. The exce
   `--sin-uso` or `activo = false` under `[uso]`. It also runs `claude agents --json` for each account (local, see
   above); that one is not turned off by `--sin-uso`.
 - It writes only to `~/.local/state/jaiv` (last usage reading, usage history, account history, observed context windows,
-  your pins, names, groups and folded groups in `panel.json`, the one-line summaries in `resumen.json`, a first-run marker)
+  your pins, names, groups, folded groups and lanes zoom in `panel.json`, the one-line summaries in `resumen.json`, a first-run marker)
   and, if you say yes, `~/.config/jaiv/config.toml`. If you activate `jaiv hook`, that command also appends to
   `~/.local/state/jaiv/eventos.jsonl`, which grows without limit (about 100 bytes per event; delete it whenever you
   like; the panel reads only its last 64 KB).

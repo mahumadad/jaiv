@@ -1959,6 +1959,105 @@ class Carriles(Base):
         self.assertNotIn(self.fila(p, HIJO)[-1], m.SPINNER)
 
 
+    def a_las(self, hora, minuto=0):
+        """El último HH:MM local de las últimas 24 h: el reloj que se le inyecta al dibujo."""
+        y, mes, dia = time.localtime()[:3]
+        t = time.mktime((y, mes, dia, hora, minuto, 0, 0, 0, -1))
+        return t if t <= time.time() else time.mktime((y, mes, dia - 1, hora, minuto, 0, 0, 0, -1))
+
+    def carril_a(self, ahora, zoom, antes_s=300):
+        """El carril de un agente que actuó antes_s antes de `ahora`: (celdas del carril, columna de un instante)."""
+        t0 = ahora - antes_s
+        self.sesion("s1", [user("x", ts=iso(t0)), texto("ok") | {"timestamp": iso(ahora - 30)}], edad_s=time.time() - ahora + 30)
+        p = m.Panel(60 * 24 * 2)
+        p.recolectar()
+        m.entrada(p, "l")
+        p.zoom = zoom
+        carril = next(l for l in self.dibujo(p, ahora) if "s1" in l)[-135:]  # 170 de ancho menos 34 de etiqueta y un espacio
+        minutos = m.ZOOMS[zoom][0]
+        return carril, lambda t: int((t - (ahora - minutos * 60)) / (minutos * 60 / len(carril)))
+
+    def test_la_regla_de_ahora_cierra_el_carril_donde_no_hay_nada_mas(self):
+        self.sesion("agente01", [user("x", ts=hace(1500)), texto("ok") | {"timestamp": hace(1400)}], edad_s=1400)
+        self.sesion("agente02", [user("y"), tool("t1", "Bash", {"command": "ls"})])
+        ent = [user("tarea", ts=hace(900), entry="sdk-cli")]
+        for k in range(3):  # un worker con alarma de loop sigue «vivo» aunque ya no haga nada: línea de vida hasta el borde
+            ent += [en(tool(f"t{k}", "Bash", {"command": "ls"}, entry="sdk-cli"), hace(800 - k)), resultado_con(f"t{k}", ts=hace(790 - k))]
+        self.sesion(RAIZ, [user("orquesta", ts=hace(1000)), texto("ok") | {"timestamp": hace(990)}], edad_s=990)
+        self.sesion(HIJO, ent + [texto("ok", entry="sdk-cli") | {"timestamp": hace(700)}], edad_s=700)
+        (self.runs / "padres.tsv").write_text(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO}\timplementar\t/r\n")
+        p = self.panel()
+        self.assertEqual(next(x for x in p.items if x["sid"] == HIJO)["grupo"], 0)
+        self.assertEqual(len(self.fila(p, "agente01")), 170)  # sin blancos finales: la regla es la última columna
+        self.assertEqual(self.fila(p, "agente01")[-1], "│")  # terminado: nada llega al borde
+        self.assertEqual(self.fila(p, HIJO)[-1], "│")  # vivo sin actividad: la línea de vida no tapa la regla
+        self.assertIn(self.fila(p, "agente02")[-1], m.SPINNER)  # trabajando: manda el spinner
+
+    def test_el_horario_nocturno_se_sombrea_de_22_a_07_solo_donde_el_carril_esta_vacio(self):
+        ahora = self.a_las(9)
+        carril, col = self.carril_a(ahora, 2)  # 8 h: 01:00 a 09:00
+        k = col(ahora - 2 * 3600)  # las 07:00
+        self.assertEqual(set(carril[:k - 2]), {"·"})
+        self.assertNotIn("·", carril[k + 2:])
+        self.assertIn("»", carril)  # lo que hay en el carril no se tapa
+        ahora = self.a_las(23, 30)
+        carril, col = self.carril_a(ahora, 1)  # 2 h: 21:30 a 23:30
+        k = col(ahora - 90 * 60)  # las 22:00
+        self.assertNotIn("·", carril[:k - 2])
+        self.assertEqual(set(carril[k + 2:col(ahora - 300) - 2]), {"·"})
+
+    def test_de_dia_no_hay_sombreado_y_de_madrugada_cubre_todo_lo_vacio(self):
+        carril, _ = self.carril_a(self.a_las(12), 0)
+        self.assertNotIn("·", carril)
+        carril, _ = self.carril_a(self.a_las(3), 0)
+        self.assertNotIn(" ", carril)
+        self.assertLessEqual(set(carril), set("·»─▄│"))  # lo vacío, sombreado; lo demás, intacto
+        self.assertTrue({"»", "─"} <= set(carril))
+
+    def guardado(self):
+        return json.loads((m.ESTADO / "panel.json").read_text())
+
+    def abrir_carriles(self, p):
+        m.entrada(p, "l")
+        return [sin_color(l) for l in p.pantalla(170, 40)]
+
+    def test_el_zoom_se_guarda_y_un_panel_nuevo_lo_usa_al_abrir_carriles_no_antes(self):
+        self.sesion("s1", [user("x", ts=hace(3 * 3600)), texto("ok") | {"timestamp": hace(3 * 3600 - 60)}], edad_s=3 * 3600)
+        p = self.panel()
+        m.entrada(p, "-")
+        m.entrada(p, "-")
+        self.assertEqual(self.guardado()["zoom"], 2)
+        self.assertEqual([f for f in os.listdir(m.ESTADO) if f.startswith("panel")], ["panel.json"])  # escritura atómica: sin restos
+        otro = m.Panel(30)
+        otro.recolectar()
+        self.assertEqual(otro.items, [])  # las tarjetas no se ensanchan: el zoom es de carriles
+        self.assertTrue(any(l.startswith("ventana 8 h") for l in self.abrir_carriles(otro)))
+        self.assertEqual(len(otro.items), 1)
+
+    def test_un_zoom_ausente_o_roto_es_el_de_siempre(self):
+        m.ESTADO.mkdir(parents=True)
+        for contenido in (None, "{no es json", "[2]", '{"zoom": 3}', '{"zoom": 9}', '{"zoom": -1}', '{"zoom": "2"}', '{"zoom": true}', '{"zoom": 1.5}'):
+            with self.subTest(contenido):
+                (m.ESTADO / "panel.json").unlink(missing_ok=True)
+                if contenido:
+                    (m.ESTADO / "panel.json").write_text(contenido)
+                self.assertTrue(any(l.startswith("ventana 30 min") for l in self.abrir_carriles(m.Panel(30))))
+
+    def test_mas_o_menos_parten_del_zoom_guardado_aunque_no_se_haya_dibujado_carriles(self):
+        m.ESTADO.mkdir(parents=True)
+        (m.ESTADO / "panel.json").write_text('{"zoom": 2}')
+        p = m.Panel(30)
+        m.entrada(p, "l")
+        m.entrada(p, "+")
+        self.assertEqual((p.zoom, self.guardado()["zoom"]), (1, 1))
+
+    def test_guardar_otra_preferencia_no_pierde_el_zoom_que_aun_no_se_aplico(self):
+        m.ESTADO.mkdir(parents=True)
+        (m.ESTADO / "panel.json").write_text('{"zoom": 2}')
+        m.entrada(m.Panel(30), "d")  # agrupar guarda panel.json
+        self.assertEqual(self.guardado()["zoom"], 2)
+
+
 class DetalleCorto(Base):
     """M3: cabecera de 3 líneas, pestañas nuevas, sin ruido y con el segundo plano marcado."""
 
@@ -1980,6 +2079,168 @@ class DetalleCorto(Base):
         for k in range(10):
             ent += [tool(f"b{k}", "Bash", {"command": f"false {k}", "description": f"Falla {k}"}), resultado(f"b{k}", error=True)]
         return self.panel(ent + [tool("e2", "Write", {"file_path": "/r/b.py"}, ctx=300_000)])
+
+    def agentes(self, n=3):
+        """n agentes de edades distintas: el orden de la grilla no es el de creación."""
+        for k in range(n):
+            self.sesion(f"s{k}", [{"type": "ai-title", "aiTitle": f"Tarea {chr(65 + k)}"}, user(f"x{k}"), texto("ok")], edad_s=60 * (n - k))
+        p = m.Panel(30)
+        p.recolectar()
+        return p
+
+    def lateral(self, p, W=200, H=50):
+        return [sin_color(l) for l in p.pantalla(W, H)]
+
+    def tarjetas(self, lineas):
+        return [x for l in lineas for x in re.findall(r"╭. (s\d+) Tarea", l)]
+
+    def test_con_160_columnas_o_mas_el_detalle_lleva_tarjetas_compactas_a_la_derecha_y_con_menos_no(self):
+        p = self.agentes()
+        p.detalle = "s1"
+        for W, hay in ((120, False), (159, False), (160, True), (200, True)):
+            lineas = self.lateral(p, W)
+            self.assertEqual(self.tarjetas(lineas) != [], hay, W)
+            self.assertTrue(all(m.ancho(l) <= W for l in lineas), W)
+            self.assertTrue(all(l.endswith("╮") for l in lineas if "╭" in l), W)  # la columna llega entera al borde derecho
+            self.assertTrue(lineas[2].startswith("Tarea B"), W)  # el detalle sigue a la izquierda
+        self.assertEqual(sorted(self.tarjetas(self.lateral(p, 200))), ["s0", "s1", "s2"])
+
+    def test_la_columna_lateral_sigue_el_orden_de_la_grilla_en_cada_modo(self):
+        p = self.agentes(5)
+        for modo in ("", "estado", "directorio", "familias"):
+            with self.subTest(modo):
+                p.detalle, p.agrupar, p.agrupar_por = None, modo == "familias", "" if modo == "familias" else modo
+                p.pantalla(200, 60)
+                grilla = [it["sid"] for it in p.orden]
+                self.assertEqual(len(grilla), 5)
+                p.detalle = "s2"
+                self.assertEqual(self.tarjetas(self.lateral(p, 200, 60)), grilla)
+        p.detalle, p.agrupar, p.agrupar_por = None, False, ""
+        p.pantalla(200, 60)
+        self.assertNotEqual([it["sid"] for it in p.orden], sorted(it["sid"] for it in p.orden))  # no es el orden de creación
+
+    def test_la_tarjeta_del_agente_abierto_va_resaltada_y_solo_esa(self):
+        p = self.agentes()
+        p.detalle = "s1"
+        tty, m.TTY = m.TTY, True
+        try:
+            resaltadas = [sin_color(l) for l in p.pantalla(200, 50) if "\x1b[1;97m╭" in l]
+        finally:
+            m.TTY = tty
+        self.assertEqual(len(resaltadas), 1)
+        self.assertIn("s1 Tarea B", resaltadas[0])
+
+    def test_click_en_una_tarjeta_lateral_abre_ese_agente_sin_cerrar_el_detalle_y_las_teclas_siguen(self):
+        p = self.agentes()
+        p.detalle, p.tab = "s1", 2
+        lineas = self.lateral(p)
+        p.scroll = 7  # el dibujo lo acota al texto que hay: se fija después
+        y = next(k for k, l in enumerate(lineas, 1) if "s0 Tarea A" in l)
+        m.entrada(p, f"\x1b[<0;20;{y}M")  # un click en el texto del detalle no cambia de agente
+        self.assertEqual(p.detalle, "s1")
+        p.ultimo_click = (0.0, None)
+        m.entrada(p, f"\x1b[<0;190;{y}M")
+        self.assertEqual((p.detalle, p.tab, p.sel_sid, p.scroll), ("s0", 0, "s0", 0))
+        m.entrada(p, f"\x1b[<0;190;{y}M")  # dos clicks seguidos no son el doble click que cierra
+        self.assertEqual(p.detalle, "s0")
+        m.entrada(p, f"\x1b[<0;20;{y}M")  # ni el primer click en el texto, justo después de uno lateral
+        self.assertEqual(p.detalle, "s0")
+        p.pantalla(200, 50)
+        m.entrada(p, "2")
+        self.assertEqual(m.TABS[p.tab], "turnos")
+        m.entrada(p, "\x1b")
+        self.assertIsNone(p.detalle)
+
+    def test_con_mas_agentes_de_los_que_caben_el_abierto_se_ve_y_la_ventana_no_salta_al_hacer_click(self):
+        p = self.agentes(12)
+        p.pantalla(200, 30)
+        ultimo = p.orden[-1]["sid"]
+        p.detalle = ultimo
+        lineas = self.lateral(p, 200, 30)
+        visibles = self.tarjetas(lineas)
+        self.assertIn(ultimo, visibles)
+        self.assertLess(len(visibles), 12)
+        self.assertTrue(any(re.search(rf"agentes \d+–12 de 12", l) for l in lineas))
+        y = next(k for k, l in enumerate(lineas, 1) if f"{visibles[0]} Tarea" in l)
+        m.entrada(p, f"\x1b[<0;190;{y}M")
+        self.assertEqual(p.detalle, visibles[0])
+        self.assertEqual(self.tarjetas(self.lateral(p, 200, 30)), visibles)
+        p = self.agentes(12)  # abierto uno de los primeros: la columna parte de la primera tarjeta y no se mueve al elegir otra
+        p.pantalla(200, 30)
+        grilla = [it["sid"] for it in p.orden]
+        p.detalle = grilla[2]
+        lineas = self.lateral(p, 200, 30)
+        primeras = self.tarjetas(lineas)
+        self.assertEqual(primeras, grilla[:len(primeras)])
+        y = next(k for k, l in enumerate(lineas, 1) if f"{grilla[3]} Tarea" in l)
+        m.entrada(p, f"\x1b[<0;190;{y}M")
+        self.assertEqual((p.detalle, self.tarjetas(self.lateral(p, 200, 30))), (grilla[3], primeras))
+
+    def test_las_terminadas_viejas_plegadas_en_la_grilla_tampoco_van_en_la_columna_lateral(self):
+        self.sesion("s0", [{"type": "ai-title", "aiTitle": "Tarea A"}, user("x"), texto("ok")], edad_s=60)
+        self.sesion("s1", [{"type": "ai-title", "aiTitle": "Tarea B"}, user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")],
+                    edad_s=m.TERMINADA_PLIEGA_S + 300)
+        p = m.Panel(30)
+        p.recolectar()
+        p.pantalla(200, 50)
+        self.assertEqual([it["sid"] for it in p.orden], ["s0"])
+        p.detalle = "s0"
+        self.assertEqual(self.tarjetas(self.lateral(p)), ["s0"])
+
+    def test_abrir_un_aviso_y_volver_con_la_columna_lateral_deja_elegido_el_mismo_aviso(self):
+        p = self.agentes(5)
+        p.pantalla(200, 50)
+        for k, sid in enumerate(["s4", "s3", "s0", "s2", "s1"]):  # en otro orden que el de la grilla
+            p.avisos.appendleft((time.time() - k, f"aviso de {sid}", False, sid))
+        m.entrada(p, "n")
+        p.pantalla(200, 50)
+        for _ in range(3):
+            m.entrada(p, "j")
+        p.orden.reverse()  # distinto del de la columna lateral
+        elegido, orden = p.avisos[p.sel][1], list(p.orden)
+        m.entrada(p, "\r")
+        self.assertIsNotNone(p.detalle)
+        p.pantalla(200, 50)
+        m.entrada(p, "\x1b")
+        p.pantalla(200, 50)
+        self.assertEqual((p.avisos[p.sel][1], p.orden), (elegido, orden))
+
+    def test_el_agente_abierto_desde_otro_lado_sale_en_la_columna_aunque_este_plegado_en_la_grilla(self):
+        self.sesion("s0", [{"type": "ai-title", "aiTitle": "Tarea A"}, user("x"), texto("ok")], edad_s=60)
+        self.sesion("s1", [{"type": "ai-title", "aiTitle": "Tarea B"}, user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")],
+                    edad_s=m.TERMINADA_PLIEGA_S + 300)
+        p = m.Panel(30)
+        p.recolectar()
+        p.detalle, p.sel_sid = "s1", "s0"
+        self.assertEqual(sorted(self.tarjetas(self.lateral(p))), ["s0", "s1"])
+
+    def test_con_todos_los_grupos_plegados_un_click_en_el_detalle_no_despliega_ni_guarda_nada(self):
+        p = self.agentes(3)
+        p.agrupar_por = "estado"
+        p.plegados = {f"estado:{g}" for g in range(5)}
+        p.detalle = "s1"
+        self.lateral(p)
+        self.assertEqual([z for z in p.zonas if z[3].startswith("\x00g:")], [])
+        m.entrada(p, "\x1b[<0;20;3M")
+        self.assertEqual(p.plegados, {f"estado:{g}" for g in range(5)})
+        self.assertFalse((m.ESTADO / "panel.json").exists())
+
+    def test_la_columna_lateral_no_desalinea_el_detalle_con_textos_largos(self):
+        largo = "palabra larguísima " * 30
+        self.sesion("s0", [{"type": "ai-title", "aiTitle": largo}, user(largo), texto(largo, thinking=largo),
+                           tool("b1", "Bash", {"command": largo, "description": largo + "\nsegunda"}), resultado("b1", error=True),
+                           tool("q1", "AskUserQuestion", {"questions": [{"question": largo}]})])
+        self.sesion("s1", [{"type": "ai-title", "aiTitle": "Tarea B"}, user("x"), texto("ok")])
+        p = m.Panel(30)
+        p.recolectar()
+        p.detalle = "s0"
+        for W in (160, 200):
+            for k, nombre in enumerate(p.tabs()):
+                p.tab = k
+                lineas = self.lateral(p, W)
+                self.assertTrue(any("╭" in l for l in lineas), (W, nombre))
+                self.assertTrue(all(l.endswith(("╮", "│", "╯")) for l in lineas if "╭" in l or "╰" in l), (W, nombre))
+                self.assertTrue(all(m.ancho(l) == W for l in lineas if l.rstrip().endswith(("╮", "╯"))), (W, nombre))
 
     def test_cabecera_de_tres_lineas_y_pestanas(self):
         lineas = self.ver(self.completa())
@@ -8659,6 +8920,17 @@ class PanelEnPty(Maquina):
         antes, _, _ = self.correr(segundos=1.2, NO_COLOR="1")
         self.assertIsNone(re.search(r"\x1b\[[0-9;]*m", antes))
         self.assertIn("? falta tu respuesta", antes)  # sin color, lo que te pide algo se sigue distinguiendo
+
+
+    def test_el_zoom_de_carriles_sobrevive_a_otro_arranque_sin_ensanchar_las_tarjetas(self):
+        self.sesion("c" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Revisión antigua"}, user("z"), texto("hecho")], edad_s=3000)
+        _, primera, _ = self.correr(["l", "-"])
+        self.assertIn("ventana 2 h", primera)
+        antes, segunda, codigo = self.correr(["l"])
+        self.assertNotIn("Revisión antigua", antes)  # al abrir, las tarjetas siguen con la ventana de -m
+        self.assertIn("ventana 2 h", segunda)
+        self.assertIn("Revisión antigua", segunda)
+        self.assertEqual(codigo, 0)
 
 
 class Distribucion(unittest.TestCase):

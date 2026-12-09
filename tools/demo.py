@@ -335,7 +335,7 @@ SCREENSHOTS = (  # name, jaiv arguments, keys, title in English, title in Spanis
     ("prs", [], ["p"], "jaiv — PRs (p)", "jaiv — PRs (p)"),
     ("activity", [], ["t", "t", "t", "t"], "jaiv — activity (t)", "jaiv — actividad (t)"),
     ("accounts", [], ["a"], "jaiv — accounts (a)", "jaiv — cuentas (a)"),
-    ("detail-question", [], ["2"], "jaiv — detail", "jaiv — detalle"),
+    ("detail-question", [], ["1"], "jaiv — detail", "jaiv — detalle"),
     ("quick-view", [], [" "], "jaiv — quick view (Space)", "jaiv — vista rápida (Espacio)"),
     ("tree", ["arbol"], [], "jaiv arbol", "jaiv arbol"),
     ("doctor", ["doctor"], [], "jaiv doctor", "jaiv doctor"),
