@@ -48,7 +48,11 @@ open that agent.
 ![Detail of a worker that asked a question: the question comes first, in full, with two options, then the steps and tabs](docs/screenshots/detail-question-en.png)
 
 **Accounts** (`a`). Any number of accounts, each with a letter and a color. Plan usage per account (5-hour and weekly
-limits, with reset time), who orchestrates whom across accounts, and memory use of the Claude processes.
+limits, with reset time), who orchestrates whom across accounts, and memory use of the Claude processes. Under the usage
+line each account has a header: a colored glyph for its provider, its name and its plan (`✻ work · Claude Ultra`, read
+from `oauthAccount.planDisplayName` in the account's `.claude.json`; `~/.claude` uses `~/.claude.json`). It never shows an e-mail
+address or a real name, and an account without a readable plan shows no plan. Two accounts share one line when they fit;
+otherwise each gets its own. If no account has a readable plan the header is left out.
 
 ![Accounts view: a table with plan, weekly and 5-hour usage, agents by state and tokens for each account, with memory use below](docs/screenshots/accounts-en.png)
 
@@ -166,6 +170,7 @@ nombre = "personal"              # label shown in the UI (default: "principal" f
 alias = "personal"               # overrides nombre, e.g. to show your e-mail instead
 color = "azul"                   # azul, naranja, violeta, oliva, cafe or rosa (default: by order)
 comando = ["claude"]             # command that runs /usage for this account (list or string)
+proveedor = "anthropic"          # provider of the account, for its glyph in the header (default "anthropic")
 
 [[cuenta]]
 nombre = "work"
@@ -196,12 +201,20 @@ activo = true
 [panel]
 tema = "oscuro"                  # oscuro (default), claro or contraste
 
+[costo]
+mostrar = true                   # false: no dollar amount anywhere (header, cards, detail, accounts, --json, --una); tokens stay
+
 [umbrales]                       # optional: thresholds that used to be fixed (see "Thresholds" below)
 loop_min = 3
 
 [ventanas]                       # optional: context window per model, in tokens
 "opus-5-5" = 1000000
 ```
+
+**Cost.** `[costo] mostrar = false` hides every amount in dollars: the `≈$… API` piece of the header, the cost on cards and
+family titles, the accounts view, the `costo` of `--json` (it becomes `null`) and `--una`; the sort by cost is skipped by `o`.
+Tokens stay visible. The cost per hour in the header never goes below zero: when a session leaves the window or its cost
+starts over, that drop is not counted as negative spending.
 
 **Language.** `idioma = "es"` or `"en"` in `config.toml` wins. Without it, jAIv looks at `LC_ALL`, `LC_MESSAGES` and `LANG`
 (the first one that is set): a value starting with `es` gives Spanish, anything else gives English. With none of them set it
@@ -302,7 +315,7 @@ With Python older than 3.11 there is no `tomllib`: use `~/.config/jaiv/config.js
 | `m` `l` `p` `n` `a` | map · lanes · PRs · alerts · accounts and memory |
 | `t` | cycle through all views |
 | `g` `z` `s` | families · compact cards · split with an activity feed |
-| `o` `f` `/` | sort · filter · search |
+| `o` `f` `/` | sort (cards start in launch order, so a card never moves when its state changes; then state, cost, context, recent, longest) · filter · search |
 | `+` `-` `D` | in lanes: zoom (30 min, 2 h, 8 h) · `D` the whole day (24 h, each family together); in cards: all finished cards or fold the old ones |
 | `d` | group by state ↔ by folder ↔ none |
 | `Space` `i` | quick view of the selected card (`Space` folds the groups instead when cards are grouped; `i` always opens it) |

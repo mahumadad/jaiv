@@ -203,11 +203,17 @@ One block per account:
 .BR oliva ,
 .B cafe
 or
-.BR rosa )
-and
+.BR rosa ),
 .B comando
 (the command that runs
-.IR /usage ).
+.IR /usage )
+and
+.B proveedor
+(default
+.BR anthropic ;
+it picks the glyph shown before the account in its header).
+The account header (glyph, name and plan) is drawn only when
+at least one account has a readable plan.
 .TP
 .B [[maquina]]
 A remote machine, read over ssh:
@@ -261,6 +267,14 @@ is
 .B claro
 or
 .BR contraste .
+.TP
+.B [costo]
+.B mostrar
+= false hides every amount in dollars (header, cards, detail, accounts view,
+.B --json
+and
+.BR --una );
+tokens stay.
 .TP
 .B [umbrales]
 Thresholds that were fixed.

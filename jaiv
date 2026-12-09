@@ -22,8 +22,8 @@ hijo, rol, carpeta y, opcional, la carpeta de config del worker) con el estado f
 su estado en ~/.local/state/jaiv (y ahí `jaiv hook` anota eventos.jsonl) y, si dices que sí, la config. Con
 [[maquina]] corre `ssh <host> jaiv --json` en segundo plano; r y x sobre sus workers corren `jaiv responder|detener` por ssh.
 
-Cuentas: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando;
-[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria]); sin él, ~/.claude y las ~/.claude* con sesión
+Cuentas: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando, proveedor;
+[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria], [costo]); sin él, ~/.claude y las ~/.claude* con sesión
 iniciada. La de una sesión sale de su session-owner, de <config>/sessions/<pid>.json, de CLAUDE_CONFIG_DIR del proceso
 vivo, de padres.tsv o de una carpeta projects propia ("nombre?"); sin nada de eso, "?".
 Idioma: `idioma` de la config manda; si no, LC_ALL, LC_MESSAGES o LANG (es* → español, otro valor → inglés); sin ninguno, español.
@@ -59,6 +59,7 @@ SUB_TERMINADOS = 3       # subagentes terminados que se muestran por sesión
 
 TTY = sys.stdout.isatty()
 NO_COLOR = bool(os.environ.get("NO_COLOR"))  # no-color.org: con la variable puesta no sale ningún código de color
+COSTO_MOSTRAR = True  # [costo] mostrar: con false no sale ningún importe en dinero (los tokens siguen)
 TEMA = {}  # código SGR → el que lo reemplaza en el tema elegido ([panel] tema); vacío = la paleta de siempre
 def c(code, s): return f"\033[{TEMA.get(code, code)}m{s}\033[0m" if TTY and not NO_COLOR else s
 
@@ -108,6 +109,7 @@ TEXTOS = {
         "cfg.resumen_cuenta": '[resumen] cuenta debe ser texto',
         "cfg.resumen_activo": '[resumen] activo debe ser true o false',
         "cfg.tema_texto": '[panel] tema debe ser texto',
+        "cfg.costo_mostrar": '[costo] mostrar debe ser true o false',
         "cfg.resumen_sin_cuenta": '[resumen] la cuenta «{x}» no existe; no hay resúmenes',
         "cfg.resumen_sin_comando": '[resumen] la cuenta «{x}» no tiene comando (falta en el PATH); no hay resúmenes',
         "cfg.tema_inexistente": '[panel] tema «{x}» no existe (oscuro, claro o contraste); uso el de siempre',
@@ -224,6 +226,7 @@ TEXTOS = {
         "nom.atención": 'atención',
         "nom.activos": 'activos',
         "nom.cuenta_x": 'cuenta {x}',
+        "nom.lanzamiento": 'lanzamiento',
         "nom.estado": 'estado',
         "nom.costo": 'costo',
         "nom.contexto": 'contexto',
@@ -623,7 +626,7 @@ TEXTOS = {
         "accion.reply": 'reply',
     },
     "en": {
-        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n  jaiv --version                prints the version\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
+        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n  jaiv --version                prints the version\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando, proveedor;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria], [costo]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
         "uso.responder": 'usage: jaiv responder <id> <text>',
         "uso.detener": 'usage: jaiv detener <id>',
         "cfg.no_leida": 'Could not read the config {f}: {error}. Using autodetection.',
@@ -644,6 +647,7 @@ TEXTOS = {
         "cfg.resumen_cuenta": '[resumen] cuenta must be a string',
         "cfg.resumen_activo": '[resumen] activo must be true or false',
         "cfg.tema_texto": '[panel] tema must be a string',
+        "cfg.costo_mostrar": '[costo] mostrar must be true or false',
         "cfg.resumen_sin_cuenta": '[resumen] the account «{x}» does not exist; no summaries',
         "cfg.resumen_sin_comando": '[resumen] the account «{x}» has no command (missing from the PATH); no summaries',
         "cfg.tema_inexistente": '[panel] tema «{x}» does not exist (oscuro, claro or contraste); using the default',
@@ -760,6 +764,7 @@ TEXTOS = {
         "nom.atención": 'attention',
         "nom.activos": 'active',
         "nom.cuenta_x": 'account {x}',
+        "nom.lanzamiento": 'launch',
         "nom.estado": 'state',
         "nom.costo": 'cost',
         "nom.contexto": 'context',
@@ -1256,9 +1261,14 @@ def leer_config():
         return {}, ""
     try:
         d = tomllib.loads(texto_) if tomllib else json.loads(texto_)
+    except ValueError as error:
+        return {}, t("cfg.no_leida", f=f, error=error)
+    try:
         validar_config(d)
     except (ValueError, AttributeError, TypeError) as error:
-        return {}, t("cfg.no_leida", f=f, error=error)
+        # el resto se descarta, pero «no mostrar el costo» no puede volver a mostrarlo por un error en otra parte
+        apagado = isinstance(d, dict) and isinstance(d.get("costo"), dict) and d["costo"].get("mostrar") is False
+        return ({"costo": {"mostrar": False}} if apagado else {}), t("cfg.no_leida", f=f, error=error)
     return d, ""
 
 
@@ -1301,7 +1311,7 @@ def validar_config(d):
     for x in d.get("cuenta", []):
         if not texto_(x.get("config_dir")):
             raise ValueError(t("cfg.cuenta_dir"))
-        for k in ("nombre", "alias", "color"):
+        for k in ("nombre", "alias", "color", "proveedor"):
             if k in x and not texto_(x[k]):
                 raise ValueError(t("cfg.cuenta_texto", k=k))
         comando = x.get("comando")
@@ -1311,13 +1321,15 @@ def validar_config(d):
     cada, registro, responder, cola = seccion("uso").get("cada_s"), seccion("delegador").get("registro"), \
         seccion("delegador").get("responder"), seccion("memoria").get("cola")
     cuenta_r, activo_r, tema = seccion("resumen").get("cuenta"), seccion("resumen").get("activo"), seccion("panel").get("tema")
+    mostrar_costo = seccion("costo").get("mostrar")
     for ok, que in ((cada is None or isinstance(cada, (int, float)) and not isinstance(cada, bool), t("cfg.uso_cada")),
                     (registro is None or texto_(registro), t("cfg.registro")),
                     (responder is None or lista_(responder), t("cfg.responder")),
                     (cola is None or lista_(cola), t("cfg.cola")),
                     (cuenta_r is None or texto_(cuenta_r), t("cfg.resumen_cuenta")),
                     (activo_r is None or isinstance(activo_r, bool), t("cfg.resumen_activo")),
-                    (tema is None or texto_(tema), t("cfg.tema_texto"))):
+                    (tema is None or texto_(tema), t("cfg.tema_texto")),
+                    (mostrar_costo is None or isinstance(mostrar_costo, bool), t("cfg.costo_mostrar"))):
         if not ok:
             raise ValueError(que)
 
@@ -1359,7 +1371,7 @@ def fijar_idioma(conf):
 
 def setup():
     """Cuentas, carpetas y ajustes: lo que dice la config y, para lo que no diga, lo que se detecta."""
-    global _PROYECTOS, _REGISTROS, TEMA, UMBRALES, VENTANAS_CONFIG
+    global _PROYECTOS, _REGISTROS, TEMA, UMBRALES, VENTANAS_CONFIG, COSTO_MOSTRAR
     conf, error = leer_config()
     fijar_idioma(conf)  # uno inválido se avisa abajo y se usa LANG
     declaradas = conf.get("cuenta") or [{"config_dir": str(d)} for d in carpetas_detectadas()]
@@ -1386,10 +1398,12 @@ def setup():
         color = list(PALETA)[i % len(PALETA)]
         color = x.get("color") if x.get("color") in PALETA else color
         lista.append({"nombre": nombre, "dir": d, "comando": comando, "falta": falta, "color": PALETA[color],
-                      "color_nombre": color, "letra": letra, "plan": oauth_de(d).get("planDisplayName") or ""})
+                      "color_nombre": color, "letra": letra, "plan": oauth_de(d).get("planDisplayName") or "",
+                      "proveedor": x.get("proveedor") or PROVEEDOR_BASE})
     seccion = lambda k: conf.get(k) if isinstance(conf.get(k), dict) else {}
     uso, deleg, avisos, memoria, resumen, panel_ = (seccion(k) for k in ("uso", "delegador", "avisos", "memoria", "resumen", "panel"))
     tema = panel_.get("tema")
+    COSTO_MOSTRAR = seccion("costo").get("mostrar", True)
     if tema in (None, "oscuro") or tema in TEMAS:
         TEMA = TEMAS.get(tema, {})
     else:
@@ -3036,6 +3050,24 @@ def marca_cuenta(x):
     return c("7;" + x["color"], f" {x['letra']} ")
 
 
+PROVEEDOR_BASE = "anthropic"
+# glifo de texto y color de cada proveedor (no sus logos: son marcas registradas); uno desconocido lleva el genérico
+MARCAS_PROVEEDOR = {"anthropic": ("✻", "38;5;173")}
+MARCA_GENERICA = ("●", "0")
+
+
+def plan_legible(x):
+    """El planDisplayName tal cual, si es un texto imprimible; si no, "" (nada inventado, nada que mande secuencias a la terminal)."""
+    plan = x["plan"].strip() if isinstance(x["plan"], str) else ""
+    return plan if plan.isprintable() else ""
+
+
+def plan_visible(x):
+    """«Claude Ultra» para el encabezado de cuentas; "" si no hay un plan legible."""
+    plan = plan_legible(x)
+    return f"Claude {plan}" if plan and x["proveedor"] == PROVEEDOR_BASE and not plan.startswith("Claude") else plan
+
+
 def tarjeta(w, h, color, titulo, marca, lineas, seleccionada, parpadeo, derecha="", cuenta=None):
     iw = w - 4
     borde = "1;97" if seleccionada else ("7;" + color if parpadeo else color)
@@ -3089,12 +3121,14 @@ FILTROS = [
     ("activos", lambda it: it["grupo"] in (0, 1)),
 ]  # Panel.filtros() suma uno por cuenta
 ORDENES = [
+    ("lanzamiento", lambda it: (it["nace"], it["sid"])),  # el de salida: nada se reordena al cambiar de estado
     ("estado", lambda it: (it["grupo"], -it["s"].mtime)),
     ("costo", lambda it: -(it["s"].costo or 0)),
     ("contexto", lambda it: -it["s"].frac_ctx),
     ("recientes", lambda it: -it["s"].mtime),
     ("más largas", lambda it: it["s"].inicio or 9e12),
 ]
+ORDEN_ESTADO = next(i for i, (n, _) in enumerate(ORDENES) if n == "estado")
 VISTAS = ["tarjetas", "mapa", "carriles", "prs", "actividad", "cuentas", "árbol", "avisos"]
 NAVEGABLES = ("tarjetas", "mapa", "carriles", "prs")
 SALTABLES = ("tarjetas", "mapa", "carriles")  # vistas con etiquetas de salto (tecla ;)
@@ -4016,7 +4050,8 @@ class Panel:
         self.avisos = collections.deque(maxlen=100)  # (t, mensaje, con sonido, sid o None), lo más nuevo primero
         self.rects, self.orden, self._cols = [], [], 1
         self._filas = []  # posiciones de self.orden en cada fila de la vista familias, para ↑↓
-        self.hist_costo = collections.deque()  # (t, $ total) de la ventana del gasto por hora (ventana_costo_s)
+        self.nace = {}  # sid → su lugar en el orden de lanzamiento, que no cambia mientras el panel está abierto
+        self.hist_costo = collections.deque()  # (t, {sid: $}) de la ventana del gasto por hora (ventana_costo_s)
         self.setup = setup()
         self.uso, self.memoria, self.agentes = Uso(self.setup), Memoria(self.setup), Agentes()
         self.prs = EstadoPR()
@@ -4261,6 +4296,8 @@ class Panel:
                 x = padre_de[x]
         for it in items:
             it["alias"] = self.nombres.get(it["sid"], "")
+            # el lugar en la grilla se fija la primera vez que se la ve: sin hora en sus primeras entradas cuenta desde ahí y no salta después
+            it["nace"] = self.nace.setdefault(it["sid"], it["s"].nacio or ahora)
         self.items, self._arbol = items, None
         self._por_sid = {it["sid"]: it for it in items}
         self.fue_familia |= {it["fam"] for it in items if it["fam"]}
@@ -4276,7 +4313,8 @@ class Panel:
             antes = self.cambios.get(it["sid"])
             self.cambios[it["sid"]] = (clave, 0.0) if antes is None else antes if antes[0] == clave else (clave, ahora)
         self.cambios = {sid: v for sid, v in self.cambios.items() if sid in self._por_sid}
-        self.hist_costo.append((ahora, sum(it["s"].costo or 0 for it in items if not (it["extra"] or it["tipo"].startswith("⤷")))))
+        self.hist_costo.append((ahora, {it["sid"]: it["s"].costo for it in items
+                                        if it["s"].costo is not None and not (it["extra"] or it["tipo"].startswith("⤷"))}))
         while ahora - self.hist_costo[0][0] > umbral("ventana_costo_s"):  # lo que ya no entra en la ventana no se guarda
             self.hist_costo.popleft()
         for ruta in list(self.seg):  # los de la vista árbol llegan a 24 h: lo más viejo se suelta
@@ -4293,12 +4331,19 @@ class Panel:
         return FILTROS + [(f"cuenta {x['nombre']}", lambda it, n=x["nombre"]: it["cuenta"].rstrip("?") == n)
                           for x in (lista if len(lista) > 1 else ())]
 
+    def orden_activo(self):
+        """El orden de salida (por nacimiento) es solo el de la grilla: el mapa y las demás vistas siguen por estado, como siempre."""
+        return ORDENES[self.orden_activo_i()]
+
+    def orden_activo_i(self):
+        return ORDEN_ESTADO if self.orden_i == 0 and VISTAS[self.vista] != "tarjetas" else self.orden_i
+
     def visibles(self):
         self.filtro %= len(self.filtros())
         _, fn = self.filtros()[self.filtro]
         prefijos, resto = busqueda_con_prefijos(self.busqueda)
         its = [it for it in self.items if fn(it) and coincide(it, prefijos, resto)]
-        its.sort(key=ORDENES[self.orden_i][1])
+        its.sort(key=self.orden_activo()[1])
         # las locales primero; cada máquina en su bloque y en el orden en que las lee: el estado se ve en la tarjeta, no en la posición
         rango = {x["nombre"]: i for i, x in enumerate(self.setup["maquinas"], 1)}
         its.sort(key=lambda it: (rango.get(it["maquina"], len(rango) + 1), it["pos"]) if "maquina" in it else (0, 0))
@@ -4503,7 +4548,7 @@ class Panel:
         tiempos = [t("tarj.sesion", x=dur((ahora if activo else s.mtime) - s.inicio)) if s.inicio else "⏱ —"]
         if activo and s.t_turno:
             tiempos.append(t("tarj.turno", x=dur(ahora - s.t_turno)))
-        if s.costo is not None:
+        if s.costo is not None and COSTO_MOSTRAR:
             tiempos.append(f"${s.costo:.2f}")
         if s.mas or s.menos:
             tiempos.append(f"+{s.mas}/−{s.menos}")
@@ -4574,24 +4619,30 @@ class Panel:
             mini = [lineas[1],
                     lineas[2],
                     (f"ctx {barra(s.frac_ctx, 4)} {s.frac_ctx:.0%}{self.consejo_ctx(it)} · {sparkline(s.t_tools, ahora, 6)}"
-                     + (f" · ${s.costo:.2f}" if s.costo is not None else "")
+                     + (f" · ${s.costo:.2f}" if s.costo is not None and COSTO_MOSTRAR else "")
                      + (f" · PR #{s.prs[-1]}" if s.prs else ""), lineas[5][1] if s.frac_ctx > 0.6 else "90")]
             return tarjeta(w, CARD_H_MINI, color, f"{it['sid'][:8]} {titulo}", marca, mini, sel, parpadeo,
                            cuenta=self.cuenta_de(it))
         return tarjeta(w, CARD_H, color, titulo, marca, lineas, sel, parpadeo, self.borde_derecho(it), self.cuenta_de(it))
 
     # ── vistas ──
+    def gasto_por_hora(self, ahora):
+        """$/h de la ventana: solo lo que gastó cada sesión entre dos lecturas seguidas. Una que entra, sale o vuelve a empezar no cuenta."""
+        ventana = umbral("ventana_costo_s")
+        lecturas = [(t_, v) for t_, v in self.hist_costo if ahora - t_ <= ventana]
+        if not lecturas or ahora - lecturas[0][0] <= 60:
+            return None
+        gastado = sum(max(0.0, b[sid] - a[sid]) for (_, a), (_, b) in zip(lecturas, lecturas[1:]) for sid in b if sid in a)
+        return gastado / max(1, ahora - lecturas[0][0]) * 3600
+
     def cabecera(self, its, W):
         ahora = time.time()
         n = {g: sum(1 for it in self.items if it["grupo"] == g) for g in GRUPO_COLOR}
-        total = self.hist_costo[-1][1] if self.hist_costo else 0
-        ventana = umbral("ventana_costo_s")
-        viejo = next((v for t, v in self.hist_costo if ahora - t <= ventana), None)
-        t0 = next((t for t, v in self.hist_costo if ahora - t <= ventana), ahora)
-        por_hora = (total - viejo) / max(1, ahora - t0) * 3600 if viejo is not None and ahora - t0 > 60 else None
+        total = sum(self.hist_costo[-1][1].values()) if self.hist_costo else 0
+        por_hora = self.gasto_por_hora(ahora)
         hay_costo = any(it["s"].costo is not None for it in self.items if not (it["extra"] or it["tipo"].startswith("⤷")))
         actividad = sparkline([t for it in self.items for t in it["s"].t_tools], ahora, 20)
-        modos = [nom(VISTAS[self.vista]), nom(self.filtros()[self.filtro][0]), t("cab.orden", x=nom(ORDENES[self.orden_i][0]))]
+        modos = [nom(VISTAS[self.vista]), nom(self.filtros()[self.filtro][0]), t("cab.orden", x=nom(self.orden_activo()[0]))]
         if self.agrupar:
             modos.append(t("nom.familias"))
         if self.compacto:
@@ -4602,7 +4653,8 @@ class Panel:
         piezas = [(0, f"{time.strftime('%H:%M:%S')} ", "0"), (3, " · ".join(modos) + " · ", "0"),
                   (0, t("cab.agentes", n=len(its), m=len(self.items)), "0"),
                   # precio de API (no gasto de la suscripción) y solo de sesiones que ya escribieron cost-state
-                  (1, (f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") if hay_costo else t("cab.api_nd")) + "  ", "0"),
+                  *([(1, (f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") if hay_costo else t("cab.api_nd")) + "  ", "0")]
+                    if COSTO_MOSTRAR else []),
                   *self.pieza_tokens(),
                   *self.pieza_memoria(),
                   (5, actividad + "  ", "36"), (0, t("cab.necesitan", n=len(self.bandeja())), "33"), (2, t("cab.trabajando", n=n[1]), "36"),
@@ -4791,6 +4843,29 @@ class Panel:
         return [c("90", ajustar(t("maq.caida", n=n, motivo=motivo) + (t("maq.ultima", x=dur(ahora - ts)) if ts else ""), W).rstrip())
                 for n, motivo, ts in self.maquinas.caidas()]
 
+    def lineas_cuentas(self, W, H=None):
+        """Marca del proveedor, nombre y plan de cada cuenta (nunca el correo ni el nombre real). Una línea si caben; si no, una por cuenta.
+        Sin ningún plan legible no hay nada que sumar a la línea de uso, que ya nombra cada cuenta: no se dibuja.
+        Con alto H nunca ocupa más de H // 4 filas: si no caben, una sola línea con las que entran y «+N» por el resto."""
+        if not any(plan_visible(x) for x in self.setup["cuentas"]):
+            return []
+        piezas = []
+        for x in self.setup["cuentas"]:
+            glifo, color = MARCAS_PROVEEDOR.get(x["proveedor"], MARCA_GENERICA)
+            plan = plan_visible(x)
+            piezas.append((c(color, glifo) + " " + c("1", x["nombre"]) + (c("90", " · " + plan) if plan else ""),
+                           f"{glifo} {x['nombre']}" + (f" · {plan}" if plan else "")))
+        if piezas and ancho("   ".join(plano for _, plano in piezas)) <= W:
+            return ["   ".join(linea for linea, _ in piezas)]
+        if H is not None and len(piezas) > max(1, H // 4):
+            dentro = 1
+            while dentro < len(piezas) and ancho("   ".join(p_[1] for p_ in piezas[:dentro + 1])) + ancho(f"   +{len(piezas) - dentro - 1}") <= W:
+                dentro += 1
+            resto = f"   +{len(piezas) - dentro}"
+            plano = "   ".join(p_[1] for p_ in piezas[:dentro]) + resto
+            return ["   ".join(p_[0] for p_ in piezas[:dentro]) + c("90", resto)] if ancho(plano) <= W else [ajustar(plano, W).rstrip()]
+        return [linea if ancho(plano) <= W else ajustar(plano, W).rstrip() for linea, plano in piezas]
+
     def _uso_corto(self, visibles, W, ahora):
         """Con más de dos cuentas, solo el peor límite de cada una."""
         partes = []
@@ -4872,7 +4947,7 @@ class Panel:
             workers = sum(1 for i in self.items if i["fam"] in suyas and i["sid"] != i["fam"])
             orquesta = t("cu.familias", n=len(suyas), w=workers) if suyas else "—"
             nombre = c("7;1" if k == self.cuenta_i else "0", f"{x['nombre']:{w}}")
-            out.append(f"{marca_cuenta(x)} {nombre}  {ajustar(x['plan'] or '—', 8)}  {ajustar(sem, 12)}  "
+            out.append(f"{marca_cuenta(x)} {nombre}  {ajustar(plan_legible(x) or '—', 8)}  {ajustar(sem, 12)}  "
                        f"{ajustar(f'{cinco[0]}%' if cinco else '—', 4)}  {ajustar(reinicia, 14)}  "
                        f"{agentes(de(x['nombre'])):31}  {ajustar(orquesta, 24)}  {cuanto(tok[x['nombre']])}")
         nombres = {x["nombre"] for x in lista}
@@ -4917,8 +4992,9 @@ class Panel:
                 out.append(c("90", t("cu.leyendo") if self.uso.activo else t("cu.sin_datos")))
             g = collections.Counter(it["grupo"] for it in its)
             costos = [it["s"].costo for it in its if not it["tipo"].startswith("⤷") and it["s"].costo is not None]
+            gasto = "" if not COSTO_MOSTRAR else t("cu.ventana", x=sum(costos)) if costos else t("cu.ventana_nd")
             out.append(t("cu.agentes_det", n=len(its)) + c("33", t("cu.atencion", n=g[0])) + " · " + c("36", t("cu.trabajando", n=g[1]))
-                       + " · " + c("35", t("cu.input", n=g[2])) + " · " + c("32", t("cu.terminados", n=g[3])) + (t("cu.ventana", x=sum(costos)) if costos else t("cu.ventana_nd"))
+                       + " · " + c("35", t("cu.input", n=g[2])) + " · " + c("32", t("cu.terminados", n=g[3])) + gasto
                        + t("cu.tok24", x=miles(self._tok24[0][cuenta])))
             # qué orquesta esta cuenta: familias cuya raíz es de esta cuenta, con sus miembros por cuenta
             raices = {it["fam"] for it in self.items if it["fam"] and it["sid"] == it["fam"] and it["cuenta"].rstrip("?") == cuenta}
@@ -5131,7 +5207,7 @@ class Panel:
             if n == primera or not sigue:
                 if fam and not sigue:
                     e = self.economia(fam)
-                    base = t("familia.titulo1" if e["n"] == 1 else "familia.titulon", f=fam[:8], n=e["n"]) + (f" · {miles(e['total'])} tokens · " + (f"≈${e['costo']:.0f} · " if e["costo"] else "") if e["total"] else "")
+                    base = t("familia.titulo1" if e["n"] == 1 else "familia.titulon", f=fam[:8], n=e["n"]) + (f" · {miles(e['total'])} tokens · " + (f"≈${e['costo']:.0f} · " if e["costo"] and COSTO_MOSTRAR else "") if e["total"] else "")
                     pr = f" · {e['prs']} PR" + ("s" if e["prs"] > 1 else "") if e["prs"] else ""
                     out.append(c(col_fam, base) + (c("33" if e["ambar"] else col_fam, self.reparto(e)) if e["total"] else "")
                                + c(col_fam, pr))
@@ -5933,13 +6009,14 @@ class Panel:
         H_total = H
         if interactivo:  # las vistas reservan 1 fila de barra: descontar las filas extra y el aviso
             H -= len(self.filas_pie(W)) - 1 + (1 if self.aviso else 0)
+        cuentas = self.lineas_cuentas(W, H)
         caidas = self.lineas_maquinas(W)
-        H -= len(caidas)
+        H -= len(cuentas) + len(caidas)
         bandeja = []
         if not self.detalle and not self.ayuda and VISTAS[self.vista] in NAVEGABLES:
-            bandeja = self.dib_bandeja(W, 3 + len(caidas))
+            bandeja = self.dib_bandeja(W, 3 + len(cuentas) + len(caidas))
             H -= len(bandeja)
-        self._y0 = 3 + len(caidas) + len(bandeja)  # las tarjetas empiezan después de cabecera, uso, máquinas caídas y bandeja
+        self._y0 = 3 + len(cuentas) + len(caidas) + len(bandeja)  # las tarjetas empiezan después de cabecera, uso, cuentas, máquinas caídas y bandeja
         # compacto solo cuando caben menos de 4 tarjetas normales, salvo que ya hayas usado z
         if interactivo and not self.z_usado and not self.detalle and VISTAS[self.vista] == "tarjetas":
             alto = max(CARD_H + 2, int(H * 0.62)) if self.dividida else H
@@ -5952,7 +6029,7 @@ class Panel:
             if not self.etiquetas:  # se fijan al abrir el modo: cada letra sigue a su agente aunque cambie el orden
                 self.etiquetas = {letra: self.orden[i]["sid"] for letra, (*_, i) in zip(LETRAS, self.rects)}
             cuerpo = self.dib_cuerpo(its, W, H, interactivo, ahora)  # segunda pasada, ya con las letras
-        lineas = [self.cabecera(its, W), self.linea_uso(W)] + caidas + bandeja + cuerpo
+        lineas = [self.cabecera(its, W), self.linea_uso(W)] + cuentas + caidas + bandeja + cuerpo
         def acotar(visibles):  # una tarjeta cortada por el pie no puede dejar su zona de click sobre los botones
             self.rects = [(x0, x1, y0, min(y1, visibles), i) for x0, x1, y0, y1, i in self.rects if y0 <= visibles]
         if interactivo and self.prompt:
@@ -6201,7 +6278,7 @@ def snapshot(p):
                  "familia": it["raiz"] if it["fam"] else None, "worker": it["worker"],
                  "corriendo": bool(it["worker"] and corriendo(it["sid"], procesos)), "pregunta": p.por_responder(it),
                  "final": it["final"], "accion": it["s"].accion, "actividad": it["s"].mtime, "inicio": it["s"].inicio or None,
-                 "modelo": it["s"].modelo, "ctx": it["s"].ctx, "costo": it["s"].costo, "prs": it["s"].prs, "modo": it["s"].modo}
+                 "modelo": it["s"].modelo, "ctx": it["s"].ctx, "costo": it["s"].costo if COSTO_MOSTRAR else None, "prs": it["s"].prs, "modo": it["s"].modo}
                 for it in p.items if "maquina" not in it]
     return {"version": SNAPSHOT_VERSION, "ts": time.time(),
             "cuentas": [{"nombre": x["nombre"], "uso": uso.get(x["nombre"])} for x in p.setup["cuentas"]], "sesiones": sesiones}
@@ -6569,7 +6646,13 @@ def entrada(p, k, fd=None):
     elif k == "f":
         p.filtro, p.sel, p.sel_sid = (p.filtro + 1) % len(p.filtros()), 0, None
     elif k == "o":
-        p.orden_i, p.sel, p.sel_sid = (p.orden_i + 1) % len(ORDENES), 0, None
+        p.orden_i = p.orden_activo_i()
+        while True:
+            p.orden_i = (p.orden_i + 1) % len(ORDENES)
+            nombre = ORDENES[p.orden_i][0]
+            if not (nombre == "costo" and not COSTO_MOSTRAR or nombre == "lanzamiento" and VISTAS[p.vista] != "tarjetas"):
+                break  # un orden por un dato que no se ve, o el de la grilla fuera de ella, no sirve
+        p.sel, p.sel_sid = 0, None
     elif k == "g":
         p.agrupar, p.sel, p.sel_sid = not p.agrupar, 0, None
     elif k == "d" and not p.detalle and VISTAS[p.vista] == "tarjetas":
