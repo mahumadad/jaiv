@@ -2,7 +2,7 @@
 
 Usan transcripts armados en carpetas temporales: no leen tus sesiones reales ni ejecutan /usage.
 """
-import io, json, os, re, shutil, subprocess, sys, tempfile, time, types, unittest, uuid
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, time, types, unittest, uuid
 from pathlib import Path
 from unittest import mock
 
@@ -17,6 +17,7 @@ def cargar():
     return m
 
 
+os.environ.pop("NO_COLOR", None)  # el entorno de quien corre los tests no cambia la paleta
 m = cargar()
 
 
@@ -653,6 +654,31 @@ class Bandeja(Base):
         x0, x1, y0, y1, i = p.rects[0]
         self.assertTrue(sin_color(p.pantalla(170, 50)[y0 - 1]).startswith("╭"))
 
+    def preguntas(self, esperas):
+        """sid → (hace cuántos segundos preguntó, hace cuántos escribió el archivo)."""
+        q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
+        for sid, (espera_s, mtime_s) in esperas.items():
+            self.sesion(sid, [user("x"), {**tool("q1", "AskUserQuestion", q), "timestamp": hace(espera_s)}], edad_s=mtime_s)
+
+    def test_la_bandeja_titula_cuantos_te_necesitan_y_hace_cuanto_el_mas_antiguo(self):
+        self.preguntas({"s1": (300, 10), "s2": (720, 60)})
+        lineas = [sin_color(l) for l in self.panel().pantalla(170, 50)]
+        self.assertIn("TE NECESITAN (2) · más antigua 12m", lineas[2])
+
+    def test_sin_nadie_que_te_necesite_no_hay_bandeja(self):
+        self.sesion("s1", [user("x"), tool("t1", "Read")])
+        lineas = [sin_color(l) for l in self.panel().pantalla(170, 50)]
+        self.assertFalse(any("TE NECESITAN" in l or "más antigua" in l for l in lineas))
+
+    def test_dentro_de_la_bandeja_va_primero_la_espera_mas_vieja_y_la_grilla_no_se_reordena(self):
+        self.preguntas({"s1": (300, 10), "s2": (720, 60)})  # s2 espera más, pero s1 escribió más hace poco
+        p = self.panel()
+        lineas = [sin_color(l) for l in p.pantalla(170, 50)]
+        self.assertEqual([e["sid"] for e in p.bandeja()], ["s2", "s1"])
+        self.assertIn("s2", lineas[3])
+        self.assertIn("s1", lineas[4])
+        self.assertEqual([it["sid"] for it in p.orden], ["s1", "s2"])  # las tarjetas, en su orden de siempre
+
 
 class SegundoPlano(Base):
     """Un orquestador que terminó su turno con tareas en segundo plano espera a sus workers, no a ti."""
@@ -1231,6 +1257,22 @@ class AvisosConCriterio(Base):
         self.assertIn('sound name "Glass"', self.comando_de_notificar("hola", True))
         self.assertNotIn("sound", self.comando_de_notificar("hola", False))
 
+    def test_el_historial_distingue_la_severidad_con_glifo_y_color(self):
+        casos = ((True, "Revisar: te pregunta", 2, "♪ ", "1;33"), (False, "Revisar: loop", 1, "▲ ", "33"),
+                 (False, "Cuenta work: 5h al 92% (reinicia 3pm)", 1, "▲ ", "33"), (False, "Revisar: abrió PR #4", 0, "  ", "0"))
+        self.assertEqual([m.severidad(msg, sonido) for sonido, msg, *_ in casos], [nivel for *_, nivel, _, _ in casos])
+        tty, m.TTY = m.TTY, True
+        self.addCleanup(setattr, m, "TTY", tty)
+        p = m.Panel(30)
+        for sonido, msg, *_ in casos:
+            p.avisos.appendleft((time.time(), msg, sonido, None))
+        p.vista = m.VISTAS.index("avisos")
+        filas = p.pantalla(120, 30)
+        for _, msg, _, prefijo, color in casos:
+            fila = next(l for l in filas if msg in sin_color(l))
+            self.assertIn(prefijo + msg, sin_color(fila))
+            self.assertIn(f"\x1b[{color}m", fila)
+
     def worker(self, estado):
         self.sesion(RAIZ, [user("orquesta"), tool("t1", "Read")])
         self.sesion(HIJO, [user("Eres el maker de F2b. Más", entry="sdk-cli"), tool("so", "StructuredOutput", {}, entry="sdk-cli")])
@@ -1515,6 +1557,27 @@ class Carriles(Base):
         p = m.Panel(30)
         m.entrada(p, "-")
         self.assertEqual(p.zoom, 0)
+
+    def test_D_muestra_la_jornada_de_24_h_con_cada_familia_junta_y_mas_o_menos_la_cierra(self):
+        self.sesion(RAIZ, [user("orquesta", ts=hace(10 * 3600)), texto("ok") | {"timestamp": hace(10 * 3600 - 60)}], edad_s=10 * 3600)
+        self.sesion(HIJO, [user("tarea", ts=hace(9 * 3600), entry="sdk-cli"), texto("ok", entry="sdk-cli") | {"timestamp": hace(9 * 3600 - 60)}], edad_s=9 * 3600)
+        self.sesion("s2", [user("suelta", ts=hace(9 * 3600 + 30)), texto("ok") | {"timestamp": hace(9 * 3600 + 20)}], edad_s=9 * 3600 + 20)
+        (self.runs / "padres.tsv").write_text(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO}\timplementar\t/r\n")
+        p = self.panel()
+        self.assertEqual(p.items, [])  # 30 min: nada de hace 10 h
+        m.entrada(p, "D")
+        out = self.dibujo(p)
+        self.assertTrue(out[0].startswith("ventana día"), out[0])
+        filas = out[2:5]  # tras el eje: una fila por agente (la leyenda va después)
+        self.assertEqual([bool(l.strip()) for l in out[2:6]], [True, True, True, False])
+        self.assertEqual([k for k, l in enumerate(filas) if RAIZ[:8] in l or HIJO[:8] in l], [0, 1])  # la familia, junta
+        m.entrada(p, "-")
+        self.assertTrue(self.dibujo(p)[0].startswith("ventana 2 h"))
+
+    def test_D_solo_actua_en_carriles(self):
+        p = m.Panel(30)
+        m.entrada(p, "D")
+        self.assertFalse(p.dia)
 
     def test_numero_de_pr_junto_a_la_marca_si_hay_espacio(self):
         self.sesion("s1", [user("x", ts=hace(1500)), pr(1592, hace(900)), texto("ok") | {"timestamp": hace(1400)}])
@@ -2637,6 +2700,207 @@ class AccionesSobreWorkers(Base):
             self.refrescar()
             self.assertEqual(p.orden[0]["sid"], "s2", (vista, agrupar))
             self.assertEqual((p.elegida()["sid"], p.fijada()["sid"]), ("s1", "s1"), (vista, agrupar))
+
+    # ── vista rápida (Espacio), opciones numeradas, detener con doble pulsación y relanzar el brief ──
+    OPCIONES = "¿Cuál uso?\n1) Opción A\n2) Opción B\n3) Opción C"
+
+    def con_opciones(self, sid=HIJO, texto_=OPCIONES):
+        (self.runs / f"{sid}.jsonl").write_text(json.dumps({"structured_output": {"estado": "pregunta", "respuesta": texto_}}) + "\n")
+        self.refrescar()
+
+    def rapida(self, sid=HIJO):
+        """Elige esa tarjeta con las flechas, abre la vista rápida con Espacio y devuelve lo que se ve."""
+        self.elegir(sid)
+        m.entrada(self.p, " ")
+        return "\n".join(sin_color(l) for l in self.p.pantalla(120, 50))
+
+    def test_espacio_abre_la_vista_rapida_con_la_pregunta_y_sus_opciones_numeradas(self):
+        self.con_opciones()
+        txt = self.rapida()
+        self.assertTrue(self.p.rapida)
+        self.assertIn("Vista rápida", txt)
+        for esperado in ("¿Cuál uso?", "1  Opción A", "2  Opción B", "3  Opción C"):
+            self.assertIn(esperado, txt)
+        m.entrada(self.p, " ")
+        self.assertFalse(self.p.rapida)
+        self.assertNotIn("Vista rápida", "\n".join(sin_color(l) for l in self.p.pantalla(120, 50)))
+
+    def test_la_vista_rapida_muestra_el_resultado_y_los_pr_cuando_no_hay_pregunta(self):
+        (self.runs / f"{HIJO}.jsonl").write_text(json.dumps({"structured_output": {"estado": "terminado", "respuesta": "Migré la tabla de pagos"}}) + "\n")
+        self.sesion(HIJO, [user("tarea", entry="sdk-cli"), pr(7, hace(100), "acme/app"), tool("so", "StructuredOutput", {}, entry="sdk-cli")], edad_s=10)
+        self.p.seg.clear()  # el transcript se reescribió entero: que se lea de cero
+        self.refrescar()
+        txt = self.rapida()
+        self.assertIn("Resultado", txt)
+        self.assertIn("Migré la tabla de pagos", txt)
+        self.assertRegex(txt, r"PR #7 app")
+
+    def test_con_la_vista_rapida_abierta_1_2_y_3_envian_cada_una_su_opcion(self):
+        self.con_opciones()
+        self.rapida()
+        for tecla, esperada in (("1", "Opción A"), ("2", "Opción B"), ("3", "Opción C")):
+            m.entrada(self.p, tecla)
+            self.assertEqual(self.lanzados[-1][0], ["delegate", "reply", HIJO, "-C", f"/r/{HIJO[:1]}", esperada])
+            self.rc = 0  # terminó el reply: la siguiente opción puede salir
+            self.p.revisar_replies()
+            self.rc = None
+        self.assertEqual(len(self.lanzados), 3)
+
+    def test_un_click_en_la_bandeja_con_la_vista_rapida_abierta_salta_al_asunto_y_no_envia_nada(self):
+        self.con_opciones()
+        self.rapida()
+        x, _, y, _ = next(z for z in self.p.zonas if z[3] == "1")
+        m.entrada(self.p, f"\x1b[<0;{x + 2};{y}M")
+        self.assertEqual(self.lanzados, [])
+        self.assertIsNotNone(self.p.detalle)
+        self.assertFalse(self.p.rapida)
+
+    def test_una_opcion_no_sale_con_el_worker_vivo_ni_dos_veces_seguidas(self):
+        self.con_opciones()
+        self.rapida()
+        self.ps = claude_de(HIJO)
+        m.entrada(self.p, "1")
+        self.assertEqual(self.lanzados, [])
+        self.assertIn("sigue trabajando", self.p.aviso)
+        self.ps = ""
+        m.entrada(self.p, "1")
+        m.entrada(self.p, "2")  # el reply anterior sigue en curso
+        self.assertEqual([a[0][-1] for a in self.lanzados], ["Opción A"])
+
+    def test_las_vinetas_no_son_opciones_numeradas(self):
+        self.con_opciones(HIJO, "¿Qué hago?\n- revisar\n* probar\n• otra\na) algo")
+        txt = self.rapida()
+        for falso in ("1  revisar", "1  algo", "2  probar"):
+            self.assertNotIn(falso, txt)
+        m.entrada(self.p, "1")
+        self.assertEqual(self.lanzados, [])
+        self.assertIn("no tiene la opción", self.p.aviso)
+
+    def test_las_opciones_son_solo_las_del_ultimo_bloque_numerado(self):
+        self.con_opciones(HIJO, "Pasos hechos:\n1) uno\n2) dos\n3) tres\n\nElige:\n1) A\n2) B")
+        txt = self.rapida()
+        self.assertIn("1  A", txt)
+        self.assertNotIn("3  tres", txt)
+        m.entrada(self.p, "2")
+        self.assertEqual(self.lanzados[-1][0][-1], "B")
+
+    def test_las_opciones_de_un_askuserquestion_son_las_de_su_ultima_pregunta_numeradas_en_orden(self):
+        qs = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}, {"label": "No"}]},
+                            {"question": "¿A qué ambiente?", "options": [{"label": "beta"}, {"label": "prod"}, {"label": "stg"}]}]}
+        self.sesion("s9", [user("x"), tool("q1", "AskUserQuestion", qs)], edad_s=5)
+        self.refrescar()
+        txt = self.rapida("s9")
+        self.assertEqual(re.findall(r"(?m)^\s+(\d)  (beta|prod|stg|Sí|No)\s*$", txt), [("1", "beta"), ("2", "prod"), ("3", "stg")])
+
+    def test_b_no_relanza_mientras_el_reply_anterior_sigue_en_curso(self):
+        self.tecla("b", HIJO, ["si"])
+        self.tecla("b", HIJO, ["si"])
+        self.assertEqual(len(self.lanzados), 1)
+        self.assertEqual(len(self.preguntas), 1)
+
+    def test_b_vuelve_a_validar_al_confirmar(self):
+        self.al_preguntar = lambda n: setattr(self, "ps", claude_de(HIJO))  # mientras contestabas «si», el worker arrancó
+        self.tecla("b", HIJO, ["si"])
+        self.assertEqual(self.lanzados, [])
+        self.assertIn("sigue trabajando", self.p.aviso)
+
+    def test_una_opcion_que_no_existe_no_envia_nada(self):
+        self.con_opciones()
+        self.rapida()
+        m.entrada(self.p, "7")
+        self.assertEqual(self.lanzados, [])
+        self.assertIn("opción", self.p.aviso.lower())
+
+    def test_las_opciones_de_una_sesion_que_no_es_worker_no_se_envian_desde_aqui(self):
+        q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}, {"label": "No"}]}]}
+        self.sesion("s9", [user("x"), tool("q1", "AskUserQuestion", q)], edad_s=5)
+        self.refrescar()
+        txt = self.rapida("s9")
+        self.assertIn("1  Sí", txt)
+        m.entrada(self.p, "1")
+        self.assertEqual(self.lanzados, [])
+        self.assertIn("ventana", self.p.aviso)
+
+    def test_con_la_vista_rapida_las_flechas_cambian_de_sesion(self):
+        self.con_opciones(HIJO, "¿Cuál uso?\n1) Opción A")
+        self.con_opciones(HIJO2, "¿Y el nombre?\n1) Nombre uno")
+        antes = self.rapida(HIJO)
+        m.entrada(self.p, "\x1b[C")  # en el orden de la grilla, la siguiente es la de HIJO2
+        despues = "\n".join(sin_color(l) for l in self.p.pantalla(120, 50))
+        self.assertTrue(self.p.rapida)
+        self.assertEqual(self.p.elegida()["sid"], HIJO2)
+        self.assertIn("¿Cuál uso?", antes)
+        self.assertIn("¿Y el nombre?", despues)
+        self.assertIn("1  Nombre uno", despues)  # las opciones del panel son ya las de la otra sesión
+        self.assertNotIn("1  Opción A", despues)
+
+    def test_en_el_agrupado_por_estado_espacio_sigue_plegando_e_i_abre_la_vista_rapida(self):
+        self.p.agrupar_por = "estado"
+        self.refrescar()
+        self.elegir(HIJO)
+        m.entrada(self.p, " ")
+        self.assertFalse(self.p.rapida)
+        m.entrada(self.p, "i")
+        self.assertTrue(self.p.rapida)
+
+    def test_x_en_la_vista_rapida_solo_detiene_con_la_segunda_pulsacion_dentro_de_2_s(self):
+        self.ps = claude_de(HIJO)
+        self.rapida()
+        m.entrada(self.p, "x")
+        self.assertEqual(self.muertos, [])
+        self.assertIn("otra vez", self.p.aviso)
+        m.entrada(self.p, "x")
+        self.assertEqual(self.muertos, [(PID, m.signal.SIGTERM)])
+
+    def test_x_tardia_solo_vuelve_a_pedir_confirmacion(self):
+        self.ps = claude_de(HIJO)
+        self.rapida()
+        t0 = time.time()
+        m.entrada(self.p, "x")
+        with mock.patch.object(m.time, "time", return_value=t0 + 2.5):
+            m.entrada(self.p, "x")
+        self.assertEqual(self.muertos, [])
+        self.assertIn("otra vez", self.p.aviso)
+
+    def test_x_con_otra_tecla_en_medio_solo_vuelve_a_pedir_confirmacion(self):
+        self.ps = claude_de(HIJO)
+        self.rapida()
+        for tecla in ("x", "s", "x"):  # s no cambia la selección: lo que desarma es la tecla de en medio
+            m.entrada(self.p, tecla)
+        self.assertEqual(self.muertos, [])
+
+    def test_b_relanza_el_ultimo_brief_de_un_worker_del_registro(self):
+        txt = self.rapida(HIJO)
+        self.assertIn("b relanzar brief", txt)
+        self.tecla("b", HIJO, ["si"])
+        self.assertEqual(len(self.preguntas), 1)
+        self.assertEqual(self.lanzados[-1][0], ["delegate", "reply", HIJO, "-C", f"/r/{HIJO[:1]}", "tarea"])
+
+    def test_b_relanza_el_brief_original_no_un_reply_posterior(self):
+        self.sesion(HIJO, [user("primer encargo", entry="sdk-cli"), texto("hecho", entry="sdk-cli"), user("segundo encargo", entry="sdk-cli"),
+                           tool("so", "StructuredOutput", {}, entry="sdk-cli")], edad_s=10)
+        self.p.seg.clear()
+        self.refrescar()
+        self.tecla("b", HIJO, ["si"])
+        self.assertEqual(self.lanzados[-1][0][-1], "primer encargo")
+
+    def test_b_sin_confirmar_no_relanza_nada(self):
+        self.tecla("b", HIJO, ["no"])
+        self.assertEqual(self.lanzados, [])
+
+    def test_b_no_aparece_si_la_sesion_no_es_de_un_delegador_o_no_tiene_brief_en_su_log(self):
+        HIJO3 = "d" * 8 + "-0000-0000-0000-000000000000"
+        self.sesion(HIJO3, [tool("so", "StructuredOutput", {}, entry="sdk-cli")], edad_s=15)  # sin ningún pedido en su transcript
+        with (self.runs / "padres.tsv").open("a") as f:
+            f.write(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO3}\timplementar\t/r/d\n")
+        self.refrescar()
+        for sid in (RAIZ, HIJO3):
+            with self.subTest(sid):
+                self.assertNotIn("b relanzar", self.rapida(sid))
+                self.p.rapida = False
+                self.tecla("b", sid, ["si"])
+                self.assertEqual((self.preguntas, self.lanzados), ([], []))
+                self.assertIn("brief", self.p.aviso)
 
 
 class LineaDeEdicion(Base):
@@ -6676,6 +6940,578 @@ class EstadoDePRs(Base):
         self.assertLess(time.monotonic() - t0, 8)
         self.assertGreaterEqual(len(self.llamadas()), 1)
         self.assertIn("maker bot", sin_color(salida.getvalue()))  # la captura salió igual, sin estado de PR
+
+
+class EstadosVisuales(Base):
+    """Cada estado se dice con glifo, color y peso (y el glifo basta sin color); las terminadas envejecen y se pliegan sin mover a las demás."""
+
+    def panel(self):
+        p = m.Panel(30)
+        p.recolectar()
+        return p
+
+    def con_color(self, no_color=False):
+        for nombre, valor in (("TTY", True), ("NO_COLOR", no_color)):
+            self.addCleanup(setattr, m, nombre, getattr(m, nombre, None))
+            setattr(m, nombre, valor)
+
+    def casos(self):
+        bg = {"type": "user", "timestamp": hace(60), "message": {"content": [{"type": "tool_result", "tool_use_id": "b1",
+              "content": "Command running in background with ID: bkk111. Output is being written to: /tmp/x"}]}}
+        repetido = [user("x")]
+        for k in range(3):
+            repetido += [tool(f"r{k}", "Bash", {"command": "ls"}), resultado(f"r{k}")]
+        return {
+            "necesita": [user("x"), tool("q1", "AskUserQuestion", {"questions": [{"question": "¿Sigo?"}]})],
+            "alarma": repetido,
+            "fallida": [user("x"), error_final()],
+            "trabajando": [user("x"), tool("t1", "Read")],
+            "esperando": [user("orquesta"), tool("b1", "Bash", {"command": "x", "run_in_background": True}), bg, texto("lancé")],
+            "espera": [user("x"), texto("listo")],
+            "terminada": [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")],
+            "detenida": [user("x"), user("[Request interrupted by user]")],
+            "durmiendo": [{**user("/loop revisa el CI"), "timestamp": hace(70)},
+                          {**tool("w1", "ScheduleWakeup", {"delaySeconds": 1200, "reason": "CI"}), "timestamp": hace(60)},
+                          {**resultado("w1"), "timestamp": hace(55)}, {**texto("Vuelvo en 20 min"), "timestamp": hace(50)}],
+            "quieta": [user("<command-name>/agents</command-name>")],
+        }
+
+    GLIFO = {"necesita": "?", "alarma": "!", "fallida": "✗", "esperando": "◑", "espera": "○", "terminada": "✓",
+             "detenida": "■", "durmiendo": "☾", "quieta": "·"}
+    CODIGO = {"necesita": "1;33", "alarma": "1;31", "fallida": "1;31", "trabajando": "36", "esperando": "36", "espera": "2;35",
+              "terminada": "32", "detenida": "90", "durmiendo": "2;36", "quieta": "2;90"}
+
+    def por_estado(self):
+        casos = self.casos()
+        for k, entradas in enumerate(casos.values()):
+            self.sesion(f"{k:08x}-0000-0000-0000-000000000000", entradas, edad_s=5)
+        p = self.panel()
+        return p, {nombre: p._por_sid[f"{k:08x}-0000-0000-0000-000000000000"] for k, nombre in enumerate(casos)}
+
+    def test_dos_estados_distintos_nunca_comparten_glifo(self):
+        glifos = [g for g, _, _ in m.ESTILOS.values() if g]
+        self.assertEqual(len(glifos), len(set(glifos)))
+        self.assertFalse(set("".join(glifos)) & set(m.SPINNER))
+        self.assertTrue(all(color and peso is not None for _, color, peso in m.ESTILOS.values()))
+
+    def test_cada_sesion_muestra_el_glifo_el_color_y_el_peso_de_su_estado(self):
+        p, items = self.por_estado()
+        self.con_color()
+        ahora = time.time()
+        for nombre, it in items.items():
+            with self.subTest(nombre):
+                self.assertEqual(m.estado_visual(it, ahora), nombre)
+                fila = p.card(it, 70, 0, False, ahora)[2]
+                glifo = sin_color(fila)[2]
+                self.assertTrue(glifo in m.SPINNER if nombre == "trabajando" else glifo == self.GLIFO[nombre], (nombre, glifo))
+                self.assertIn(f"\x1b[{self.CODIGO[nombre]}m", fila)
+
+    def test_sin_color_el_glifo_sigue_distinguiendo_el_estado_y_no_sale_ningun_codigo(self):
+        p, items = self.por_estado()
+        self.con_color(no_color=True)
+        glifos = {}
+        for nombre, it in items.items():
+            filas = p.card(it, 70, 0, False, time.time())
+            self.assertFalse(any("\x1b" in f for f in filas), nombre)
+            glifos[nombre] = sin_color(filas[2])[2]
+        self.assertEqual(len({g if g not in m.SPINNER else "·spinner" for g in glifos.values()}), len(glifos))
+
+    def test_la_terminada_pasa_de_verde_a_gris_con_el_tiempo(self):
+        for sid, edad_s in (("a" * 8, 30), ("b" * 8, m.TERMINADA_GRIS_S + 60)):
+            self.sesion(sid, [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], edad_s=edad_s)
+        p = self.panel()
+        self.con_color()
+        filas = {sid: p.card(p._por_sid[sid], 70, 0, False, time.time())[2] for sid in ("a" * 8, "b" * 8)}
+        self.assertIn("\x1b[32m", filas["a" * 8])
+        self.assertIn("\x1b[90m", filas["b" * 8])
+        self.assertNotIn("\x1b[32m", filas["b" * 8])
+
+    def poblar_terminadas(self):
+        viejas = m.TERMINADA_PLIEGA_S + 300
+        for titulo, entradas, edad_s in (
+                ("Trab", [user("x"), tool("t1", "Read")], 5), ("Idle", [user("x"), texto("listo")], 100),
+                ("Fin reciente", [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], 60),
+                ("Fin vieja 1", [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], viejas),
+                ("Fin vieja 2", [user("x", entry="sdk-cli"), texto("ok", entry="sdk-cli")], viejas + 60),
+                ("Quieta", [user("<command-name>/agents</command-name>")], 5)):
+            self.sesion(titulo.replace(" ", "-"), [{"type": "ai-title", "aiTitle": titulo}, *entradas], edad_s=edad_s)
+        return self.panel()
+
+    def test_las_terminadas_viejas_se_pliegan_en_una_linea_sin_mover_a_las_demas(self):
+        p = self.poblar_terminadas()
+        completo = [m.titulo_de(it) for it in p.visibles()]
+        self.assertEqual(completo, ["Trab", "Idle", "Fin reciente", "Fin vieja 1", "Fin vieja 2", "Quieta"])
+        txt = "\n".join(sin_color(l) for l in p.pantalla(170, 80, interactivo=False))
+        plegado = [m.titulo_de(it) for it in p.orden]
+        self.assertEqual(plegado, [t for t in completo if not t.startswith("Fin vieja")])  # las demás, en el mismo orden
+        self.assertIn("… 2 terminadas", txt)
+        self.assertNotIn("Fin vieja", txt)
+        m.entrada(p, "+")
+        txt = "\n".join(sin_color(l) for l in p.pantalla(170, 80, interactivo=False))
+        self.assertEqual([m.titulo_de(it) for it in p.orden], completo)
+        self.assertNotIn("… 2 terminadas", txt)
+
+    def test_una_terminada_fijada_no_se_pliega(self):
+        p = self.poblar_terminadas()
+        p.fijadas = [next(it["sid"] for it in p.items if m.titulo_de(it) == "Fin vieja 2")]
+        p.pantalla(170, 80, interactivo=False)
+        self.assertIn("Fin vieja 2", [m.titulo_de(it) for it in p.orden])
+
+    def test_los_workers_que_preguntan_o_fallan_se_dibujan_como_tales(self):
+        self.sesion(RAIZ, [user("orquesta"), texto("listo")])
+        (self.runs / "padres.tsv").write_text("".join(f"2026-12-08T10:00:00Z\t{RAIZ}\t{k:08x}-0000-0000-0000-000000000000\timplementar\t/r\n" for k in range(4)))
+        for k, estado in enumerate(("pregunta", "bloqueado", "error", "terminado")):
+            sid = f"{k:08x}-0000-0000-0000-000000000000"
+            self.sesion(sid, [user("tarea", entry="sdk-cli"), tool("so", "StructuredOutput", {}, entry="sdk-cli")], edad_s=5)
+            (self.runs / f"{sid}.jsonl").write_text(json.dumps({"structured_output": {"estado": estado, "respuesta": "x"}}) + "\n")
+        p = self.panel()
+        self.assertEqual([m.estado_visual(p._por_sid[f"{k:08x}-0000-0000-0000-000000000000"], time.time()) for k in range(4)],
+                         ["necesita", "fallida", "fallida", "terminada"])
+
+    def test_la_terminada_elegida_no_se_pliega(self):
+        p = self.poblar_terminadas()
+        p.sel_sid = next(it["sid"] for it in p.items if m.titulo_de(it) == "Fin vieja 1")
+        p.pantalla(170, 80, interactivo=False)
+        self.assertIn("Fin vieja 1", [m.titulo_de(it) for it in p.orden])
+        self.assertNotIn("Fin vieja 2", [m.titulo_de(it) for it in p.orden])
+
+    def test_un_loop_cuyo_sueno_ya_vencio_vuelve_a_esperar_tu_input(self):
+        self.sesion("s1", [{**user("/loop revisa el CI"), "timestamp": hace(2000)},
+                           {**tool("w1", "ScheduleWakeup", {"delaySeconds": 600}), "timestamp": hace(1900)},
+                           {**resultado("w1"), "timestamp": hace(1890)}, {**texto("Vuelvo en 10 min"), "timestamp": hace(1880)}])
+        self.assertEqual(self.panel()._por_sid["s1"]["est"], "espera tu input")
+
+    def test_un_destello_breve_marca_el_cambio_de_estado_pero_no_el_estado_con_que_abriste(self):
+        self.sesion("s1", [user("x"), texto("listo")])
+        p = self.panel()
+        self.con_color()
+        fila = lambda ahora: p.card(p._por_sid["s1"], 60, 0, False, ahora)[0]
+        self.assertNotIn("\x1b[7;", fila(time.time()))
+        self.sesion("s1", [user("x"), texto("listo"), user("otro"), tool("t1", "Read")])
+        p.recolectar()
+        self.assertIn("\x1b[7;", fila(time.time()))
+        self.assertNotIn("\x1b[7;", fila(time.time() + m.DESTELLO_S + 1))
+
+    def test_solo_las_tarjetas_que_te_necesitan_parpadean(self):
+        self.sesion("q", [user("x"), tool("q1", "AskUserQuestion", {"questions": [{"question": "¿Sigo?"}]})])
+        self.sesion("i", [user("x"), texto("listo")])
+        p = self.panel()
+        self.con_color()
+        k = int(time.time() / m.PARPADEO_S)
+        a, b = (k + 1) * m.PARPADEO_S + 0.01, (k + 2) * m.PARPADEO_S + 0.01
+        fila = lambda sid, ahora: p.card(p._por_sid[sid], 60, 0, False, ahora)[0]
+        self.assertNotEqual(fila("q", a), fila("q", b))
+        self.assertEqual(fila("i", a), fila("i", b))
+
+    def test_solo_se_redibuja_si_algo_cambio(self):
+        p = m.Panel(30)
+        self.assertTrue(p.hay_cambio(["a", "b"]))
+        self.assertFalse(p.hay_cambio(["a", "b"]))
+        self.assertTrue(p.hay_cambio(["a", "c"]))
+
+    def test_un_loop_durmiendo_no_te_espera_ni_entra_en_la_bandeja(self):
+        p, items = self.por_estado()
+        dormida = items["durmiendo"]
+        self.assertTrue(dormida["est"].startswith("durmiendo"))
+        self.assertEqual(dormida["grupo"], 4)
+        self.assertNotIn(dormida["sid"], [e["sid"] for e in p.bandeja()])
+
+
+class AccionesDeLaSesion(Maquina):
+    """y copia el comando para retomar la sesión y w abre su último PR: el portapapeles y el navegador son programas de verdad."""
+
+    def setUp(self):
+        super().setUp()
+        self.sale = self.tmp / "sale.txt"
+        self.programa("copiador", f'cat > "{self.sale}"')
+        self.programa("abridor", f'echo "$@" > "{self.sale}"')
+        for nombre, valor in (("PORTAPAPELES", ([str(self.bin / "copiador")],)), ("ABRIR", ([str(self.bin / "abridor")],))):
+            self.addCleanup(setattr, m, nombre, getattr(m, nombre, None))
+            setattr(m, nombre, valor)
+
+    SID = "e" * 8 + "-0000-0000-0000-000000000000"
+
+    def elegida(self, entradas):
+        self.sesion(self.SID, entradas, edad_s=5)
+        p = m.Panel(30)
+        p.recolectar()
+        p.pantalla(170, 40)
+        p.elegir(0)
+        return p
+
+    def test_y_copia_el_comando_para_retomar_la_sesion_con_la_cuenta_que_la_corre(self):
+        p = self.elegida([dueno(UUID_S), user("x", cwd="/w/mi app"), tool("t1", "Read")])
+        m.entrada(p, "y")
+        self.assertEqual(self.sale.read_text(), f"cd '/w/mi app' && claudedelegate --resume {self.SID}")
+        self.assertIn("Copiado", p.aviso)
+
+    def test_y_sin_portapapeles_dice_el_comando_en_el_aviso(self):
+        m.PORTAPAPELES = ([str(self.bin / "no-existe")],)
+        p = self.elegida([dueno(UUID_S), user("x", cwd="/w/app"), tool("t1", "Read")])
+        m.entrada(p, "y")
+        self.assertIn(f"--resume {self.SID}", p.aviso)
+
+    def test_w_abre_el_ultimo_pr_de_la_sesion(self):
+        p = self.elegida([user("x"), pr(6, hace(200)), pr(7, hace(100)), tool("t1", "Read")])
+        m.entrada(p, "w")
+        self.assertEqual(self.sale.read_text().strip(), "https://github.com/acme/app/pull/7")
+
+    def test_w_no_abre_una_url_que_no_sea_https(self):
+        for url in ("http://example.com/pull/7", "file:///etc/passwd", "javascript:alert(1)"):
+            with self.subTest(url):
+                p = self.elegida([user("x"), {"type": "pr-link", "prNumber": 7, "prRepository": "acme/app", "prUrl": url}, tool("t1", "Read")])
+                m.entrada(p, "w")
+                self.assertFalse(self.sale.exists())
+                self.assertIn("PR", p.aviso)
+
+    def test_w_sin_pr_no_abre_nada(self):
+        p = self.elegida([user("x"), tool("t1", "Read")])
+        m.entrada(p, "w")
+        self.assertFalse(self.sale.exists())
+        self.assertIn("PR", p.aviso)
+
+
+class ResumenDeUnaLinea(Maquina):
+    """Una línea por sesión con Haiku, en segundo plano: caché, como mucho cada 30 s por sesión y solo si el transcript cambió."""
+
+    SID = "f" * 8 + "-0000-0000-0000-000000000000"
+    ENTRADAS = [{"type": "ai-title", "aiTitle": "Arreglar login"}, user("arregla el login del api"), texto("Ya cambié el handler")]
+
+    def setUp(self):
+        super().setUp()
+        self.llamadas = self.tmp / "llamadas.txt"
+        self.entorno, self.cwds, self.stdins = self.tmp / "entorno.txt", self.tmp / "cwds.txt", self.tmp / "stdins.txt"
+        self.programa("claude-resumen", f'echo "$*" >> "{self.llamadas}"\npwd >> "{self.cwds}"\ncat >> "{self.stdins}"\n'
+                      f'echo "[$CLAUDE_CONFIG_DIR][$CLAUDE_CODE_SESSION_ID]" >> "{self.entorno}"\necho "Arregla el login del API"')
+        self.fijar("RESUMEN_CADA_S", m.RESUMEN_CADA_S)
+
+    def fijar(self, nombre, valor):
+        self.addCleanup(setattr, m, nombre, getattr(m, nombre, None))
+        setattr(m, nombre, valor)
+
+    def configurar(self, resumen='[resumen]\ncuenta = "cuenta2"\n'):
+        self.config(f'[[cuenta]]\nconfig_dir = "~/.claude"\nnombre = "cuenta2"\ncomando = ["{self.bin}/claude-resumen"]\n\n{resumen}')
+
+    def n_llamadas(self):
+        return len(self.llamadas.read_text().splitlines()) if self.llamadas.exists() else 0
+
+    def panel(self, entradas=None):
+        self.sesion(self.SID, entradas or self.ENTRADAS, edad_s=5)
+        p = m.Panel(30)
+        p.recolectar()
+        return p
+
+    def esperar(self, p, hasta=5):
+        fin = time.time() + hasta
+        while time.time() < fin:
+            p.resumenes.tick(p.items)
+            if not p.resumenes.procs:
+                return
+            time.sleep(0.05)
+        self.fail("el resumen no terminó")
+
+    def linea_de_resumen(self, p):
+        return next((l for l in (sin_color(x) for x in p.card(p._por_sid[self.SID], 90, 0, False, time.time())) if l.startswith("│ ≈ ")), "")
+
+    def test_sin_configurar_no_llama_a_nadie(self):
+        p = self.panel()
+        p.resumenes.tick(p.items)
+        time.sleep(0.3)
+        self.assertEqual((self.n_llamadas(), p.resumenes.procs), (0, {}))
+
+    def test_apagado_o_con_una_cuenta_que_no_existe_no_llama_a_nadie(self):
+        for resumen in ('[resumen]\ncuenta = "cuenta2"\nactivo = false\n', '[resumen]\ncuenta = "nadie"\n'):
+            with self.subTest(resumen):
+                self.configurar(resumen)
+                p = self.panel()
+                p.resumenes.tick(p.items)
+                time.sleep(0.3)
+                self.assertEqual(self.n_llamadas(), 0)
+
+    def test_llama_con_haiku_sin_guardar_sesion_y_la_tarjeta_muestra_el_resumen(self):
+        self.configurar()
+        p = self.panel()
+        self.esperar(p)
+        (llamada,) = self.llamadas.read_text().splitlines()
+        for flag in ("-p ", "--model haiku", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"):
+            self.assertIn(flag, llamada)
+        self.assertTrue(llamada.endswith("--tools "), llamada)  # sin herramientas: la lista vacía va al final (el flag toma varios valores)
+        self.assertNotIn("arregla el login del api", llamada)  # el extracto no va en argv
+        self.assertIn("arregla el login del api", self.stdins.read_text())  # va por stdin
+        self.assertIn("≈ Arregla el login del API", self.linea_de_resumen(p))
+
+    def test_corre_fuera_de_la_carpeta_del_panel(self):
+        self.configurar()
+        self.esperar(self.panel())
+        cwd = Path(self.cwds.read_text().strip()).resolve()
+        self.assertEqual(cwd, m.ESTADO.resolve())
+        self.assertNotEqual(cwd, Path.cwd().resolve())
+
+    def test_la_llamada_no_hereda_la_cuenta_ni_la_sesion_del_entorno_de_jaiv(self):
+        for nombre in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID"):
+            self.addCleanup(os.environ.pop, nombre, None)
+            os.environ[nombre] = "heredado"
+        self.configurar()
+        self.esperar(self.panel())
+        self.assertEqual(self.entorno.read_text().strip(), "[][]")
+
+    def test_si_la_apagas_la_tarjeta_deja_de_mostrar_lo_que_habia_en_la_cache(self):
+        self.configurar()
+        p = self.panel()
+        self.esperar(p)
+        self.assertIn("≈", self.linea_de_resumen(p))
+        self.configurar('[resumen]\ncuenta = "cuenta2"\nactivo = false\n')
+        p2 = m.Panel(30)
+        p2.recolectar()
+        self.assertEqual(self.linea_de_resumen(p2), "")
+
+    def test_dos_paneles_no_se_pisan_la_cache_en_disco(self):
+        self.configurar()
+        otro_sid = "e" * 8 + "-0000-0000-0000-000000000000"
+        self.sesion(self.SID, self.ENTRADAS, edad_s=5)
+        a = m.Panel(30)
+        a.recolectar()  # solo conoce su sesión
+        self.sesion(otro_sid, self.ENTRADAS, edad_s=5)
+        b = m.Panel(30)
+        b.recolectar()
+        a.items = [it for it in a.items if it["sid"] == self.SID]
+        b.items = [it for it in b.items if it["sid"] == otro_sid]
+        self.esperar(a)
+        self.esperar(b)
+        self.assertEqual(sorted(m.Resumenes.leer()), sorted([self.SID, otro_sid]))
+
+    def test_las_sesiones_de_otra_maquina_no_se_resumen(self):
+        self.configurar()
+        x = dict(sid="r" * 8 + "-0000-0000-0000-000000000000", actividad=time.time(), cwd="/w/app", rama="main", nombre="remota", accion="Read",
+                 modelo="opus", ctx=10, costo=None, inicio=None, prs=[], modo="default", cuenta="c", est="espera tu input", grupo=2,
+                 alarmas=[], tipo="terminal", padre=None, worker=False, final="", corriendo=False, pregunta=None)
+        it = m.item_remoto("srv", 1, x)
+        it["extra"], it["s"].fase = False, "fin"
+        p = m.Panel(30)
+        p.resumenes.tick([it])
+        time.sleep(0.3)
+        self.assertEqual((self.n_llamadas(), p.resumenes.procs), (0, {}))
+
+    def test_tope_de_llamadas_por_hora_en_cada_panel(self):
+        self.configurar()
+        self.fijar("RESUMEN_CADA_S", 0)
+        self.fijar("RESUMEN_POR_HORA", 2)
+        for k in range(4):
+            self.sesion(f"{k:08x}-0000-0000-0000-000000000000", self.ENTRADAS, edad_s=5 + k)
+        p = m.Panel(30)
+        p.recolectar()
+        self.esperar(p)
+        self.assertEqual(self.n_llamadas(), 2)
+        self.esperar(p)
+        self.assertEqual(self.n_llamadas(), 2)
+
+    def test_reutiliza_lo_que_otro_panel_ya_resumio_con_el_mismo_transcript(self):
+        self.configurar()
+        otro = self.panel()  # abierto antes: no sabe nada de la caché que llegará
+        a = m.Panel(30)
+        a.recolectar()
+        self.esperar(a)
+        self.assertEqual(self.n_llamadas(), 1)
+        self.fijar("RESUMEN_CADA_S", 0)
+        self.esperar(otro)
+        self.assertEqual(self.n_llamadas(), 1)
+        self.assertIn("≈ Arregla el login del API", self.linea_de_resumen(otro))
+
+    def test_una_cuenta_inexistente_o_sin_comando_avisa_en_setup_y_en_doctor(self):
+        casos = {"nadie": '[[cuenta]]\nconfig_dir = "~/.claude"\nnombre = "cuenta2"\ncomando = ["{b}/claude-resumen"]\n\n[resumen]\ncuenta = "nadie"\n',
+                 "sin_comando": '[[cuenta]]\nconfig_dir = "~/.claudesin"\nnombre = "sin_comando"\n\n[resumen]\ncuenta = "sin_comando"\n'}
+        for cuenta, texto_ in casos.items():
+            with self.subTest(cuenta):
+                self.config(texto_.format(b=self.bin))
+                conf = m.setup()
+                self.assertTrue(any("[resumen]" in a and cuenta in a for a in conf["avisos"]), conf["avisos"])
+                salida = io.StringIO()
+                with contextlib.redirect_stdout(salida):
+                    m.doctor()
+                self.assertRegex(salida.getvalue(), rf"(?m)^  resumen +✗ .*{cuenta}")
+
+    def test_doctor_dice_si_el_resumen_esta_apagado_o_listo(self):
+        for texto_, esperado in (("", r"resumen +apagado"), ('[resumen]\ncuenta = "cuenta2"\n', r"resumen +✓ cuenta cuenta2")):
+            with self.subTest(esperado):
+                self.config(f'[[cuenta]]\nconfig_dir = "~/.claude"\nnombre = "cuenta2"\ncomando = ["{self.bin}/claude-resumen"]\n\n{texto_}')
+                salida = io.StringIO()
+                with contextlib.redirect_stdout(salida):
+                    m.doctor()
+                self.assertRegex(salida.getvalue(), rf"(?m)^  {esperado}")
+
+    def test_los_subagentes_no_se_resumen(self):
+        self.configurar()
+        p = self.panel()
+        sub = self.proj / self.SID / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-abc123.jsonl").write_text(json.dumps(user("busca el handler")) + "\n" + json.dumps(tool("t1", "Read")) + "\n")
+        (sub / "agent-abc123.meta.json").write_text(json.dumps({"agentType": "Explore", "description": "buscar"}))
+        p.recolectar()
+        self.assertEqual(sorted(it["tipo"] for it in p.items), ["terminal", "⤷ Explore"])
+        self.esperar(p)
+        self.assertEqual(self.n_llamadas(), 1)
+
+    def test_la_cache_evita_la_segunda_llamada_si_el_transcript_no_cambio_ni_en_otro_panel(self):
+        self.configurar()
+        p = self.panel()
+        self.esperar(p)
+        self.fijar("RESUMEN_CADA_S", 0)  # el intervalo no es lo que lo detiene: es que no cambió
+        self.esperar(p)
+        p2 = m.Panel(30)
+        p2.recolectar()
+        self.esperar(p2)
+        self.assertEqual(self.n_llamadas(), 1)
+        self.assertIn("≈ Arregla el login del API", self.linea_de_resumen(p2))
+
+    def test_con_el_transcript_cambiado_espera_30_s_entre_llamadas_de_una_misma_sesion(self):
+        self.assertEqual(m.RESUMEN_CADA_S, 30)
+        self.configurar()
+        p = self.panel()
+        self.esperar(p)
+        self.sesion(self.SID, self.ENTRADAS + [user("sigue"), texto("hecho")], edad_s=1)
+        p.recolectar()
+        self.esperar(p)
+        self.assertEqual(self.n_llamadas(), 1)
+        self.fijar("RESUMEN_CADA_S", 0)
+        self.esperar(p)
+        self.assertEqual(self.n_llamadas(), 2)
+
+    def test_un_timeout_no_bloquea_el_redibujo_y_mata_al_proceso(self):
+        self.programa("claude-resumen", f'echo "$1 $2 $3 $4" >> "{self.llamadas}"\nexec sleep 30')
+        self.configurar()
+        self.fijar("RESUMEN_MAX_S", 1)
+        p = self.panel()
+        t0 = time.monotonic()
+        p.resumenes.tick(p.items)
+        p.pantalla(170, 40)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        (proceso, *_), = p.resumenes.procs.values()
+        time.sleep(1.3)
+        p.resumenes.tick(p.items)
+        self.assertIsNotNone(proceso.poll())
+        self.assertEqual((p.resumenes.procs, self.linea_de_resumen(p)), ({}, ""))
+        p.resumenes.tick(p.items)
+        self.assertEqual(self.n_llamadas(), 1)  # no insiste mientras el transcript siga igual
+
+    def test_la_config_valida_la_seccion_resumen(self):
+        self.configurar('[resumen]\ncuenta = 5\n')
+        self.assertIn("No pude leer la config", m.setup()["error"])
+        self.configurar()
+        self.assertEqual(m.setup()["resumen"], {"cuenta": "cuenta2", "activo": True})
+
+
+class TemaDeColor(Maquina):
+    """El tema es una opción de la config; sin ella la paleta es la de siempre."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, m, "TEMA", getattr(m, "TEMA", {}))
+        self.addCleanup(setattr, m, "TTY", m.TTY)
+        m.TTY = True
+
+    def pantalla(self, tema=None):
+        self.config(f'[panel]\ntema = "{tema}"\n' if tema else "")
+        self.sesion("s1", [user("x"), tool("t1", "Read")], edad_s=5)
+        self.sesion("s2", [user("y"), texto("listo")], edad_s=50)
+        p = m.Panel(30)
+        p.recolectar()
+        return "\n".join(p.pantalla(170, 40)), p
+
+    def test_sin_tema_la_paleta_es_la_de_siempre(self):
+        self.config("")
+        m.setup()
+        self.assertEqual(m.c("90", "x"), "\x1b[90mx\x1b[0m")
+
+    def test_el_alto_contraste_cambia_la_paleta(self):
+        base, _ = self.pantalla()
+        contraste, _ = self.pantalla("contraste")
+        self.assertNotEqual(base, contraste)
+        self.assertNotIn("\x1b[90m", contraste)  # el gris atenuado no se lee con poco contraste
+        self.assertIn("\x1b[90m", base)
+
+    def test_el_tema_claro_cambia_lo_que_no_se_ve_sobre_fondo_blanco(self):
+        self.pantalla("claro")
+        self.assertNotEqual(m.c("1;97", "x"), "\x1b[1;97mx\x1b[0m")
+        self.assertEqual(m.c("37", "x"), "\x1b[30mx\x1b[0m")  # el blanco no se lee sobre blanco
+
+    def test_un_tema_desconocido_avisa_y_deja_la_paleta_de_siempre(self):
+        self.config('[panel]\ntema = "neon"\n')
+        conf = m.setup()
+        self.assertTrue(any("neon" in a for a in conf["avisos"]))
+        self.assertEqual(m.c("90", "x"), "\x1b[90mx\x1b[0m")
+
+
+class PanelEnPty(Maquina):
+    """El panel de verdad, en un pseudo-terminal y con un HOME de mentira: arranca, abre la vista rápida y sale limpio."""
+
+    def correr(self, teclas=(), segundos=1.6, **entorno):
+        import fcntl, pty, select, struct, termios
+        (self.home / ".config/jaiv").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config/jaiv/config.toml").write_text("")  # con config no hay primer arranque (que pregunta)
+        self.programa("ps")  # sin procesos: ni los claude de esta máquina, ni sus CLAUDE_CONFIG_DIR, entran en la prueba
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
+               "LC_ALL": "en_US.UTF-8", **entorno}
+        pid, fd = pty.fork()
+        if pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
+            os.execve(sys.executable, [sys.executable, "-I", SCRIPT, "--sin-uso"], env)
+        salida = bytearray()
+
+        def leer(duracion):
+            fin = time.time() + duracion
+            while time.time() < fin:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        trozo = os.read(fd, 65536)
+                    except OSError:
+                        return
+                    if not trozo:
+                        return
+                    salida.extend(trozo)
+        leer(segundos)
+        antes_de_teclas = bytes(salida)
+        for tecla in teclas:
+            os.write(fd, tecla.encode())
+            leer(1.2)
+        os.write(fd, b"q")
+        fin = time.time() + 5
+        estado = None
+        while time.time() < fin:
+            leer(0.1)
+            muerto, estado = os.waitpid(pid, os.WNOHANG)
+            if muerto:
+                break
+        else:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            self.fail("el panel no salió con q")
+        os.close(fd)
+        return antes_de_teclas.decode("utf-8", "replace"), bytes(salida).decode("utf-8", "replace"), os.waitstatus_to_exitcode(estado)
+
+    def poblar(self):
+        self.sesion("a" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Arreglar login"}, user("x"), texto("listo")], edad_s=100)
+        self.sesion("b" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Migrar base"}, user("y"), texto("hecho")], edad_s=200)
+
+    def test_arranca_espacio_abre_la_vista_rapida_y_q_sale_limpio(self):
+        self.poblar()
+        antes, todo, codigo = self.correr([" "])
+        self.assertIn("Arreglar login", antes)
+        self.assertNotIn("Vista rápida", antes)
+        self.assertIn("Vista rápida", todo)
+        self.assertEqual(codigo, 0)
+        self.assertIn("\x1b[?25h", todo)  # devolvió el cursor
+        self.assertIn(m.MOUSE_OFF, todo)  # y apagó el mouse
+
+    def test_con_sesiones_quietas_no_repinta_en_cada_tick(self):
+        self.poblar()
+        antes, _, _ = self.correr(segundos=2.0)
+        self.assertLessEqual(antes.count("\x1b[H"), 4)  # 8 ticks de 0,25 s: solo se repinta lo que cambió (el reloj, cada segundo)
+
+    def test_con_no_color_no_sale_ningun_codigo_de_color_y_el_glifo_sigue(self):
+        self.poblar()
+        antes, _, _ = self.correr(segundos=1.2, NO_COLOR="1")
+        self.assertIsNone(re.search(r"\x1b\[[0-9;]*m", antes))
+        self.assertIn("○", antes)
 
 
 if __name__ == "__main__":

@@ -49,9 +49,34 @@ errors. A card shows how long it has been waiting for you ("esperando 3m"), and 
 before the reset (it uses the readings jAIv already keeps in `uso.tsv`). The context window is learned from automatic
 compactions (`ventanas.json`) instead of a fixed table, and cards past half of it say how many turns are left.
 
+**State at a glance.** Every state is a glyph, a color and a weight, always the three together, so color is never the only
+signal (and with `NO_COLOR` set the glyph still tells them apart): `?` bold yellow needs you, `!` bold red alarm, `✗` bold
+red failed, a spinner when working, `◑` waiting for subagents or background tasks, dim `○` waiting for your input, green
+`✓` finished (it turns gray after 5 minutes and folds into `… N terminadas` after 15, without moving any other card),
+`■` stopped, dim `☾` a `/loop` asleep between rounds (it does not count as waiting for you), dim `·` idle. Animation only
+where it matters: the spinner, a slow blink on cards that need you and a 1.5 s flash when a card changes state; the
+screen is repainted only when something changed. `[panel] tema = "claro"` or `"contraste"` (light background, high
+contrast) changes the palette; the default is the usual one.
+
+**Quick view and actions.** `Space` (or `i`) opens a panel under the cards with the selected session's pending question
+(numbered options: only «1) …» lines of the last block; bullets are plain text), or its result, its PRs and what you can do; `↑ ↓` change session with it open. On a worker, `1`–`9`
+send that option as the reply, `r` types a free reply and `x` pressed twice within 2 s stops it. `y` copies the command
+to resume the session (in its folder, with its account), `w` opens its last PR and, on a worker of a registered
+launcher, `b` re-sends its original brief, the worker's first request, never a later reply (read from its transcript; the action is not offered when there is none).
+
+![Quick view under the cards](docs/screenshots/quick-view.png)
+
+**One line per session.** With `[resumen] cuenta = "work"` (a `[[cuenta]]` name) jAIv asks that account's `claude -p
+--model haiku` for a one-line summary of each session, in the background, at most every 30 s per session and only if
+its transcript changed, and at most 30 calls an hour per panel; it is cached in `~/.local/state/jaiv/resumen.json`, which
+panels share (a session another panel already summarized with the same transcript is not asked again). It shows as
+`≈ …` on the card. It summarizes the sessions of **all** accounts, using the configured account for every call. The call
+runs without tools, MCP servers or skills, from jAIv's state folder, and the extract goes through stdin, not the command
+line. Off unless configured; an account that does not exist or has no command is reported by `jaiv doctor`.
+
 **Order and groups.** `d` groups cards by state or by folder (inside a group nothing moves unless its state changes,
-and only in the state grouping that moves it to another group), `Space` folds every group but the selected one (or
-click a title), `+` / `-` show all or a few finished cards, `*` pins a card on top and `e` renames it (only inside
+and only in the state grouping that moves it to another group), `Space` folds every group but the selected one in the
+grouped views (there `i` opens the quick view; click a title also folds), `+` / `-` show all or a few finished cards, `*` pins a card on top and `e` renames it (only inside
 jAIv). These choices are saved in `~/.local/state/jaiv/panel.json`. Search takes prefixes: `a:` account, `s:` state (or
 its group), `n:` name, `o:` origin (folder, branch, kind), e.g. `a:work s:input o:api`.
 
@@ -133,6 +158,13 @@ sonido = true
 [memoria]
 activo = true
 cola = ["pgrep", "-f", "my-queue"]   # optional: the number of words it prints is shown as "cola N"
+
+[resumen]                        # optional: one-line summaries with Haiku; off unless "cuenta" is set
+cuenta = "work"                  # name of a [[cuenta]]: its command runs `-p --model haiku --no-session-persistence`
+activo = true
+
+[panel]
+tema = "oscuro"                  # oscuro (default), claro or contraste
 ```
 
 jAIv removes `CLAUDE_CONFIG_DIR` from the environment before it runs `comando`, so for any account other than
@@ -206,8 +238,11 @@ With Python older than 3.11 there is no `tomllib`: use `~/.config/jaiv/config.js
 | `t` | cycle through all views |
 | `g` `z` `s` | families · compact cards · split with an activity feed |
 | `o` `f` `/` | sort · filter · search |
-| `+` `-` | in lanes: zoom (30 min, 2 h, 8 h); in grouped cards: all or a few finished cards |
-| `d` `Space` | group by state ↔ by folder ↔ none · fold groups |
+| `+` `-` `D` | in lanes: zoom (30 min, 2 h, 8 h) · `D` the whole day (24 h, each family together); in cards: all finished cards or fold the old ones |
+| `d` | group by state ↔ by folder ↔ none |
+| `Space` `i` | quick view of the selected card (`Space` folds the groups instead when cards are grouped; `i` always opens it) |
+| in the quick view | `↑ ↓` change session · `1`–`9` send that option to a worker · `x` `x` stop it (twice within 2 s) · `Esc` closes |
+| `y` `w` `b` | copy the resume command · open the last PR · re-send a worker's last brief |
 | `*` `e` | pin a card on top · rename it locally |
 | `u` | open the agent of the latest alert |
 | `r` `x` `c` | reply to a worker · stop a worker · copy the session id |
@@ -296,17 +331,27 @@ jAIv only reads local files and opens no network connection of its own. The exce
   `--sin-uso` or `activo = false` under `[uso]`. It also runs `claude agents --json` for each account (local, see
   above); that one is not turned off by `--sin-uso`.
 - It writes only to `~/.local/state/jaiv` (last usage reading, usage history, account history, observed context windows,
-  your pins, names, groups and folded groups in `panel.json`, a first-run marker)
+  your pins, names, groups and folded groups in `panel.json`, the one-line summaries in `resumen.json`, a first-run marker)
   and, if you say yes, `~/.config/jaiv/config.toml`. If you activate `jaiv hook`, that command also appends to
   `~/.local/state/jaiv/eventos.jsonl`, which grows without limit (about 100 bytes per event; delete it whenever you
   like; the panel reads only its last 64 KB).
-- Two keys act outside jAIv, and both ask first: `r` runs your reply command (by default `delegate reply`, with its
-  output in `runs/reply-<id>.log`) and `x` sends `SIGTERM` to a running worker.
+- Keys that act outside jAIv: `r` runs your reply command (by default `delegate reply`, with its output in
+  `runs/reply-<id>.log`) after asking, and `x` sends `SIGTERM` to a running worker after asking (in the quick view the
+  confirmation is pressing `x` twice within 2 s). `1`–`9` in the quick view send that option as a reply without asking:
+  you chose it with a key. `b` re-sends a worker's last brief after asking. `w` opens a PR URL with `open` or
+  `xdg-open`, and `y` copies to the clipboard.
+- With `[resumen]` configured, for each session that changed (at most every 30 s per session) jAIv runs your account's
+  `claude -p --model haiku --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands` (in jAIv's state folder) with a short extract of the session (its first request, last action
+  and last message). That call is made by Claude Code and sends that extract to Anthropic, with that account. Off by
+  default; it covers the sessions of every account, through the one account you configured, at most 30 calls an hour per
+  panel; it writes only `resumen.json`.
 - `JAIV_DEBUG=1` logs the keys you press to `~/.local/state/jaiv-teclas.log`. It is off by default.
 
 ## Known limitations
 
 - The UI is in Spanish only. There is no translation layer yet.
+- Old finished cards fold into `… N terminadas` in the plain card grid (the grouped views have their own `+` / `-`);
+  the families tree never folds. A `/loop` is recognized as asleep only when it slept with `ScheduleWakeup`.
 - Claude Code's transcript format is not a public API. jAIv follows the format of the current release, and a future
   change may break a view until jAIv is updated.
 - The `/usage` parser expects the English output (`Current session: 34% used · resets …`). Other formats show as
