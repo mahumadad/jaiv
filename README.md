@@ -111,7 +111,9 @@ cd jaiv
 ```
 
 `install.sh` copies `jaiv` to `~/.local/bin` (`JAIV_BIN_DIR` changes it) and runs `jaiv doctor`. Run it again to
-update. You can also copy the single file anywhere in your `PATH`. The first time you run `jaiv` without a config,
+update. You can also copy the single file anywhere in your `PATH`. `completions/jaiv.bash` and `completions/jaiv.zsh` complete the subcommands and flags: source the bash one,
+and for zsh copy the file as `_jaiv` into a directory in your `$fpath` (or source it after `compinit`).
+`man/jaiv.1` is the man page (`man ./man/jaiv.1`). The first time you run `jaiv` without a config,
 in a terminal, it shows what it detects and asks before opening the panel.
 
 ```
@@ -125,6 +127,7 @@ jaiv detener <id>     what the x key does on a worker, without asking (used over
 jaiv arbol [-w] [h]   orchestrator → workers → subagents tree for the last h hours (default 24)
 jaiv doctor           what jAIv detects on this machine; offers to save a config.toml
 jaiv hook             for a Claude Code hook (Notification, Stop): appends the event it gets on stdin (see below)
+jaiv --version        print the version
 ```
 
 ## Configuration

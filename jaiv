@@ -13,6 +13,7 @@
   jaiv arbol [-w] [horas]       árbol orquestador → workers → subagentes (-w en vivo)
   jaiv doctor                   qué detecta en esta máquina; ofrece guardar ~/.config/jaiv/config.toml
   jaiv hook                     para un hook de Claude Code (Notification, Stop): anota el evento por stdin
+  jaiv --version                imprime la versión
 
 Solo lee los datos de Claude: los transcripts de cada cuenta (con sus subagentes), /usage (sin
 guardar sesión), los claude vivos (ps: árbol, argumentos, CLAUDE_CODE_SESSION_ID), `claude agents --json` si
@@ -36,6 +37,7 @@ try:
 except ImportError:  # Python < 3.11: la config va en config.json
     tomllib = None
 
+__version__ = "0.1.0"
 HOME = Path.home()
 CONFIG = HOME / ".config/jaiv/config.toml"
 # None: salen de las cuentas. Las variables fijan una sola carpeta.
@@ -587,7 +589,7 @@ TEXTOS = {
         "accion.reply": 'reply',
     },
     "en": {
-        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
+        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n  jaiv --version                prints the version\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
         "uso.responder": 'usage: jaiv responder <id> <text>',
         "uso.detener": 'usage: jaiv detener <id>',
         "cfg.no_leida": 'Could not read the config {f}: {error}. Using autodetection.',
@@ -6450,6 +6452,9 @@ def main(argv):
         return 2
     if any(a in ("-h", "--help") for a in argv):
         print(t("ayuda"))
+        return
+    if "--version" in argv:
+        print(f"jaiv {__version__}")
         return
     if argv[:1] == ["hook"]:
         hook()

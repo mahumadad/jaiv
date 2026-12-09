@@ -1,0 +1,301 @@
+.TH JAIV 1 2026-12-09 "jaiv 0.1.0" "User Commands"
+.SH NAME
+jaiv \- watch all your Claude Code agents live, across all your accounts
+.SH SYNOPSIS
+.B jaiv
+.RB [ \-m
+.IR minutes ]
+.br
+.B jaiv \-\-una
+.RB [ \-g ]
+.RB [ \-z ]
+.RB [ \-a ]
+.RB [ \-M ]
+.RB [ \-L ]
+.RB [ \-\-sin\-uso ]
+.br
+.B jaiv \-\-json
+.RB [ \-m
+.IR minutes ]
+.br
+.B jaiv responder
+.I id text
+.br
+.B jaiv detener
+.I id
+.br
+.B jaiv arbol
+.RB [ \-w ]
+.RI [ hours ]
+.br
+.B jaiv doctor
+.br
+.B jaiv hook
+.br
+.B jaiv \-\-version
+.br
+.B jaiv \-\-help
+.SH DESCRIPTION
+.B jaiv
+(read "hive") shows one card per Claude Code agent:
+desktop, terminal, headless and subagents.
+It lists the ones active in the last
+.I minutes
+minutes (default 30) or with a live process.
+It also shows the plan usage of each account
+and flags what needs your attention.
+.PP
+It only reads Claude's data: the transcripts of each account, the output of
+.IR /usage ,
+the live
+.B claude
+processes, and the
+.B settings*.json
+files (only to see whether they declare hooks).
+It writes only its own state and, if you say yes, its configuration.
+.PP
+Without arguments, or with
+.BR \-m ,
+it opens the live panel.
+When its
+standard output or standard input
+is not a terminal, it prints a single snapshot instead, like
+.BR \-\-una .
+.SH OPTIONS
+.TP
+.BI \-m " minutes"
+Show the agents active in the last
+.I minutes
+minutes (default 30), plus any with a live process.
+.TP
+.B \-\-una
+Print one snapshot and exit, without interaction.
+The flags below apply also without a terminal,
+because the output is then a snapshot.
+.TP
+.B \-g
+In the snapshot:
+group the cards by family (orchestrator and its workers).
+.TP
+.B \-z
+In the snapshot:
+compact cards.
+.TP
+.B \-a
+In the snapshot:
+show the accounts view.
+.TP
+.B \-M
+In the snapshot:
+show the map view.
+.TP
+.B \-L
+In the snapshot:
+show the lanes view.
+.TP
+.B \-\-sin\-uso
+Do not launch
+.IR /usage :
+show only the saved reading, if it is recent.
+.TP
+.B \-\-json
+Print the state of this machine as JSON and exit.
+Another jaiv reads it over ssh.
+It never launches
+.IR /usage .
+.TP
+.BR \-h ", " \-\-help
+Print the help and exit.
+.TP
+.B \-\-version
+Print the version and exit.
+.SH COMMANDS
+.TP
+.BI "responder " "id text"
+What the
+.B r
+key does on a worker, without asking.
+Meant for another jaiv over ssh.
+.TP
+.BI "detener " id
+What the
+.B x
+key does on a worker, without asking.
+Meant for another jaiv over ssh.
+.TP
+.BR arbol " [" \-w "] [" \fIhours\fR ]
+Print the tree orchestrator, workers, subagents for the last
+.I hours
+hours (default 24).
+With
+.BR \-w ,
+refresh it every few seconds and notify about new events.
+.TP
+.B doctor
+Show what jaiv detects on this machine:
+accounts, machines, hooks, notifications, memory, gh and clipboard.
+Offer to save
+.IR ~/.config/jaiv/config.toml .
+It also prints the hook snippet to paste into the
+.B settings.json
+of each account,
+but only if the hook is not already active.
+.TP
+.B hook
+For a Claude Code hook (events
+.B Notification
+and
+.BR Stop ).
+Reads the event from standard input and appends it to
+.IR eventos.jsonl .
+It never fails: it always exits 0.
+.SH KEYS
+In the panel,
+.B ?
+shows every key.
+The most used:
+the arrow keys move the selection,
+.B Enter
+opens the detail,
+.B r
+replies to a worker,
+.B x
+stops it,
+.B c
+copies the session id,
+.B /
+searches,
+.B t
+cycles through the views and
+.B q
+quits.
+The mouse works if the terminal reports it.
+.SH CONFIGURATION
+Everything is optional.
+Without a configuration file, jaiv uses
+.I ~/.claude
+plus every
+.I ~/.claude*
+folder with a signed-in account.
+The file is
+.IR ~/.config/jaiv/config.toml ;
+.B jaiv doctor
+can write one.
+Keys and section names are in Spanish.
+.TP
+.B idioma
+.B """es"""
+or
+.BR """en""" :
+the language of the whole interface.
+It wins over the environment.
+.TP
+.B [[cuenta]]
+One block per account:
+.B config_dir
+(required),
+.BR nombre ,
+.BR alias ,
+.B color
+.RB ( azul ,
+.BR naranja ,
+.BR violeta ,
+.BR oliva ,
+.B cafe
+or
+.BR rosa )
+and
+.B comando
+(the command that runs
+.IR /usage ).
+.TP
+.B [[maquina]]
+A remote machine, read over ssh:
+.BR nombre ,
+.B ssh
+(required) and
+.B cada_s
+(seconds between readings).
+jaiv runs
+.B ssh <host> jaiv \-\-json
+in the background, so jaiv must be in the non-interactive
+.B PATH
+of the remote user.
+.TP
+.B [uso]
+Plan usage:
+.B activo
+and
+.BR cada_s .
+.TP
+.B [delegador]
+The launcher of your workers:
+.B registro
+(its runs folder) and
+.B responder
+(the command that the
+.B r
+key runs).
+.TP
+.B [avisos]
+Desktop notifications:
+.B activo
+and
+.BR sonido .
+.TP
+.B [memoria]
+Memory view:
+.B activo
+and
+.BR cola .
+.TP
+.B [resumen]
+One-line summaries made with a small model; off unless
+.B cuenta
+is set.
+.TP
+.B [panel]
+.B tema
+is
+.BR oscuro ,
+.B claro
+or
+.BR contraste .
+.SH FILES
+.TP
+.I ~/.config/jaiv/config.toml
+The configuration.
+.TP
+.I ~/.local/state/jaiv/
+The state of jaiv, including
+.IR eventos.jsonl ,
+where
+.B jaiv hook
+records events.
+.TP
+.I <config_dir>/projects/
+The transcripts of each account.
+.SH ENVIRONMENT
+.TP
+.BR LC_ALL ", " LC_MESSAGES ", " LANG
+Choose the language when the configuration does not:
+a value starting with
+.B es
+gives Spanish, anything else gives English.
+With none of them set it is Spanish.
+.TP
+.B NO_COLOR
+When set, no color codes are printed.
+.SH EXIT STATUS
+.B 0
+on success.
+.B responder
+and
+.B detener
+exit with 1 when the worker is not found, is busy, is not running,
+or jaiv could not send the reply or stop it.
+They exit with 2 when called without their arguments.
+.SH SEE ALSO
+.BR claude (1)
+.SH LICENSE
+GNU General Public License, version 3.

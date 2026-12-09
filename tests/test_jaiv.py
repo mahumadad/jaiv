@@ -8042,5 +8042,177 @@ class PanelEnPty(Maquina):
         self.assertIn("? falta tu respuesta", antes)  # sin color, lo que te pide algo se sigue distinguiendo
 
 
+class Distribucion(unittest.TestCase):
+    """Lo que viaja con el script al instalarlo (brew, install.sh): --version, completions y man page."""
+    COMPLETIONS, MAN = REPO / "completions", REPO / "man/jaiv.1"
+
+    @staticmethod
+    def cuerpo(nombre):
+        return re.search(rf"\ndef {nombre}\(.*?\n\n\n", Path(SCRIPT).read_text(), re.S).group(0)
+
+    def subcomandos(self):
+        lineas = [ln.split("  #")[0] for ln in self.cuerpo("main").splitlines() if "argv[:1]" in ln]  # sin los comentarios
+        subs = set(re.findall(r'"(\w+)"', "\n".join(lineas)))
+        self.assertLessEqual({"responder", "detener", "hook", "doctor", "arbol"}, subs)  # el extractor sigue viendo el despacho
+        return sorted(subs)
+
+    def banderas(self):
+        banderas = set(re.findall(r'"(--?[A-Za-z][\w-]*)"', self.cuerpo("main") + self.cuerpo("panel")))
+        self.assertLessEqual({"-m", "--una", "--json", "--sin-uso", "-w", "-h", "--help"}, banderas)
+        return sorted(banderas | {"--version"})
+
+    def cli(self, *args):
+        with tempfile.TemporaryDirectory() as home:
+            return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True,
+                                  env={"HOME": home, "PATH": "/usr/bin:/bin"}, timeout=60)
+
+    def completar(self, *palabras):
+        """Lo que ofrece bash con la línea `jaiv <palabras>`, en un bash de verdad."""
+        prog = 'source "$1"; shift; COMP_WORDS=("$@"); COMP_CWORD=$(($#-1)); _jaiv; printf "%s\\n" "${COMPREPLY[@]}"'
+        r = subprocess.run(["/bin/bash", "-c", prog, "bash", str(self.COMPLETIONS / "jaiv.bash"), "jaiv", *palabras],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return r.stdout.split()
+
+    def test_version_imprime_el_nombre_y_la_version_sin_abrir_nada(self):
+        r = self.cli("--version")
+        self.assertRegex(r.stdout, r"^jaiv \d+\.\d+\.\d+\n$")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout, f"jaiv {m.__version__}\n")
+
+    def test_version_se_reconoce_con_otros_argumentos_y_la_ayuda_gana(self):
+        for args in (["--una", "--version"], ["-m", "5", "--version"], ["--version", "--json"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli(*args).stdout, f"jaiv {m.__version__}\n")
+        ayuda = self.cli("--version", "-h").stdout
+        self.assertIn("panel en vivo", ayuda)  # sin LANG la ayuda sale en español
+        self.assertNotIn(f"jaiv {m.__version__}", ayuda)
+
+    def test_las_completions_mencionan_cada_subcomando_y_cada_bandera(self):
+        for archivo in ("jaiv.zsh", "jaiv.bash"):
+            texto = (self.COMPLETIONS / archivo).read_text()
+            for palabra in self.subcomandos() + self.banderas():
+                with self.subTest(archivo=archivo, palabra=palabra):
+                    self.assertRegex(texto, rf"(?<![\w-]){re.escape(palabra)}(?![\w-])")
+
+    def test_bash_completa_subcomandos_y_banderas_en_su_lugar(self):
+        propias = [b for b in self.banderas() if b != "-w"]  # -w es solo de arbol
+        todo = self.completar("")
+        for palabra in self.subcomandos() + propias:
+            self.assertIn(palabra, todo)
+        self.assertNotIn("-w", todo)
+        self.assertEqual(self.completar("do"), ["doctor"])
+        self.assertEqual(self.completar("--u"), ["--una"])
+        self.assertEqual(self.completar("arbol", "-"), ["-w"])
+        self.assertEqual(sorted(self.completar("--una", "-")), propias)
+        self.assertEqual(self.completar("responder", "-"), [])
+        self.assertEqual(self.completar("-m", ""), [])  # espera un número
+        self.assertEqual(self.completar("arbol", "-w", ""), [])
+        self.assertEqual(self.completar("arbol", "-w", "-"), [])
+        self.assertEqual(self.completar("-m", "5", "--u"), ["--una"])
+        r = subprocess.run(["/bin/bash", "-c", 'source "$1"; complete -p jaiv', "bash", str(self.COMPLETIONS / "jaiv.bash")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "complete -F _jaiv jaiv")
+
+    def test_las_completions_son_sintaxis_valida(self):
+        self.assertEqual(subprocess.run(["/bin/bash", "-n", str(self.COMPLETIONS / "jaiv.bash")]).returncode, 0)
+        zsh = shutil.which("zsh")
+        self.assertIsNotNone(zsh)
+        r = subprocess.run([zsh, "-n", str(self.COMPLETIONS / "jaiv.zsh")], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertTrue((self.COMPLETIONS / "jaiv.zsh").read_text().startswith("#compdef jaiv\n"))
+
+    def definiciones(self, seccion):
+        """Los términos que define esa sección de la man page: sus líneas .B/.BI/.BR, sin comillas ni escapes."""
+        texto = self.MAN.read_text()
+        cuerpo = re.search(rf"^\.SH {seccion}\n(.*?)(?=^\.SH |\Z)", texto, re.S | re.M).group(1)
+        return "\n".join(ln for ln in cuerpo.splitlines() if ln.startswith(".B")).replace("\\-", "-").replace('"', " ")
+
+    def zsh(self, prog, *args):
+        r = subprocess.run([shutil.which("zsh"), "-f", "-c", prog, "zsh", *args], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return r.stdout.strip()
+
+    def test_zsh_registra_la_completion_con_source_tras_compinit(self):
+        prog = 'autoload -U compinit; compinit -u -D; source "$1"; print -r -- "$_comps[jaiv]"'
+        self.assertEqual(self.zsh(prog, str(self.COMPLETIONS / "jaiv.zsh")), "_jaiv")
+
+    def test_zsh_registra_la_completion_desde_el_fpath(self):
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(self.COMPLETIONS / "jaiv.zsh", Path(d) / "_jaiv")
+            prog = 'fpath=("$1" $fpath); autoload -U compinit; compinit -u -D; print -r -- "$_comps[jaiv]"'
+            self.assertEqual(self.zsh(prog, d), "_jaiv")
+
+    def tabular_en_zsh(self, linea):
+        """Lo que zsh muestra al pulsar dos veces Tab tras `linea`, con la completion cargada desde el fpath y en un pty."""
+        import pty, select
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            shutil.copy(self.COMPLETIONS / "jaiv.zsh", Path(d) / "_jaiv")
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.environ.update(HOME=home, TERM="dumb")
+                os.execv(shutil.which("zsh"), ["zsh", "-f", "-i"])
+            self.addCleanup(lambda: (os.close(fd), os.waitpid(pid, 0)))
+
+            def leer(segundos):
+                salida, fin = b"", time.time() + segundos
+                while time.time() < fin:
+                    if select.select([fd], [], [], 0.1)[0]:
+                        salida += os.read(fd, 65536)
+                return salida.decode(errors="replace")
+            leer(1)
+            os.write(fd, f'fpath=({d} $fpath); autoload -U compinit; compinit -u -D; PS1="PROMPT> "\n'.encode())
+            leer(1.5)
+            os.write(fd, f"{linea}\t\t".encode())
+            salida = leer(2)
+            os.write(fd, b"\x03exit\n")
+            return salida
+
+    def test_zsh_ofrece_los_subcomandos_solo_en_la_primera_posicion(self):
+        primera = self.tabular_en_zsh("jaiv ")
+        for sub in self.subcomandos():
+            self.assertIn(sub, primera)
+        segunda = self.tabular_en_zsh("jaiv --una ")
+        self.assertNotIn("responder", segunda)
+        self.assertNotIn("detener", segunda)
+
+    def test_la_man_page_define_subcomandos_banderas_y_secciones_de_la_config(self):
+        secciones = re.findall(r"\[\[?(\w+)\]\]?", m.TEXTOS["en"]["ayuda"].split("Accounts:")[1])  # las de la config, no [hours]
+        self.assertLessEqual({"cuenta", "maquina", "uso"}, set(secciones))
+        propias = [b for b in self.banderas() if b != "-w"]  # -w es de arbol
+        esperado = ((self.subcomandos(), "COMMANDS"), (propias, "OPTIONS"), (secciones, "CONFIGURATION"))
+        for palabras, seccion in esperado:
+            definidas = self.definiciones(seccion)
+            for palabra in palabras:
+                with self.subTest(seccion=seccion, palabra=palabra):
+                    self.assertRegex(definidas, rf"(?<![\w-])\[*{re.escape(palabra)}\]*(?![\w-])")
+        arbol = next(ln for ln in self.definiciones("COMMANDS").splitlines() if re.search(r"\barbol\b", ln))
+        self.assertIn("-w", arbol)  # -w es de arbol
+        self.assertIn("config.toml", self.MAN.read_text())
+        self.assertIn(m.__version__, next(ln for ln in self.MAN.read_text().splitlines() if ln.startswith(".TH ")))
+
+    def seccion_man(self, nombre):
+        return re.search(rf"^\.SH {nombre}\n(.*?)(?=^\.SH |\Z)", self.MAN.read_text(), re.S | re.M).group(1)
+
+    def test_la_man_page_dice_cuando_responder_y_detener_salen_con_1(self):
+        estado = self.seccion_man("EXIT STATUS")
+        self.assertRegex(estado, r"responder[\s\S]*detener[\s\S]*exit with 1")
+        for motivo in ("not found", "busy", "not running"):
+            self.assertIn(motivo, estado)
+
+    def test_la_man_page_describe_con_precision_banderas_terminal_y_doctor(self):
+        sinopsis = self.seccion_man("SYNOPSIS").replace("\\-", "-")
+        self.assertRegex(sinopsis, r"--json\n\.RB \[ -m")  # --json también lee -m
+        opciones = self.seccion_man("OPTIONS")
+        self.assertIn("also without a terminal", opciones)
+        self.assertRegex(self.seccion_man("DESCRIPTION"), r"standard output or standard input")
+        self.assertRegex(self.seccion_man("COMMANDS"), r"only if the hook is not (already )?active")
+
+    @unittest.skipUnless(shutil.which("mandoc"), "sin mandoc")
+    def test_la_man_page_pasa_el_lint_de_mandoc(self):
+        r = subprocess.run(["mandoc", "-T", "lint", str(self.MAN)], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
