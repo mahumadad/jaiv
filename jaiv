@@ -280,6 +280,39 @@ TEXTOS = {
         "llena.menos1": '<1 turno',
         "llena.uno": '~1 turno',
         "llena.n": '~{n} turnos',
+        "cfg.q_entero2": 'debe ser un entero ≥ 2',
+        "cfg.q_fraccion": 'debe ser un número mayor que 0 y hasta 1',
+        "cfg.q_positivo": 'debe ser un número mayor que 0',
+        "cfg.umbral_invalido": '{donde} {k}: {que}; uso el default',
+        "cfg.umbral_desconocido": '{donde} {k}: no es un umbral conocido; lo ignoro',
+        "cfg.umbral_global": '{donde} {k}: solo vale como global; lo ignoro',
+        "cfg.umbral_tabla": '{donde}: debe ser una tabla; lo ignoro',
+        "cfg.ventana_invalida": '[ventanas] {k}: debe ser un entero mayor que 0 (tokens); lo ignoro',
+        "cfg.ventanas_tabla": '[ventanas] debe ser una tabla; la ignoro',
+        "vel.card": ' · +{x}/min · compacta en {eta} min',
+        "vel.det": 'ctx +{x}/min · compacta en {eta} min',
+        "met.cache": 'caché {p}% leída',
+        "met.comp": 'contexto: {x}',
+        "met.comp_herramientas": 'herramientas {p}%',
+        "met.comp_lecturas": 'lecturas {p}%',
+        "met.comp_prompts": 'prompts {p}%',
+        "met.comp_respuestas": 'respuestas {p}%',
+        "met.comp_resumen": 'resumen {p}%',
+        "met.tiempo": 'tiempo: {x}',
+        "met.trabajando": 'trabajando {x}',
+        "met.esperandote": 'esperándote {x}',
+        "met.permiso": 'permiso {x}',
+        "met.compactaciones": 'compactaciones: {n} ({h}/h)',
+        "met.friccion": 'fricción {n}: preguntas {p} · denegados {d} · errores {e}',
+        "met.prs": 'PRs: {x}',
+        "met.pr_m": 'mergeados {n}',
+        "met.pr_c": 'cerrados sin merge {n}',
+        "met.pr_a": 'abiertos {n}',
+        "tarj.thrash": ' · thrashing',
+        "tarj.cache": 'caché {p}%',
+        "tarj.casi_loop": 'casi-loop ×{n}',
+        "cab.api_nd": 'API n/d',
+        "cu.ventana_nd": ' · $ n/d en la ventana',
         "fam.fuera": '↳ lanzado fuera de Claude',
         "fam.de": '↳ de «{x}»',
         "fam.trabajando": '{n} trabajando',
@@ -782,6 +815,39 @@ TEXTOS = {
         "llena.menos1": '<1 turn',
         "llena.uno": '~1 turn',
         "llena.n": '~{n} turns',
+        "cfg.q_entero2": 'must be an integer ≥ 2',
+        "cfg.q_fraccion": 'must be a number above 0 and up to 1',
+        "cfg.q_positivo": 'must be a number greater than 0',
+        "cfg.umbral_invalido": '{donde} {k}: {que}; using the default',
+        "cfg.umbral_desconocido": '{donde} {k}: not a known threshold; ignoring it',
+        "cfg.umbral_global": '{donde} {k}: only valid as a global; ignoring it',
+        "cfg.umbral_tabla": '{donde}: must be a table; ignoring it',
+        "cfg.ventana_invalida": '[ventanas] {k}: must be an integer greater than 0 (tokens); ignoring it',
+        "cfg.ventanas_tabla": '[ventanas] must be a table; ignoring it',
+        "vel.card": ' · +{x}/min · compacts in {eta} min',
+        "vel.det": 'ctx +{x}/min · compacts in {eta} min',
+        "met.cache": 'cache {p}% read',
+        "met.comp": 'context: {x}',
+        "met.comp_herramientas": 'tools {p}%',
+        "met.comp_lecturas": 'reads {p}%',
+        "met.comp_prompts": 'prompts {p}%',
+        "met.comp_respuestas": 'replies {p}%',
+        "met.comp_resumen": 'summary {p}%',
+        "met.tiempo": 'time: {x}',
+        "met.trabajando": 'working {x}',
+        "met.esperandote": 'waiting for you {x}',
+        "met.permiso": 'permission {x}',
+        "met.compactaciones": 'compactions: {n} ({h}/h)',
+        "met.friccion": 'friction {n}: questions {p} · denied {d} · errors {e}',
+        "met.prs": 'PRs: {x}',
+        "met.pr_m": 'merged {n}',
+        "met.pr_c": 'closed unmerged {n}',
+        "met.pr_a": 'open {n}',
+        "tarj.thrash": ' · thrashing',
+        "tarj.cache": 'cache {p}%',
+        "tarj.casi_loop": 'near-loop ×{n}',
+        "cab.api_nd": 'API n/a',
+        "cu.ventana_nd": ' · $ n/a in the window',
         "fam.fuera": '↳ launched outside Claude',
         "fam.de": '↳ from «{x}»',
         "fam.trabajando": '{n} working',
@@ -1254,6 +1320,36 @@ def validar_config(d):
             raise ValueError(que)
 
 
+def umbrales_validos(tabla, donde, global_):
+    """(los umbrales bien escritos de esa tabla, un aviso por cada uno que no): uno malo no tumba a los demás."""
+    if not isinstance(tabla, dict):
+        return {}, [t("cfg.umbral_tabla", donde=donde)]
+    buenos, avisos = {}, []
+    for k, v in tabla.items():
+        if k not in UMBRALES_DEF:
+            avisos.append(t("cfg.umbral_desconocido", donde=donde, k=k))
+        elif k == "ventana_costo_s" and not global_:  # la cabecera junta todas las cuentas
+            avisos.append(t("cfg.umbral_global", donde=donde, k=k))
+        elif not UMBRALES_DEF[k][1](v):
+            avisos.append(t("cfg.umbral_invalido", donde=donde, k=k, que=t(UMBRALES_DEF[k][2])))
+        else:
+            buenos[k] = v
+    return buenos, avisos
+
+
+def ventanas_validas(tabla):
+    """([ventanas] → {modelo sin «claude-»: tokens}, un aviso por cada modelo mal escrito)."""
+    if not isinstance(tabla, dict):
+        return {}, [t("cfg.ventanas_tabla")]
+    buenas, avisos = {}, []
+    for k, v in tabla.items():
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            buenas[k.removeprefix("claude-")] = v
+        else:
+            avisos.append(t("cfg.ventana_invalida", k=k))
+    return buenas, avisos
+
+
 def fijar_idioma(conf):
     global IDIOMA
     IDIOMA = conf.get("idioma") if conf.get("idioma") in IDIOMAS else None
@@ -1261,11 +1357,11 @@ def fijar_idioma(conf):
 
 def setup():
     """Cuentas, carpetas y ajustes: lo que dice la config y, para lo que no diga, lo que se detecta."""
-    global _PROYECTOS, _REGISTROS, TEMA
+    global _PROYECTOS, _REGISTROS, TEMA, UMBRALES, VENTANAS_CONFIG
     conf, error = leer_config()
     fijar_idioma(conf)  # uno inválido se avisa abajo y se usa LANG
     declaradas = conf.get("cuenta") or [{"config_dir": str(d)} for d in carpetas_detectadas()]
-    lista, nombres, letras = [], set(), set()
+    lista, nombres, letras, umbrales_cuenta = [], set(), set(), {}
     for i, x in enumerate(declaradas):
         d = expandir(x["config_dir"])
         nombre = base = str(x.get("alias") or x.get("nombre") or "").rstrip("?") or nombre_auto(d)  # «?» marca lo inferido
@@ -1274,6 +1370,8 @@ def setup():
             n += 1
             nombre = f"{base}-{n}"
         nombres.add(nombre)
+        if "umbrales" in x:
+            umbrales_cuenta[nombre] = x["umbrales"]
         letra = next((ch for ch in [*nombre.upper(), *"0123456789", *LETRAS.upper()] if ch.isalnum() and ch not in letras), "+")
         letras.add(letra)
         comando, falta = x.get("comando"), None
@@ -1312,6 +1410,16 @@ def setup():
             avisos_config.append(t("cfg.resumen_sin_comando", x=cuenta_r))
     if tema not in (None, "oscuro") and tema not in TEMAS:
         avisos_config.append(t("cfg.tema_inexistente", x=tema))
+    UMBRALES = {}
+    tablas = ([(None, conf["umbrales"], "[umbrales]")] if "umbrales" in conf else []) \
+        + [(n, tabla, f"[[cuenta]] {n}: umbrales") for n, tabla in umbrales_cuenta.items()]
+    for cuenta_u, tabla, donde in tablas:
+        UMBRALES[cuenta_u], avisos_u = umbrales_validos(tabla, donde, cuenta_u is None)
+        avisos_config += avisos_u
+    VENTANAS_CONFIG = {}
+    if "ventanas" in conf:
+        VENTANAS_CONFIG, avisos_v = ventanas_validas(conf["ventanas"])
+        avisos_config += avisos_v
     return {"ts": time.time(), "cuentas": lista, "maquinas": maquinas, "error": error, "avisos": avisos_config,
             "resumen": {"cuenta": resumen.get("cuenta"), "activo": resumen.get("activo", True)},
             "delegador": bool(RUNS or registros_), "responder": deleg.get("responder") or RESPONDER,
@@ -1745,7 +1853,7 @@ def cabecera(sid, info, estado, extra, eventos, nombre):
     """Línea de una sesión; agrega a eventos lo que merece aviso."""
     quieto = time.time() - info["mtime"]
     est = c(COLOR.get(estado, "0"), est_ui(estado))
-    if estado == "corriendo" and quieto > STALL_S:
+    if estado == "corriendo" and quieto > umbral("stall_s", (info["cuenta"] or "").rstrip("?")):
         est += c("31", t("est.colgado"))
         if quieto < AVISO_COLGADO_MAX:
             eventos.append((f"{sid}:colgado", t("arbol.sin_actividad", nombre=nombre, edad=edad(info["mtime"]))))
@@ -1787,7 +1895,9 @@ def render(horas, segs=None):
         if s is None:
             s = segs[ruta] = Seguidor(ruta)
         s.actualizar(mapa)
-        return {"cuenta": cuenta or quien.de(ruta.stem, s), "modelo": s.modelo, "input": corto(s.input) if s.input else "",
+        cuenta = cuenta or quien.de(ruta.stem, s)
+        s.cuenta_u = cuenta.rstrip("?")
+        return {"cuenta": cuenta, "modelo": s.modelo, "input": corto(s.input) if s.input else "",
                 "ultima": s.ultima, "loop": s.loop, "n_tools": s.n_tools, "mtime": s.mtime}
 
     def detalle(pref, info):
@@ -1969,9 +2079,39 @@ MODOS_QUE_PREGUNTAN = ("default", "acceptEdits", "plan")  # en bypass nunca hay 
 # entradas "user" que no son un pedido escrito pero ponen al modelo a trabajar
 DESPIERTAN = ("<task-notification>", "<command-message>", "<bash-input>", "<ci-monitor-event>", "<system-reminder>")
 BG_LANZADA = re.compile(r"Command running in background with ID: (\w+)\.")  # inicio del resultado de Bash
-# Ventana de contexto estimada: medida por el contexto máximo antes de compactar (semana al 2026-12-08):
-# fable-5-2 nunca pasó de ~171k → 200k; opus-5-5, opus-4-8 y sonnet-5-5 llegan a ~1M.
-VENTANA_200K = ("fable-5-2", "haiku")
+# Ventana de contexto: lo que ve compactarse el panel (ventanas.json), si no lo declarado en [ventanas], si no esta tabla de
+# modelos medidos (transcripts reales al 2026-12-10: los opus/fable/sonnet 5 y opus-4-7/4-8 pasan de 700k; opus-4-6 no pasa de ~200k)
+# y, para el resto, un default conservador que nunca queda por debajo del contexto ya visto.
+VENTANAS = {**dict.fromkeys(("opus-5-5", "opus-5", "opus-4-8", "opus-4-7", "fable-5", "fable-5-1", "sonnet-5-5", "sonnet-5"), 1_000_000),
+            "opus-4-6": 200_000}
+VENTANA_GRANDE = 1_000_000  # un modelo con más contexto que su ventana estimada tiene la grande
+VENTANA_DEFECTO = 200_000
+VENTANAS_CONFIG = {}    # [ventanas] de config.toml: modelo (sin «claude-») → tokens; lo fija setup()
+VENTANA_COSTO_S = 600   # el gasto por hora de la cabecera mira esto hacia atrás
+VENTANA_CTX_S = 600     # y la velocidad del contexto (ctx/min) también
+THRASH_S = 900          # dos compactaciones con menos que esto entre sí: compact thrashing
+CACHE_BAJO = 0.5        # con menos de esto de caché leída (sobre leída + creada) la sesión la recrea cada turno
+CACHE_MIN_USOS = 4      # y desde cuántas respuestas con usage se atreve a decirlo
+PERMISO_MIN_S = 60      # una herramienta de las que piden permiso que tarda más que esto, sin máximo declarado, esperó uno
+VEL_MAX_MIN = 60        # más lejos que esto, «compacta en ~N min» es ruido
+FRICCION_DENEGADO = 3   # peso de un permiso denegado en la fricción; una pregunta o un error pesan 1
+DENEGADO = re.compile(r"The user doesn't want to (?:proceed|take this action)|Permission (?:to use \S+|for this \w+) (?:has been|was) denied"
+                      r"|Auto mode could not evaluate this action and is blocking it")  # tú, el clasificador de auto mode o el safety check
+# [umbrales]: nombre → (constante de módulo con el default, cómo debe ser el valor, texto de qué se espera)
+_numero = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+UMBRALES_DEF = {
+    "loop_min": ("LOOP_MIN", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 2, "cfg.q_entero2"),
+    "ctx_alto": ("CTX_ALTO", lambda v: _numero(v) and 0 < v <= 1, "cfg.q_fraccion"),
+    "stall_s": ("STALL_S", lambda v: _numero(v) and v > 0, "cfg.q_positivo"),
+    "terminada_gris_s": ("TERMINADA_GRIS_S", lambda v: _numero(v) and v > 0, "cfg.q_positivo"),
+    "terminada_pliega_s": ("TERMINADA_PLIEGA_S", lambda v: _numero(v) and v > 0, "cfg.q_positivo"),
+    "ventana_costo_s": ("VENTANA_COSTO_S", lambda v: _numero(v) and v > 0, "cfg.q_positivo"),
+    "ventana_ctx_s": ("VENTANA_CTX_S", lambda v: _numero(v) and v > 0, "cfg.q_positivo"),
+    "thrash_s": ("THRASH_S", lambda v: _numero(v) and v > 0, "cfg.q_positivo"),
+    "cache_bajo": ("CACHE_BAJO", lambda v: _numero(v) and 0 < v <= 1, "cfg.q_fraccion"),
+}
+UMBRALES = {}  # cuenta (None: todas) → {umbral: valor}; lo fija setup() desde [umbrales] y [[cuenta]] umbrales
+
 MODO_CORTO = {"bypassPermissions": "bypass", "acceptEdits": "acceptEdits", "plan": "plan", "auto": "auto", "default": "default"}
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 RUIDO = "No response requested."  # respuesta de relleno del harness: no es un paso
@@ -2008,9 +2148,27 @@ def miles(n):
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
 
 
-def ventana_txt(n):
-    """La ventana de contexto es una estimación por modelo: ≈1M, ≈200k."""
-    return "≈" + miles(n).replace(".0M", "M")
+def ventana_txt(n, estimada=True):
+    """La ventana de contexto es una estimación por modelo: ≈1M, ≈200k; sin «≈» si la declaraste en [ventanas]."""
+    return ("≈" if estimada else "") + miles(n).replace(".0M", "M")
+
+
+def umbral(nombre, cuenta=None):
+    """Un umbral: el de la cuenta, si lo tiene en su config; si no el global de [umbrales] y si no el de siempre."""
+    for tabla in (UMBRALES.get(cuenta), UMBRALES.get(None)):
+        if tabla and nombre in tabla:
+            return tabla[nombre]
+    return globals()[UMBRALES_DEF[nombre][0]]
+
+
+def ventana_mayor(nombre):
+    """El mayor valor de ese umbral entre el global y los de las cuentas: lo que hay que recordar para servir a cualquiera."""
+    return max([umbral(nombre), *(t_[nombre] for t_ in UMBRALES.values() if nombre in t_)])
+
+
+def minutos_txt(n):
+    """Minutos de aquí a algo, a ojo: «<1» o «~8»."""
+    return "<1" if n < 0.5 else f"~{round(n)}"
 
 
 def dur(seg):
@@ -2107,6 +2265,16 @@ class Seguidor:
         self.pend_info = {}                                  # tool_use_id → (nombre, input, ts) en curso
         self.ult_info = None                                 # (nombre, input, ts) de la última herramienta
         self._por_id = {}
+        self.vivo = False                                    # tiene un proceso vivo (<config>/sessions/<pid>.json): lo fija recolectar
+        self.cuenta_u = None                                 # la cuenta de la sesión (sin «?»): de ella salen sus umbrales
+        self.ctx_hist = collections.deque()                  # (ts, contexto) de cada respuesta de la ventana, desde la última compactación
+        self.comp = collections.Counter()                    # bytes desde la última compactación: herramientas, lecturas, prompts, respuestas
+        self.n_usos, self.compact_ts = 0, []                 # respuestas con usage; cuándo se compactó
+        self.t_trabajo, self.t_pregunta, self.t_permiso, self._esp_turno, self._turno_contado, self._esp_fin = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        self.n_preguntas, self.n_denegados, self.fallos_tool = 0, 0, collections.Counter()
+
+    def umbral(self, nombre):
+        return umbral(nombre, self.cuenta_u)
 
     def actualizar(self, mapa):
         try:
@@ -2181,7 +2349,10 @@ class Seguidor:
                 self._nodo(ts, "!", t("est.api"))
             elif sub == "compact_boundary":
                 self.compactaciones += 1
+                self.compact_ts.append(ts or self.mtime)
                 self.ctx_fin.clear()  # el contexto vuelve a empezar: el ritmo de antes ya no sirve
+                self.ctx_hist.clear()
+                self.comp.clear()
                 meta = e.get("compactMetadata") if isinstance(e.get("compactMetadata"), dict) else {}
                 if meta.get("trigger") == "auto" and isinstance(meta.get("preTokens"), int):
                     anota_ventana(self.modelo, meta["preTokens"])
@@ -2213,6 +2384,11 @@ class Seguidor:
                         lanzada = info and info[1].get("run_in_background") and BG_LANZADA.match(texto_crudo([b]))
                         if lanzada:
                             self.bg[lanzada[1]] = ts or time.time()
+                        crudo = texto_crudo([b])
+                        if crudo:
+                            self.comp["lecturas" if info and info[0] == "Read" else "herramientas"] += len(crudo.encode())
+                        if info and ts:
+                            self._espera_de(info, ts)
                         n = self._por_id.get(b.get("tool_use_id"))
                         if n:
                             n["fin"], n["error"] = ts or time.time(), bool(b.get("is_error"))
@@ -2223,6 +2399,10 @@ class Seguidor:
                             if n["error"]:
                                 self.fallos.append((n["fin"], n["texto"]))
                                 self.n_fallos += 1
+                                if DENEGADO.search(crudo):
+                                    self.n_denegados += 1
+                                else:
+                                    self.fallos_tool[info[0] if info else "?"] += 1
                 if ids & self.pendientes.keys():  # el resultado de StructuredOutput no reabre una sesión cerrada
                     for i in ids:
                         if self.pendientes.pop(i, None) == "AskUserQuestion":
@@ -2236,10 +2416,16 @@ class Seguidor:
                 if self.fase in ("fin", "interrumpida", "error_final") and not e.get("isMeta") \
                         and texto_crudo(content).lstrip().startswith(DESPIERTAN):
                     self.fase, self.t_turno, self.t_fin = "pensando", ts or time.time(), 0.0  # se despertó solo: nadie lo hizo esperar
+                    self._esp_turno = 0.0
+                return
+            if e.get("isCompactSummary"):  # el resumen que deja una compactación está en el contexto, pero no es un pedido tuyo
+                self.comp["resumen"] += len(txt.encode())
                 return
             if e.get("isMeta") or txt.startswith("[structured-output-enforce]"):
                 self.fase, self.t_fin = "pensando", 0.0  # recordatorio interno: el modelo sigue, pero no es un pedido tuyo
                 return
+            if self.fase in ("pensando", "herramienta"):  # un turno que no cierra (interrupción, mensaje encolado) no pierde lo trabajado
+                self._cuenta_turno(ts)
             self.pendientes.clear()
             self.pend_cmd.clear()
             self.pend_info.clear()
@@ -2255,7 +2441,8 @@ class Seguidor:
             self.input = self.input or corto(txt, 300)
             self.primer = self.primer or txt[:2000]
             self.prompts.append((ts or self.mtime, txt[:8000]))
-            self.fase, self.t_turno = "pensando", ts or time.time()
+            self.comp["prompts"] += len(txt.encode())
+            self.fase, self.t_turno, self._esp_turno = "pensando", ts or time.time(), 0.0
             self.racha = 0  # repetir una herramienta porque lo pediste de nuevo no es un loop
             self._nodo(ts, "»", corto(txt, 200))
             return
@@ -2269,6 +2456,7 @@ class Seguidor:
             # una respuesta llega en varias entradas con el mismo id y su usage crece: se cuenta lo que sube, no cada entrada
             nuevo = tuple(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
             mid, visto = self._tok_msg
+            self.n_usos += not (mid and mid == msg.get("id"))
             visto = visto if mid and mid == msg.get("id") else (0, 0, 0, 0)
             sube = tuple(max(0, n - v) for n, v in zip(nuevo, visto))
             self._tok_msg = (msg.get("id"), tuple(max(n, v) for n, v in zip(nuevo, visto)))
@@ -2277,11 +2465,16 @@ class Seguidor:
             self.out = self.tok["out"]
             if ts and any(sube):
                 self.tok_franja[int(ts // TOK_FRANJA_S)] += sum(sube)
+            if ts:
+                self.ctx_hist.append((ts, self.ctx))
+                while ts - self.ctx_hist[0][0] > ventana_mayor("ventana_ctx_s"):  # lo que no entra en ninguna ventana no se guarda
+                    self.ctx_hist.popleft()
         cierre = False
         for b in content if isinstance(content, list) else ():
             if b.get("type") == "text" and (b.get("text") or "").strip() not in ("", RUIDO):
                 self.texto = corto(b["text"], 300)
                 self.texto_entero = b["text"].strip()[:8000]
+                self.comp["respuestas"] += len(b["text"].encode())
                 self._nodo(ts, "«", corto(b["text"], 200))
             elif b.get("type") in ("thinking", "redacted_thinking"):
                 razon = (b.get("thinking") or "").strip()
@@ -2304,7 +2497,7 @@ class Seguidor:
                 self.racha = self.racha + 1 if firma == self.prev else 1
                 self.prev = firma
                 self.ultima = resumen_herramienta(nombre, inp)
-                if self.racha >= LOOP_MIN:
+                if self.racha >= 2:
                     self.loop_txt = self.ultima
                 legible = inp.get("description") or ""
                 self.accion = f"{nombre}: {legible}" if legible else self.ultima
@@ -2312,6 +2505,7 @@ class Seguidor:
                     f = inp["file_path"]
                     self.archivos[f] = self.archivos.pop(f, 0) + 1
                 if nombre == "AskUserQuestion":
+                    self.n_preguntas += 1
                     qs = inp.get("questions") or []
                     if qs and isinstance(qs[0], dict):
                         ops = " / ".join(o.get("label", "") for o in qs[0].get("options") or [] if isinstance(o, dict))
@@ -2346,12 +2540,17 @@ class Seguidor:
 
     @property
     def loop(self):
-        return self.racha if self.racha >= LOOP_MIN and not self._es_sondeo() else 0
+        return self.racha if self.racha >= self.umbral("loop_min") and not self._es_sondeo() else 0
+
+    @property
+    def casi_loop(self):
+        """La herramienta idéntica repetida una vez (2.ª vez) sin llegar aún al LOOP; las esperas repetidas no cuentan."""
+        return self.racha if 2 <= self.racha < self.umbral("loop_min") and not self._es_sondeo() else 0
 
     @property
     def sondeo(self):
         """Mismo comando de espera o lento repetido sin errores: consulta periódica (CI), no un loop."""
-        return self.racha if self.racha >= LOOP_MIN and self._es_sondeo() else 0
+        return self.racha if self.racha >= self.umbral("loop_min") and self._es_sondeo() else 0
 
     def _es_sondeo(self):
         racha = [n for n in self.nodos if n["tipo"] in ("$", "⤷")][-self.racha:]
@@ -2366,6 +2565,13 @@ class Seguidor:
 
     def _cierra_turno(self, ts):
         self.fase, self.t_fin = "fin", ts or self.t_fin
+        self._cuenta_turno(ts)
+
+    def _cuenta_turno(self, ts):
+        """Suma al trabajo el turno que termina en ts, sin sus esperas; un mismo turno se cuenta una vez (el fin llega dos veces)."""
+        if self.t_turno and self.t_turno != self._turno_contado and ts and ts > self.t_turno:
+            self._turno_contado = self.t_turno
+            self.t_trabajo += max(0.0, ts - self.t_turno - self._esp_turno)
         if self.ctx and (not self.ctx_fin or self.ctx_fin[-1] != self.ctx):  # el fin llega dos veces (respuesta y turn_duration)
             self.ctx_fin.append(self.ctx)
 
@@ -2377,6 +2583,73 @@ class Seguidor:
             return None
         por_turno = sum(subidas) / len(subidas)
         return por_turno, max(0.0, (self.ventana_ctx - self.ctx) / por_turno)
+
+    def vel_ctx(self, ahora):
+        """(tokens por minuto que crece el contexto en la ventana, minutos hasta llenarla); None sin dos respuestas
+        separadas por un minuto o más, o con el contexto sin crecer."""
+        desde = ahora - self.umbral("ventana_ctx_s")
+        puntos = [p for p in self.ctx_hist if p[0] >= desde]
+        if len(puntos) < 2 or puntos[-1][0] - puntos[0][0] < 60 or puntos[-1][1] <= puntos[0][1]:
+            return None
+        por_min = (puntos[-1][1] - puntos[0][1]) / (puntos[-1][0] - puntos[0][0]) * 60
+        return por_min, max(0.0, (self.ventana_ctx - self.ctx) / por_min)
+
+    @property
+    def ratio_cache(self):
+        """Parte de la caché que se leyó (leída / leída + creada); None si la sesión no usó caché."""
+        total = self.tok["cr"] + self.tok["cc"]
+        return self.tok["cr"] / total if total else None
+
+    @property
+    def recrea_cache(self):
+        """Con unas cuantas respuestas y poca caché leída: recrea la caché en vez de aprovecharla."""
+        return self.n_usos >= CACHE_MIN_USOS and self.ratio_cache is not None and self.ratio_cache < self.umbral("cache_bajo")
+
+    def _espera_de(self, info, ts):
+        """Una herramienta que ya devolvió su resultado: si es una pregunta tuya o (de las que piden permiso, con la sesión
+        en un modo que pregunta y sin haber declarado cuánto puede tardar) estuvo parada más de PERMISO_MIN_S, esa espera
+        no fue trabajo del modelo."""
+        nombre, inp, t0 = info
+        espera = min(ts - t0, ESPERA_HUMANA_MAX_S)
+        if espera <= 0:
+            return
+        suma = max(0.0, ts - max(t0, self._esp_fin))  # herramientas en paralelo esperan lo mismo a la vez: se cuenta una vez
+        self._esp_fin = max(self._esp_fin, ts)
+        if nombre in ("AskUserQuestion", "ExitPlanMode"):
+            self.t_pregunta += suma
+        elif espera >= PERMISO_MIN_S and self.modo in MODOS_QUE_PREGUNTAN and self.entry != "sdk-cli" \
+                and nombre not in ("Agent", "Task") and not inp.get("run_in_background") \
+                and not (isinstance(inp.get("timeout"), (int, float)) and inp["timeout"] > SONDEO_S * 1000) \
+                and not ESPERA_LARGA.search(str(inp.get("command", ""))):
+            self.t_permiso += suma
+        else:
+            return
+        self._esp_turno += suma
+
+    def tiempos(self, ahora):
+        """(trabajando, esperándote, esperando un permiso) en segundos: lo trabajado cuenta los turnos sin esas esperas."""
+        trabajo, esperando = self.t_trabajo, self.espera_humana + self.t_pregunta
+        if self.fase in ("pensando", "herramienta") and self.t_turno:
+            fin = ahora if self.vivo else min(ahora, self.mtime + self.umbral("stall_s"))  # sin proceso, dejó de trabajar al dejar de escribir
+            preguntas = [t0 for nombre, _, t0 in self.pend_info.values() if nombre in ("AskUserQuestion", "ExitPlanMode")]
+            if preguntas:  # desde que te pregunta, el tramo es tuyo
+                fin = min(fin, min(preguntas))
+                esperando += min(ahora - min(preguntas), ESPERA_HUMANA_MAX_S)
+            trabajo += max(0.0, fin - self.t_turno - self._esp_turno)
+        return trabajo, esperando, self.t_permiso
+
+    def compact_por_hora(self, ahora):
+        return sum(1 for t_ in self.compact_ts if ahora - t_ < 3600)
+
+    def thrashing(self, ahora):
+        """Compactó dos veces con menos de THRASH_S entre una y otra (se llenó enseguida), la última hace menos de una hora."""
+        return len(self.compact_ts) >= 2 and ahora - self.compact_ts[-1] < 3600 \
+            and self.compact_ts[-1] - self.compact_ts[-2] < self.umbral("thrash_s")
+
+    @property
+    def friccion(self):
+        """Cuánto te estorbó la sesión: tus preguntas, los permisos que denegaste (pesan más) y los errores de herramientas."""
+        return self.n_preguntas + FRICCION_DENEGADO * self.n_denegados + sum(self.fallos_tool.values())
 
     def _terminadas(self, content):
         for bg in re.findall(r"<task-id>(\w+)</task-id>", texto_crudo(content)):
@@ -2403,11 +2676,18 @@ class Seguidor:
         return sum(n for franja, n in self.tok_franja.items() if (franja + 1) * TOK_FRANJA_S > desde)
 
     @property
+    def ventana_declarada(self):
+        return self.modelo in VENTANAS_CONFIG
+
+    @property
     def ventana_ctx(self):
+        if self.ventana_declarada:  # lo que dijiste tú manda sobre lo medido
+            return VENTANAS_CONFIG[self.modelo]
         visto = ventanas_vistas().get(self.modelo)
         if visto and self.ctx <= visto:  # con más contexto que eso, lo visto era de otra ventana
             return visto
-        return 200_000 if any(m in self.modelo for m in VENTANA_200K) else 1_000_000
+        estimada = VENTANAS.get(self.modelo, VENTANA_DEFECTO)
+        return estimada if self.ctx <= estimada else max(VENTANA_GRANDE, self.ctx)  # nunca menos de lo que ya se vio
 
     @property
     def frac_ctx(self):
@@ -2563,7 +2843,7 @@ def glifo_de(it, ahora):
     """(glifo, código SGR) del estado de la sesión; el peso va dentro del código."""
     clave = estado_visual(it, ahora)
     glifo, color, peso = ESTILOS[clave]
-    if clave == "terminada" and ahora - it["s"].mtime > TERMINADA_GRIS_S:  # lo ya entregado se apaga
+    if clave == "terminada" and ahora - it["s"].mtime > it["s"].umbral("terminada_gris_s"):  # lo ya entregado se apaga
         color, peso = "90", ""
     return glifo or SPINNER[int(ahora / TICK_S) % len(SPINNER)], f"{peso};{color}" if peso else color
 
@@ -2606,7 +2886,7 @@ def desde_transcript(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0,
     """→ (texto de estado, grupo, alarmas[]) según lo que dice el transcript."""
     quieto = ahora - seg.mtime
     alarmas = [f"LOOP×{seg.loop}"] if seg.loop else []
-    if seg.frac_ctx > CTX_ALTO and seg.fase != "vacía" and seg.entry != "sdk-cli":  # un headless no se compacta a mano
+    if seg.frac_ctx > seg.umbral("ctx_alto") and seg.fase != "vacía" and seg.entry != "sdk-cli":  # un headless no se compacta a mano
         alarmas.append("compactar")
     if worker and not corriendo(sid, procesos):
         est = estado_worker(sid, procesos, lanzado)
@@ -2653,7 +2933,7 @@ def desde_transcript(seg, sid, worker, procesos, subs_vivos, ahora, lanzado=0.0,
         return f"durmiendo (/loop) · despierta en {dur(falta)}", (0 if alarmas else 4), alarmas
     else:
         return en_reposo(seg, alarmas, quieto)
-    if quieto > STALL_S:
+    if quieto > seg.umbral("stall_s"):
         alarmas.append("¿colgado?")
     return est, (0 if alarmas or pide_permiso(est, seg.modo) else 1), alarmas
 
@@ -3729,7 +4009,7 @@ class Panel:
         self.avisos = collections.deque(maxlen=100)  # (t, mensaje, con sonido, sid o None), lo más nuevo primero
         self.rects, self.orden, self._cols = [], [], 1
         self._filas = []  # posiciones de self.orden en cada fila de la vista familias, para ↑↓
-        self.hist_costo = collections.deque(maxlen=400)  # (t, $ total) para el gasto por hora
+        self.hist_costo = collections.deque()  # (t, $ total) de la ventana del gasto por hora (ventana_costo_s)
         self.setup = setup()
         self.uso, self.memoria, self.agentes = Uso(self.setup), Memoria(self.setup), Agentes()
         self.prs = EstadoPR()
@@ -3885,10 +4165,13 @@ class Panel:
             sid = f.stem
             try:
                 s = self.seguidor(f, mapa)
+                cuenta = quien.de(sid, s)
+                s.cuenta_u = cuenta.rstrip("?")
                 worker = sid in padres
                 proc = proceso_vivo(archivos.get(sid, ()), claudes)
                 if proc and not vigente(proc, s, subs_mtime.get(sid, 0), sid, ahora, vista, eventos):
                     proc = None
+                s.vivo = bool(proc)
                 est, grupo, alarmas = clasificar(s, sid, worker, procesos, vivos_por_sesion.get(sid, 0), ahora,
                                                  lanzado.get(sid, 0), subs_mtime.get(sid, 0), proc)
                 necesita = "" if proc else necesita_de(sid, max(s.mtime, subs_mtime.get(sid, 0)), ahora, vista, eventos)
@@ -3896,7 +4179,6 @@ class Panel:
                     est, grupo = f"te necesita · {necesita}", 0
                 nombre = vista[sid][1].get("name") if sid in vista else None
                 nombre = nombre if isinstance(nombre, str) else None
-                cuenta = quien.de(sid, s)
                 carpeta_cuenta = carpetas.get(cuenta.rstrip("?"))
                 if s.modo == "bypassPermissions" and carpeta_cuenta:
                     if (carpeta_cuenta, s.cwd_inicial) not in guardas:
@@ -3923,6 +4205,7 @@ class Panel:
                 if meta.get("model"):
                     s.modelo = meta["model"].replace("claude-", "")
                 dueño = por_sid.get(padre)
+                s.cuenta_u = (dueño["cuenta"] if dueño else "?").rstrip("?")
                 if dueño:
                     s.modo = s.modo or dueño["s"].modo
                 est, grupo, alarmas = clasificar(s, f.stem, False, procesos, 0, ahora)
@@ -3977,6 +4260,8 @@ class Panel:
             self.cambios[it["sid"]] = (clave, 0.0) if antes is None else antes if antes[0] == clave else (clave, ahora)
         self.cambios = {sid: v for sid, v in self.cambios.items() if sid in self._por_sid}
         self.hist_costo.append((ahora, sum(it["s"].costo or 0 for it in items if not (it["extra"] or it["tipo"].startswith("⤷")))))
+        while ahora - self.hist_costo[0][0] > umbral("ventana_costo_s"):  # lo que ya no entra en la ventana no se guarda
+            self.hist_costo.popleft()
         for ruta in list(self.seg):  # los de la vista árbol llegan a 24 h: lo más viejo se suelta
             try:
                 viejo = ahora - ruta.stat().st_mtime > max(86400, ventana)
@@ -4014,12 +4299,20 @@ class Panel:
         n = round(ritmo[1])
         return t("llena.pre", x=miles(int(ritmo[0]))) + (t("llena.menos1") if ritmo[1] < 0.5 else t("llena.uno") if n == 1 else t("llena.n", n=n))
 
+    @staticmethod
+    def velocidad(s, ahora, activa):
+        """«· +12k/min · compacta en ~8 min» cuando el contexto pasa de la mitad y se llena en menos de una hora; si no, nada."""
+        vel = s.vel_ctx(ahora)
+        if not activa or not vel or s.frac_ctx <= 0.5 or vel[1] > VEL_MAX_MIN:  # una sesión quieta no crece
+            return ""
+        return t("vel.card", x=miles(int(vel[0])), eta=minutos_txt(vel[1]))
+
     def consejo_ctx(self, it):
         """Qué hacer con el contexto alto: a un headless no se le puede pedir /compact."""
         if "compactar" in it["alarmas"]:
             return t("tarj.compacta")
         s = it["s"]
-        if s.entry == "sdk-cli" and s.frac_ctx > CTX_ALTO and not it["tipo"].startswith("⤷"):
+        if s.entry == "sdk-cli" and s.frac_ctx > s.umbral("ctx_alto") and not it["tipo"].startswith("⤷"):
             return t("tarj.cierre")
         return ""
 
@@ -4036,6 +4329,13 @@ class Panel:
 
     def estado_de_pr(self, it, n):
         return self.prs.estado(it["s"].pr_url.get(n, ""))
+
+    def prs_de(self, it):
+        """(mergeados, cerrados sin merge, abiertos) de los PR del agente, según gh; None si no se sabe el estado de ninguno."""
+        estados = [e for n in it["s"].prs if (e := self.estado_de_pr(it, n))]
+        if not estados:
+            return None
+        return estados.count("mergeado"), estados.count("cerrado"), sum(e not in ("mergeado", "cerrado") for e in estados)
 
     def economia(self, fam):
         """Tokens y PR de una familia, y qué parte de los tokens gastó el orquestador (la raíz); None si aún no hay tokens."""
@@ -4151,14 +4451,18 @@ class Panel:
             return s.mtime
         return (s.t_fin or s.mtime) if est == "espera tu input" else None
 
+    @staticmethod
+    def activa(it):
+        """Trabajando ahora: esperar tu respuesta no es trabajar."""
+        return it["s"].fase in ("pensando", "herramienta") and it["grupo"] in (0, 1) and it["est"] not in ("te pregunta", "plan: espera OK")
+
     def lineas_de(self, it, ahora):
         s = it["s"]
         icono, color = glifo_de(it, ahora)
         repo = repo_de(s.cwd) if s.cwd else "?"
         lugar = repo + (f" · {s.rama}" if s.rama and s.rama != "HEAD" else "")
         alarmas = ("  " + " ".join(map(alarma_ui, it["alarmas"]))) if it["alarmas"] else ""
-        activo = s.fase in ("pensando", "herramienta") and it["grupo"] in (0, 1) \
-            and it["est"] not in ("te pregunta", "plan: espera OK")  # esperar tu respuesta no es trabajar
+        activo = self.activa(it)
         if it["est"] == "te pregunta" and s.pregunta:
             hacer = (f"? {s.pregunta}", "1;33")
         elif it["final"]:
@@ -4172,10 +4476,12 @@ class Panel:
         if s.loop:
             medio = (t("tarj.loop", n=s.loop, x=s.loop_txt), "1;31")
         else:
-            col = "1;31" if s.frac_ctx > CTX_ALTO else "33" if s.frac_ctx > 0.6 else "90"
+            col = "1;31" if s.frac_ctx > s.umbral("ctx_alto") else "33" if s.frac_ctx > 0.6 else "90"
             aviso = self.consejo_ctx(it)  # va antes de "out" y con barra corta, para que no se corte
-            medio = (f"ctx {barra(s.frac_ctx, 4 if aviso else 10)} {miles(s.ctx)}/{ventana_txt(s.ventana_ctx)}{self.llenado(s)}{aviso}"
-                     f" · out {miles(s.out)}" + (f" · {s.compactaciones} compact." if s.compactaciones else ""), col)
+            medio = (f"ctx {barra(s.frac_ctx, 4 if aviso else 10)} {miles(s.ctx)}/{ventana_txt(s.ventana_ctx, not s.ventana_declarada)}"
+                     f"{self.llenado(s) or self.velocidad(s, ahora, activo)}{aviso} · out {miles(s.out)}"
+                     + (f" · {s.compactaciones} compact." if s.compactaciones else "")
+                     + (t("tarj.thrash") if s.thrashing(ahora) else ""), col)
         ritmo = (sparkline(s.t_tools, ahora) + t("tarj.ultimas", x=" ".join(s.recientes) or "—"), "36")
         tiempos = [t("tarj.sesion", x=dur((ahora if activo else s.mtime) - s.inicio)) if s.inicio else "⏱ —"]
         if activo and s.t_turno:
@@ -4184,6 +4490,10 @@ class Panel:
             tiempos.append(f"${s.costo:.2f}")
         if s.mas or s.menos:
             tiempos.append(f"+{s.mas}/−{s.menos}")
+        if s.recrea_cache:
+            tiempos.append(t("tarj.cache", p=round(s.ratio_cache * 100)))
+        if activo and s.casi_loop:
+            tiempos.append(t("tarj.casi_loop", n=s.casi_loop))
         if it["subs"]:
             tiempos.append(f"{it['subs']} subag.")
         # el pedido sobra si el título ya sale de él; su lugar lo ocupa el PR con su repo
@@ -4258,9 +4568,11 @@ class Panel:
         ahora = time.time()
         n = {g: sum(1 for it in self.items if it["grupo"] == g) for g in GRUPO_COLOR}
         total = self.hist_costo[-1][1] if self.hist_costo else 0
-        viejo = next((v for t, v in self.hist_costo if ahora - t <= 600), None)
-        t0 = next((t for t, v in self.hist_costo if ahora - t <= 600), ahora)
+        ventana = umbral("ventana_costo_s")
+        viejo = next((v for t, v in self.hist_costo if ahora - t <= ventana), None)
+        t0 = next((t for t, v in self.hist_costo if ahora - t <= ventana), ahora)
         por_hora = (total - viejo) / max(1, ahora - t0) * 3600 if viejo is not None and ahora - t0 > 60 else None
+        hay_costo = any(it["s"].costo is not None for it in self.items if not (it["extra"] or it["tipo"].startswith("⤷")))
         actividad = sparkline([t for it in self.items for t in it["s"].t_tools], ahora, 20)
         modos = [nom(VISTAS[self.vista]), nom(self.filtros()[self.filtro][0]), t("cab.orden", x=nom(ORDENES[self.orden_i][0]))]
         if self.agrupar:
@@ -4273,7 +4585,7 @@ class Panel:
         piezas = [(0, f"{time.strftime('%H:%M:%S')} ", "0"), (3, " · ".join(modos) + " · ", "0"),
                   (0, t("cab.agentes", n=len(its), m=len(self.items)), "0"),
                   # precio de API (no gasto de la suscripción) y solo de sesiones que ya escribieron cost-state
-                  (1, f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") + "  ", "0"),
+                  (1, (f"≈${total:.0f} API" + (f" ({por_hora:+.2f}/h)" if por_hora is not None else "") if hay_costo else t("cab.api_nd")) + "  ", "0"),
                   *self.pieza_tokens(),
                   *self.pieza_memoria(),
                   (5, actividad + "  ", "36"), (0, t("cab.necesitan", n=len(self.bandeja())), "33"), (2, t("cab.trabajando", n=n[1]), "36"),
@@ -4587,9 +4899,9 @@ class Panel:
             elif not d:
                 out.append(c("90", t("cu.leyendo") if self.uso.activo else t("cu.sin_datos")))
             g = collections.Counter(it["grupo"] for it in its)
-            costo = sum(it["s"].costo or 0 for it in its if not it["tipo"].startswith("⤷"))
+            costos = [it["s"].costo for it in its if not it["tipo"].startswith("⤷") and it["s"].costo is not None]
             out.append(t("cu.agentes_det", n=len(its)) + c("33", t("cu.atencion", n=g[0])) + " · " + c("36", t("cu.trabajando", n=g[1]))
-                       + " · " + c("35", t("cu.input", n=g[2])) + " · " + c("32", t("cu.terminados", n=g[3])) + t("cu.ventana", x=costo)
+                       + " · " + c("35", t("cu.input", n=g[2])) + " · " + c("32", t("cu.terminados", n=g[3])) + (t("cu.ventana", x=sum(costos)) if costos else t("cu.ventana_nd"))
                        + t("cu.tok24", x=miles(self._tok24[0][cuenta])))
             # qué orquesta esta cuenta: familias cuya raíz es de esta cuenta, con sus miembros por cuenta
             raices = {it["fam"] for it in self.items if it["fam"] and it["sid"] == it["fam"] and it["cuenta"].rstrip("?") == cuenta}
@@ -4938,6 +5250,33 @@ class Panel:
                 out.append(c("90", t("razon.oculta", n=s.razon_oculta)))
         return out
 
+    def lineas_metricas(self, it, ahora):
+        """Las métricas de la sesión (contexto, caché, tiempo, compactaciones, fricción, PR): solo las que tienen algo que decir."""
+        s, out = it["s"], []
+        vel = s.vel_ctx(ahora) if self.activa(it) else None
+        cache = s.ratio_cache
+        out.append(" · ".join(x for x in (t("vel.det", x=miles(int(vel[0])), eta=minutos_txt(vel[1])) if vel else "",
+                                          t("met.cache", p=round(cache * 100)) if cache is not None else "") if x))
+        total = sum(s.comp.values())
+        if total:
+            partes = [t(f"met.comp_{k}", p=round(s.comp[k] * 100 / total)) for k in ("herramientas", "lecturas", "prompts", "respuestas", "resumen") if s.comp[k]]
+            out.append(t("met.comp", x=" · ".join(partes)))
+        trabajando, esperando, permiso = s.tiempos(ahora)
+        if trabajando or esperando or permiso:
+            out.append(t("met.tiempo", x=" · ".join([t("met.trabajando", x=dur(trabajando))]
+                                                    + ([t("met.esperandote", x=dur(esperando))] if esperando else [])
+                                                    + ([t("met.permiso", x=dur(permiso))] if permiso else []))))
+        if s.compactaciones:
+            out.append(t("met.compactaciones", n=s.compactaciones, h=s.compact_por_hora(ahora)) + (t("tarj.thrash") if s.thrashing(ahora) else ""))
+        friccion = ([t("met.friccion", n=s.friccion, p=s.n_preguntas, d=s.n_denegados, e=sum(s.fallos_tool.values()))] if s.friccion else []) \
+            + ([f"churn +{s.mas}/−{s.menos}"] if s.mas or s.menos else [])
+        if friccion:
+            out.append(" · ".join(friccion))
+        prs = self.prs_de(it)
+        if prs:
+            out.append(t("met.prs", x=" · ".join(t(k, n=n) for k, n in zip(("met.pr_m", "met.pr_c", "met.pr_a"), prs) if n)))
+        return [x for x in out if x]
+
     def dib_pasos(self, it, W, H, ahora):
         """Los pasos de la sesión, con la respuesta del worker, lo que editó y lo que falló arriba."""
         s, cab = it["s"], []
@@ -4948,10 +5287,11 @@ class Panel:
                                                                          for f, n in reversed(s.archivos.items())), W)))
         if s.fallos:
             cab.append(c("31", ajustar(t("det.fallaron") + " · ".join(f for _, f in list(s.fallos)[-4:]), W)))
-        if len(cab) < H:
+        met = [c("90", ajustar(l, W)) for l in self.lineas_metricas(it, ahora)]  # las métricas de la sesión cierran el cuerpo
+        if len(cab) + len(met) < H:
             self.scroll = 0  # no se desplaza: lo que sobre de ↓ no se guarda (el bloque de la pregunta ya tomó lo suyo)
-            return cab + self.dib_grafo(it, W, H - len(cab), ahora)
-        return self.desplazar(cab + self.dib_grafo(it, W, len(s.nodos), ahora), H)  # no cabe: todo desplazable
+            return cab + self.dib_grafo(it, W, H - len(cab) - len(met), ahora) + met
+        return self.desplazar(cab + self.dib_grafo(it, W, len(s.nodos), ahora) + met, H)  # no cabe: todo desplazable
 
     def desplazar(self, texto, alto):
         """La parte visible según el scroll; si no cabe todo, la última fila dice dónde vas."""
@@ -5466,7 +5806,7 @@ class Panel:
 
     def plegada(self, it, ahora):
         """Una terminada hace rato, sin fijar ni elegida, se pliega en la línea «… N terminadas» de la grilla."""
-        return (not self.ver_todas and estado_visual(it, ahora) == "terminada" and ahora - it["s"].mtime > TERMINADA_PLIEGA_S
+        return (not self.ver_todas and estado_visual(it, ahora) == "terminada" and ahora - it["s"].mtime > it["s"].umbral("terminada_pliega_s")
                 and it["sid"] not in self.fijadas and it["sid"] != self.sel_sid)
 
     def con_plegadas(self, cuerpo, n, W):

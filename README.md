@@ -52,6 +52,20 @@ errors. A card shows how long it has been waiting for you ("esperando 3m"), and 
 before the reset (it uses the readings jAIv already keeps in `uso.tsv`). The context window is learned from automatic
 compactions (`ventanas.json`) instead of a fixed table, and cards past half of it say how many turns are left.
 
+**Session metrics.** The detail's *steps* tab ends with the numbers of that session (after the steps), each line only when it has something
+to say: `ctx +12k/min · compacta en ~8 min` (growth of the context over the last 10 minutes, only while the session is working; a card past half of its window
+shows it when it does not already say how many turns are left), cache read share (`caché 90% leída`; the card shows a dim
+`caché 31%` on a session that re-creates its cache instead of reading it), what the context is made of since the last
+compaction (tools, file reads, your prompts, replies and the compaction summary; by bytes), where the wall time went (`working · waiting for you ·
+permission`, the last one estimated from tools that sat longer than a minute in a mode that asks), compactions per hour
+with a `thrashing` warning when it compacted twice within 15 minutes, friction (`fricción 7: preguntas 2 · denegados 1 ·
+errores 2`: questions it asked you, permissions denied count 3, whether by you, by auto mode's classifier or by Claude Code's safety check, and tool errors) next to the lines added and removed
+(from Claude Code's own `cost-state`), and the PRs of that agent as merged / closed without merging / open (only with
+`gh`). A card shows a dim `casi-loop ×2` when the same tool call repeats a second time, before the `LOOP` alarm at the
+third. The header says `API n/d` instead of `≈$0 API` when no session has written cost data (the cost shown is the price
+of the tokens as reported by Claude Code; it does not separate cached from uncached cost, because `cost-state` has only one
+figure per model). None of this reorders cards.
+
 **State at a glance.** Every state is a glyph, a color and a weight, always the three together, so color is never the only
 signal (and with `NO_COLOR` set the glyph still tells them apart): `?` bold yellow needs you, `!` bold red alarm, `✗` bold
 red failed, a spinner when working, `◑` waiting for subagents or background tasks, dim `○` waiting for your input, green
@@ -173,6 +187,12 @@ activo = true
 
 [panel]
 tema = "oscuro"                  # oscuro (default), claro or contraste
+
+[umbrales]                       # optional: thresholds that used to be fixed (see "Thresholds" below)
+loop_min = 3
+
+[ventanas]                       # optional: context window per model, in tokens
+"opus-5-5" = 1000000
 ```
 
 **Language.** `idioma = "es"` or `"en"` in `config.toml` wins. Without it, jAIv looks at `LC_ALL`, `LC_MESSAGES` and `LANG`
@@ -181,6 +201,28 @@ is Spanish, as it always was. An invalid `idioma` is reported by `jaiv doctor` a
 covers the panel, `--una`, `--help`, `jaiv doctor`, the alerts and the messages of every subcommand. Config keys, view
 names used as arguments and the subcommands (`responder`, `detener`, `arbol`) keep their Spanish names. Worker states
 that come from a launcher's own output are shown as it wrote them unless jAIv knows them.
+
+**Thresholds and context windows.** `[umbrales]` sets the limits jAIv used to hard-code. A `[[cuenta]]` can override any of
+them for its own sessions with an inline table (`umbrales = { loop_min = 5 }`) or a sub-table (`[cuenta.umbrales]`); the
+account's value wins over the global one, which wins over the default. A wrong value (or an unknown name) is reported by
+`jaiv doctor` and that one key keeps its default; the others still apply.
+
+| key | default | meaning |
+|---|---|---|
+| `loop_min` | `3` | identical tool calls in a row (integer ≥ 2) before `LOOP`; from the second repetition up to `loop_min − 1` shows the dim `casi-loop` |
+| `ctx_alto` | `0.8` | share of the context window past which a card asks to compact (0 to 1) |
+| `stall_s` | `300` | seconds without writing before a running session is flagged `¿colgado?` |
+| `terminada_gris_s` | `300` | seconds after which a finished card turns from green to gray |
+| `terminada_pliega_s` | `900` | seconds after which a finished card folds into `… N terminadas` |
+| `ventana_ctx_s` | `600` | how far back the context speed (`+12k/min`) looks |
+| `thrash_s` | `900` | two compactions closer than this are `thrashing` |
+| `cache_bajo` | `0.5` | below this share of cache read the card marks the session (0 to 1) |
+| `ventana_costo_s` | `600` | how far back the cost per hour of the header looks (global only: the header sums all accounts) |
+
+`[ventanas]` maps a model name (as the card shows it, `opus-5-5`; a leading `claude-` is accepted) to its context window in
+tokens. What you declare wins and is shown without the `≈`. Otherwise jAIv uses what it saw an automatic compaction
+reach (`ventanas.json`), then a small table of measured models (the Opus, Fable and Sonnet 5 family and Opus 4.7 and 4.8: 1M; Opus 4.6: 200k) and, for any other
+model, a conservative 200k that is never smaller than the context already seen (past 200k it counts as 1M, with `≈`).
 
 jAIv removes `CLAUDE_CONFIG_DIR` from the environment before it runs `comando`, so for any account other than
 `~/.claude` that command must set it itself. The usual way is a one-line wrapper, here `~/.local/bin/claude-work`:
@@ -372,8 +414,10 @@ jAIv only reads local files and opens no network connection of its own. The exce
   change may break a view until jAIv is updated.
 - The `/usage` parser expects the English output (`Current session: 34% used · resets …`). Other formats show as
   "sin datos de uso".
-- Context windows are estimated per model name (about 1M tokens, 200k for Haiku and one Fable model). The cost shown
-  is the API price of the tokens, not what a subscription charges.
+- Transcripts do not carry the context window, so it is estimated (see `[ventanas]`): a model that is not in its table, that jAIv has not
+  seen compact and that you did not declare counts as 200k until its context passes that. The cost shown is the API price of the tokens, not what a
+  subscription charges. The wall-time split attributes to permissions only tools that sat for over a minute in a mode that
+  asks; the real wait is not in the transcript.
 - Tested on macOS. On Linux the code paths exist (memory from `/proc/meminfo`, `notify-send`, `wl-copy` or `xclip`)
   and the unit tests run there, but it has not been used on a real Linux desktop.
 - Click-to-focus from a notification works with Terminal.app, iTerm, Ghostty, WezTerm and VS Code; elsewhere the

@@ -261,6 +261,64 @@ is
 .B claro
 or
 .BR contraste .
+.TP
+.B [umbrales]
+Thresholds that were fixed.
+Each can also be set per account with
+.B umbrales = { ... }
+(or a
+.B [cuenta.umbrales]
+sub-table) inside
+.BR [[cuenta]] ;
+the account wins over the global value, which wins over the default.
+A wrong value or an unknown name is reported by
+.B jaiv doctor
+and that key keeps its default.
+.RS
+.TP
+.B loop_min
+Identical tool calls in a row before LOOP (integer, at least 2; default 3).
+From the second repetition up to one call before this shows a dim near-loop.
+.TP
+.B ctx_alto
+Share of the context window past which a card asks to compact
+(0 to 1; default 0.8).
+.TP
+.B stall_s
+Seconds without writing before a running session is flagged stalled
+(default 300).
+.TP
+.B terminada_gris_s
+Seconds after which a finished card turns gray (default 300).
+.TP
+.B terminada_pliega_s
+Seconds after which a finished card folds into a count (default 900).
+.TP
+.B ventana_ctx_s
+How far back the context speed looks (default 600).
+.TP
+.B thrash_s
+Two compactions closer than this are thrashing (default 900).
+.TP
+.B cache_bajo
+Below this share of cache read the card marks the session (0 to 1; default 0.5).
+.TP
+.B ventana_costo_s
+How far back the cost per hour in the header looks (default 600).
+Global only.
+.RE
+.TP
+.B [ventanas]
+Context window of a model, in tokens:
+.B """opus-5-5""" = 1000000
+(a leading
+.B claude-
+is accepted).
+What you declare wins and is shown without the approximation sign.
+Otherwise jaiv uses what it saw an automatic compaction reach,
+then a table of measured models,
+and for any other model 200000,
+never less than the context already seen.
 .SH FILES
 .TP
 .I ~/.config/jaiv/config.toml

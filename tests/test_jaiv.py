@@ -64,6 +64,16 @@ def iso(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
+def resultado_con(tid, texto_="", error=False, ts=None):
+    """Resultado de una herramienta con su contenido (y hora, si importa)."""
+    e = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": error, "content": texto_}]}}
+    return e | {"timestamp": ts} if ts else e
+
+
+def en(entrada, ts):
+    return entrada | {"timestamp": ts}
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -1116,6 +1126,332 @@ class ContextoCostoUso(Base):
         linea = sin_color(self.linea_uso([("semana", 100, reset_en(7290)), ("Fable", 27, reset_en(60))], W=80))
         self.assertRegex(linea, r"AGOTADA en 2h0[01]")
         self.assertLessEqual(len(linea), 80)
+
+
+def compacta_en(segundos, trigger="auto", pre=190_000):
+    return {"type": "system", "subtype": "compact_boundary", "timestamp": hace(segundos),
+            "compactMetadata": {"trigger": trigger, "preTokens": pre, "postTokens": 12000, "durationMs": 1000}}
+
+
+class MetricasDeSesion(Base):
+    """Velocidad y composición del contexto, caché, tiempo de pared, compactaciones, fricción, casi-loop y coste sin datos."""
+
+    def panel(self, entradas, sid="s1"):
+        self.sesion(sid, entradas)
+        p = m.Panel(30)
+        p.recolectar()
+        return p
+
+    def detalle(self, entradas, W=170):
+        p = self.panel(entradas)
+        p.detalle = "s1"
+        return "\n".join(sin_color(l) for l in p.pantalla(W, 60, interactivo=False))
+
+    def tarjeta(self, entradas, W=90):
+        p = self.panel(entradas)
+        return sin_color("\n".join(p.card(p.items[0], W, 0, False, time.time())))
+
+    # 1. velocidad de contexto
+    def crece(self, *puntos):
+        """Un turno por punto (segundos atrás, contexto)."""
+        return [user("x")] + [con_uso(f"m{k}", hace(seg), inp=ctx, stop="tool_use") for k, (seg, ctx) in enumerate(puntos)]
+
+    def test_velocidad_de_contexto_en_los_ultimos_10_minutos_y_minutos_hasta_compactar(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        s = self.seguir("s1", self.crece((500, 100_000), (200, 160_000)))
+        tokens_min, minutos = s.vel_ctx(time.time())
+        self.assertAlmostEqual(tokens_min, 12_000, delta=150)
+        self.assertAlmostEqual(minutos, 140_000 / 12_000, delta=0.3)
+
+    def test_un_punto_de_hace_mas_de_la_ventana_no_cuenta_en_la_velocidad(self):
+        s = self.seguir("s1", self.crece((1500, 10_000), (500, 100_000), (200, 160_000)))
+        self.assertAlmostEqual(s.vel_ctx(time.time())[0], 12_000, delta=150)  # con el de 1500 s saldría ~7k
+
+    def test_sin_dos_puntos_separados_un_minuto_o_sin_crecer_no_hay_velocidad(self):
+        for caso, puntos in (("uno", [(100, 100_000)]), ("pegados", [(100, 100_000), (70, 160_000)]),
+                             ("bajando", [(500, 160_000), (200, 100_000)]), ("viejos", [(5000, 100_000), (4000, 160_000)])):
+            with self.subTest(caso):
+                self.assertIsNone(self.seguir(f"s-{caso}", self.crece(*puntos)).vel_ctx(time.time()))
+
+    def test_una_compactacion_reinicia_la_velocidad(self):
+        s = self.seguir("s1", self.crece((500, 100_000), (400, 160_000)) + [compacta_en(300, "manual"), con_uso("m9", hace(100), inp=30_000)])
+        self.assertIsNone(s.vel_ctx(time.time()))
+        crece_tras = self.seguir("s2", self.crece((500, 10_000)) + [compacta_en(400, "manual"), con_uso("m9", hace(100), inp=60_000)])
+        self.assertIsNone(crece_tras.vel_ctx(time.time()))  # lo de antes de compactar no cuenta, aunque sea lo que haría crecer la recta
+
+    def test_la_tarjeta_dice_cuanto_crece_por_minuto_y_en_cuanto_compacta(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        self.assertIn("160k/≈300k · +12k/min · compacta en ~12 min", self.tarjeta(self.crece((500, 100_000), (200, 160_000)), W=100))
+
+    def test_si_la_tarjeta_ya_dice_los_turnos_para_llenarse_no_repite_con_la_velocidad(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        ent = [user("x"), con_uso("m0", hace(500), inp=100_000), con_uso("m1", hace(200), inp=160_000)]  # dos fines de turno: hay ritmo por turno
+        tarjeta = self.tarjeta(ent, W=100)
+        self.assertIn("+60k/turno", tarjeta)
+        self.assertNotIn("/min", tarjeta)
+
+    def test_con_menos_de_la_mitad_de_la_ventana_la_tarjeta_no_dice_la_velocidad(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        ent = self.crece((500, 100_000), (200, 130_000))  # 6k/min, se llenaría en ~28 min, pero va en 43 %
+        self.assertAlmostEqual(self.seguir("s1", ent).vel_ctx(time.time())[0], 6_000, delta=100)
+        self.assertNotIn("/min", self.tarjeta(ent, W=100))
+
+    def test_si_se_llenaria_en_mas_de_una_hora_la_tarjeta_no_dice_los_minutos(self):
+        ent = self.crece((500, 600_000), (200, 601_000))  # 200 tokens/min contra 400k libres
+        self.assertAlmostEqual(self.seguir("s1", ent).vel_ctx(time.time())[0], 200, delta=5)
+        self.assertNotIn("/min", self.tarjeta(ent, W=100))
+
+    def test_lejos_de_llenarse_la_tarjeta_no_habla_de_la_velocidad(self):
+        self.assertNotIn("/min", self.tarjeta(self.crece((500, 100_000), (200, 160_000)), W=100))  # 160k de 1M
+
+    # 2. composición del contexto
+    def conversacion(self):
+        return [user("p" * 600), tool("t1", "Read", {"file_path": "/a"}), resultado_con("t1", "r" * 6000),
+                tool("t2", "Bash", {"command": "ls"}), resultado_con("t2", "b" * 3000), texto("y" * 400)]
+
+    def test_composicion_del_contexto_por_bytes_desde_la_ultima_compactacion(self):
+        s = self.seguir("s1", self.conversacion())
+        self.assertEqual(dict(s.comp), {"lecturas": 6000, "herramientas": 3000, "prompts": 600, "respuestas": 400})
+        d = self.detalle(self.conversacion())
+        self.assertIn("contexto: herramientas 30% · lecturas 60% · prompts 6% · respuestas 4%", d)
+
+    def test_una_compactacion_vacia_la_composicion(self):
+        s = self.seguir("s1", self.conversacion() + [compacta_en(5), user("q" * 100)])
+        self.assertEqual(dict(s.comp), {"prompts": 100})
+
+    # 3. caché
+    def con_cache(self, cr, cc, n=4):
+        return [user("x")] + [con_uso(f"m{k}", hace(100 - k), cr=cr, cc=cc) for k in range(n)]
+
+    def test_ratio_de_cache_leida_contra_creada_en_el_detalle(self):
+        s = self.seguir("s1", self.con_cache(9000, 1000))
+        self.assertEqual(s.ratio_cache, 0.9)
+        self.assertIn("caché 90% leída", self.detalle(self.con_cache(9000, 1000)))
+
+    def test_una_respuesta_en_varias_entradas_cuenta_una_vez_para_decidir_si_recrea_cache(self):
+        s = self.seguir("s1", [user("x")] + [con_uso("m0", hace(100 - k), cr=1000, cc=9000) for k in range(6)])
+        self.assertEqual((s.n_usos, s.recrea_cache), (1, False))
+
+    def test_la_tarjeta_marca_tenue_solo_a_la_que_recrea_cache(self):
+        self.assertIn("caché 10%", self.tarjeta(self.con_cache(1000, 9000)))
+        self.assertNotIn("caché", self.tarjeta(self.con_cache(9000, 1000)))
+        self.assertNotIn("caché", self.tarjeta(self.con_cache(1000, 9000, n=3)))  # con tres respuestas aún no dice nada
+
+    # 4. tiempo de pared
+    def jornada(self, modo="default"):
+        b = time.time() - 3000
+        return b, [{"type": "permission-mode", "permissionMode": modo},
+                   user("haz X", ts=iso(b)), en(tool("e1", "Edit", {"file_path": "/r/a.py"}), iso(b + 10)),
+                   resultado_con("e1", "ok", ts=iso(b + 100)), en(texto("listo"), iso(b + 110)),
+                   user("sigue", ts=iso(b + 410)),
+                   en(tool("q1", "AskUserQuestion", {"questions": [{"question": "¿A?", "options": [{"label": "x"}]}]}), iso(b + 420)),
+                   resultado_con("q1", "ok", ts=iso(b + 450)), en(texto("fin"), iso(b + 460))]
+
+    def test_el_tiempo_se_reparte_en_trabajando_esperandote_y_permiso(self):
+        b, ent = self.jornada()
+        self.assertEqual(self.seguir("s1", ent).tiempos(b + 500), (40, 330, 90))  # 330 = 300 entre turnos + 30 de la pregunta
+        self.assertEqual(self.seguir("s2", self.jornada("bypassPermissions")[1]).tiempos(b + 500), (130, 330, 0))
+
+    def test_lo_que_tarda_pero_no_es_un_permiso_se_cuenta_como_trabajo(self):
+        casos = (("rapida", "Edit", {"file_path": "/a"}, 10), ("maximo declarado", "Bash", {"command": "npm test", "timeout": 300000}, 120),
+                 ("subagente", "Agent", {"description": "busca"}, 120), ("segundo plano", "Bash", {"command": "npm test", "run_in_background": True}, 120),
+                 ("espera larga", "Bash", {"command": "sleep 100"}, 120))
+        for caso, nombre, inp, tarda in casos:
+            with self.subTest(caso):
+                b = time.time() - 3000
+                ent = [{"type": "permission-mode", "permissionMode": "default"}, user("x", ts=iso(b)), en(tool("t1", nombre, inp), iso(b + 10)),
+                       resultado_con("t1", "ok", ts=iso(b + 10 + tarda)), en(texto("listo"), iso(b + 20 + tarda))]
+                self.assertEqual(self.seguir(f"s-{caso}", ent).tiempos(b + 500), (20 + tarda, 0, 0))
+
+    def test_un_comando_parado_en_un_modo_que_pregunta_cuenta_como_permiso_y_en_bypass_o_headless_no(self):
+        b = time.time() - 3000
+        for modo, entry, permiso in (("default", "cli", 120), ("acceptEdits", "cli", 120), ("bypassPermissions", "cli", 0), ("default", "sdk-cli", 0)):
+            with self.subTest(modo=modo, entry=entry):
+                ent = [{"type": "permission-mode", "permissionMode": modo}, user("x", ts=iso(b), entry=entry),
+                       en(tool("t1", "Bash", {"command": "rm x"}, entry=entry), iso(b + 10)), resultado_con("t1", "ok", ts=iso(b + 130)),
+                       en(texto("listo", entry=entry), iso(b + 140))]
+                self.assertEqual(self.seguir(f"s-{modo}-{entry}", ent).tiempos(b + 500)[2], permiso)
+
+    def test_el_fin_de_turno_que_llega_dos_veces_cuenta_una(self):
+        b, ent = self.jornada()
+        cierre = en({"type": "system", "subtype": "turn_duration"}, iso(b + 110))
+        ent.insert(5, cierre)  # justo tras la primera respuesta final
+        self.assertEqual(self.seguir("s1", ent).tiempos(b + 500), (40, 330, 90))
+
+    def test_herramientas_en_paralelo_cuentan_el_permiso_una_vez(self):
+        b = time.time() - 3000
+        ent = [{"type": "permission-mode", "permissionMode": "default"}, user("x", ts=iso(b)),
+               *[en(tool(f"b{k}", "Bash", {"command": f"rm {k}"}), iso(b + 10)) for k in range(3)],
+               *[resultado_con(f"b{k}", "ok", ts=iso(b + 130)) for k in range(3)], en(texto("listo"), iso(b + 140))]
+        self.assertEqual(self.seguir("s1", ent).tiempos(b + 500), (20, 0, 120))
+
+    INTERRUPCION = {"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+
+    def test_un_turno_interrumpido_o_pisado_por_otro_pedido_conserva_lo_trabajado(self):
+        b = time.time() - 3000
+        casos = (("interrumpido", [user("x", ts=iso(b)), en(self.INTERRUPCION, iso(b + 300)), user("otra", ts=iso(b + 400)),
+                                   en(texto("listo"), iso(b + 410))], 310),
+                 ("con una herramienta en curso", [user("x", ts=iso(b)), en(tool("t1", "Bash", {"command": "npm test"}), iso(b + 10)),
+                                                   en(self.INTERRUPCION, iso(b + 300)), user("otra", ts=iso(b + 400)), en(texto("listo"), iso(b + 410))], 310),
+                 ("pedido encolado", [user("x", ts=iso(b)), user("y", ts=iso(b + 100)), en(texto("listo"), iso(b + 150))], 150))
+        for caso, ent, trabajo in casos:
+            with self.subTest(caso):
+                self.assertEqual(self.seguir(f"s-{caso[:4]}", ent).tiempos(b + 500), (trabajo, 0, 0))
+
+    def resumen_en_medio(self):
+        b = time.time() - 3000
+        return b, [user("x", ts=iso(b)), en(tool("t1", "Read", {"file_path": "/a"}), iso(b + 10)), resultado_con("t1", "ok", ts=iso(b + 20)),
+                   en(compacta_en(0, "manual"), iso(b + 300)), user("R" * 500, ts=iso(b + 301), isCompactSummary=True),
+                   en(texto("listo"), iso(b + 700))]
+
+    def test_el_resumen_de_una_compactacion_no_es_un_pedido_ni_abre_un_turno(self):
+        b, ent = self.resumen_en_medio()
+        s = self.seguir("s1", ent)
+        self.assertEqual((len(s.prompts), s.input, dict(s.comp)), (1, "x", {"resumen": 500, "respuestas": 5}))
+        self.assertEqual(s.tiempos(b + 800), (700, 0, 0))
+        self.assertIn("resumen 100%", self.detalle(ent[:5]))  # hasta el resumen: es todo el contexto
+
+    def test_con_una_pregunta_pendiente_ese_tramo_es_esperandote_y_no_trabajo(self):
+        ahora = time.time()
+        ent = [user("x", ts=iso(ahora - 600)), en(tool("q1", "AskUserQuestion", {"questions": [{"question": "¿A?", "options": [{"label": "x"}]}]}),
+                                                  iso(ahora - 590))]
+        trabajando, esperando, _ = self.seguir("s1", ent).tiempos(ahora)
+        self.assertAlmostEqual(trabajando, 10, delta=3)
+        self.assertAlmostEqual(esperando, 590, delta=3)
+
+    def test_una_sesion_que_dejo_de_escribir_no_sigue_trabajando(self):
+        ahora = time.time()
+        ent = [user("x", ts=iso(ahora - 1600)), en(tool("b1", "Bash", {"command": "npm test"}), iso(ahora - 1500))]
+        s = self.seguir("s1", ent, edad_s=1500)  # su proceso murió: 100 s de trabajo más lo que tarda en darse por colgada
+        self.assertAlmostEqual(s.tiempos(ahora)[0], 100 + m.STALL_S, delta=5)
+
+    FRASES_DENEGADO = ("The user doesn't want to proceed with this tool use. The tool use was rejected",
+                       "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.",
+                       "Permission to use Bash has been denied.",
+                       "Permission for this action was denied by the Claude Code auto mode classifier. Reason: Blocked by classifier.",
+                       "Permission for this command was denied by a built-in Claude Code safety check, not by the user.",
+                       "Auto mode could not evaluate this action and is blocking it for safety")
+
+    def test_cada_frase_de_denegacion_cuenta_como_denegado_y_no_como_error(self):
+        for k, frase in enumerate(self.FRASES_DENEGADO):
+            with self.subTest(frase[:50]):
+                s = self.seguir(f"s{k}", [user("x"), tool("d1", "Bash", {"command": "rm x"}), resultado_con("d1", frase, error=True)])
+                self.assertEqual((s.n_denegados, dict(s.fallos_tool)), (1, {}))
+
+    def test_un_clasificador_que_no_pudo_responder_es_un_error_y_no_una_denegacion(self):
+        s = self.seguir("s1", [user("x"), tool("d1", "Bash", {"command": "ls"}),
+                              resultado_con("d1", "Error: claude-opus-5-5 is temporarily unavailable, so auto mode cannot determine the safety of Bash right now.",
+                                            error=True)])
+        self.assertEqual((s.n_denegados, dict(s.fallos_tool)), (0, {"Bash": 1}))
+
+    def test_el_costo_de_un_subagente_no_saca_a_la_cabecera_de_n_d(self):
+        self.sesion(RAIZ, [user("x")])
+        sub = self.proj / RAIZ / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-cafe.jsonl").write_text("".join(json.dumps(e) + "\n" for e in (
+            {"type": "cost-state", "totalCostUSD": 2.0}, user("busca", entry="sdk-cli"), tool("t1", "Read", entry="sdk-cli"))))
+        p = m.Panel(30)
+        p.recolectar()
+        self.assertIn("cafe", [it["sid"] for it in p.items])
+        self.assertIn("API n/d", sin_color(p.cabecera(p.items, 250)))
+
+    def test_velocidad_solo_en_una_sesion_activa(self):
+        m.anota_ventana("opus-5-5", 300_000)
+        activa = self.crece((500, 100_000), (200, 160_000))
+        self.assertIn("compacta en ~12 min", self.detalle(activa))
+        quieta = activa + [texto("listo")]
+        self.assertNotIn("/min", self.tarjeta(quieta, W=100))
+        self.assertNotIn("compacta en", self.detalle(quieta))
+
+    def test_el_turno_en_curso_cuenta_como_trabajando_hasta_ahora(self):
+        b = time.time() - 100
+        s = self.seguir("s1", [user("x", ts=iso(b))])
+        self.assertAlmostEqual(s.tiempos(time.time())[0], 100, delta=3)
+
+    def test_el_detalle_dice_el_reparto_del_tiempo(self):
+        b, ent = self.jornada()
+        self.assertIn("tiempo: trabajando 40s · esperándote 5m · permiso 1m", self.detalle(ent))
+
+    # 5. compactaciones
+    def test_compactaciones_por_hora_y_thrashing_si_se_llena_enseguida(self):
+        s = self.seguir("s1", [user("x"), con_uso("m1", hace(1300), inp=100_000), compacta_en(1200), con_uso("m2", hace(900), inp=150_000),
+                               compacta_en(600)])
+        self.assertEqual(s.compact_por_hora(time.time()), 2)
+        self.assertTrue(s.thrashing(time.time()))
+        t_ = self.tarjeta([user("x"), compacta_en(1200), compacta_en(600)])
+        self.assertIn("2 compact. · thrashing", t_)
+        self.assertIn("compactaciones: 2 (2/h) · thrashing", self.detalle([user("x"), compacta_en(1200), compacta_en(600)]))
+
+    def test_compactar_de_vez_en_cuando_o_hace_mucho_no_es_thrashing(self):
+        for caso, ent in (("espaciadas", [compacta_en(5000), compacta_en(300)]), ("viejas", [compacta_en(9000), compacta_en(8700)]),
+                          ("una", [compacta_en(300)])):
+            with self.subTest(caso):
+                s = self.seguir(f"s-{caso}", [user("x")] + ent)
+                self.assertFalse(s.thrashing(time.time()))
+                self.assertNotIn("thrashing", self.tarjeta([user("x")] + ent))
+        self.assertEqual(self.seguir("s", [user("x"), compacta_en(5000), compacta_en(300)]).compact_por_hora(time.time()), 1)
+
+    # 8. fricción
+    def test_friccion_de_la_sesion_con_preguntas_denegados_y_errores(self):
+        pregunta = lambda k: tool(f"q{k}", "AskUserQuestion", {"questions": [{"question": "¿A?", "options": [{"label": "x"}]}]})
+        ent = [user("x"), cost_state(12, 3), pregunta(1), resultado_con("q1", "ok"), pregunta(2), resultado_con("q2", "ok"),
+               tool("d1", "Bash", {"command": "rm x"}),
+               resultado_con("d1", "The user doesn't want to proceed with this tool use. The tool use was rejected", error=True),
+               tool("d2", "Edit", {"file_path": "/a"}), resultado_con("d2", "Permission to use Edit has been denied.", error=True),
+               tool("f1", "Bash", {"command": "false"}), resultado_con("f1", "exit 1", error=True),
+               tool("f2", "Read", {"file_path": "/a"}), resultado_con("f2", "no existe", error=True)]
+        s = self.seguir("s1", ent)
+        self.assertEqual((s.n_preguntas, s.n_denegados, dict(s.fallos_tool)), (2, 2, {"Bash": 1, "Read": 1}))
+        self.assertEqual(s.friccion, 2 + 3 * 2 + 2)
+        self.assertIn("fricción 10: preguntas 2 · denegados 2 · errores 2 · churn +12/−3", self.detalle(ent))
+
+    def test_sin_friccion_ni_churn_el_detalle_no_dice_nada(self):
+        d = self.detalle([user("x"), tool("t1", "Read", {"file_path": "/a"}), resultado_con("t1", "ok")])
+        self.assertNotIn("fricción", d)
+        self.assertNotIn("churn", d)
+
+    # 9. casi-loop
+    def repite(self, n, nombre="Read", inp=None):
+        inp = inp or {"file_path": "/a"}
+        return [user("x")] + [e for k in range(n) for e in (tool(f"t{k}", nombre, inp), resultado(f"t{k}"))]
+
+    def test_la_segunda_repeticion_es_casi_loop_y_la_tercera_loop(self):
+        casi = self.seguir("a", self.repite(2))
+        self.assertEqual((casi.casi_loop, casi.loop), (2, 0))
+        self.assertIn("casi-loop ×2", self.tarjeta(self.repite(2)))
+        loop = self.seguir("b", self.repite(3))
+        self.assertEqual((loop.casi_loop, loop.loop), (0, 3))
+        self.assertNotIn("casi-loop", self.tarjeta(self.repite(3)))
+        self.assertEqual(self.seguir("c", self.repite(1)).casi_loop, 0)
+
+    def test_una_sesion_que_ya_termino_no_muestra_casi_loop(self):
+        self.assertNotIn("casi-loop", self.tarjeta(self.repite(2) + [texto("listo")]))
+
+    def test_una_espera_repetida_no_es_casi_loop(self):
+        self.assertEqual(self.seguir("s", self.repite(2, "Bash", {"command": "sleep 90 && gh pr checks 1"})).casi_loop, 0)
+
+    def test_las_metricas_nuevas_salen_en_ingles(self):
+        self.addCleanup(setattr, m, "IDIOMA", None)
+        m.CONFIG.write_text('idioma = "en"\n')  # Panel() fija el idioma desde la config
+        self.assertIn("time: working 40s · waiting for you 5m · permission 1m", self.detalle(self.jornada()[1]))
+        self.assertIn("near-loop ×2", self.tarjeta(self.repite(2)))
+        p = self.panel([user("x")])
+        self.assertIn("API n/a", sin_color(p.cabecera(p.items, 250)))
+
+    # 7. coste sin datos
+    def test_sin_datos_de_costo_la_cabecera_dice_nd_y_no_cero(self):
+        p = self.panel([user("x")])
+        cab = sin_color(p.cabecera(p.items, 250))
+        self.assertIn("API n/d", cab)
+        self.assertNotIn("$0", cab)
+
+    def test_con_un_costo_real_de_cero_la_cabecera_dice_cero(self):
+        p = self.panel([{"type": "cost-state", "totalCostUSD": 0.0}, user("x")])
+        self.assertIn("≈$0 API", sin_color(p.cabecera(p.items, 250)))
+
+
+def cost_state(mas, menos, total=1.0):
+    return {"type": "cost-state", "totalCostUSD": total, "totalLinesAdded": mas, "totalLinesRemoved": menos}
 
 
 SID_MEM = "12345678-aaaa-bbbb-cccc-1234567890ab"
@@ -3956,6 +4292,15 @@ class EstadoSegunProceso(Maquina):
         p.recolectar()
         return p, p._por_sid[sid]
 
+    def test_un_comando_largo_con_proceso_vivo_sigue_sumando_trabajo_y_sin_proceso_se_acota(self):
+        ahora = time.time()
+        largo = [user("haz X", ts=iso(ahora - 1600)), en(tool("t1", "Bash", {"command": "make build"}), iso(ahora - 1500))]
+        self.con_archivo("s1", "busy", largo, edad_s=1500)
+        self.sesion("s2", largo, edad_s=1500)  # sin archivo de proceso: cerrada
+        p, vivo = self.item("s1")
+        self.assertAlmostEqual(vivo["s"].tiempos(ahora)[0], 1600, delta=5)  # nada lo corta mientras su proceso viva
+        self.assertAlmostEqual(p._por_sid["s2"]["s"].tiempos(ahora)[0], 100 + m.STALL_S, delta=5)
+
     def test_waiting_con_permission_prompt_te_necesita_y_va_a_la_bandeja_y_a_los_avisos(self):
         self.con_archivo("s1", "waiting", [user("haz X"), tool("t1", "Bash", {"command": "rm x"})], waitingFor="permission prompt")
         p, it = self.item()
@@ -4529,6 +4874,27 @@ class UsoPorCuenta(Maquina):
         p.uso.datos = {"principal": {"ts": time.time(), "limites": [("semana", 72, reset_en(10 * 3600))], "extra": ""}}
         txt = "\n".join(sin_color(l) for l in p.dib_cuentas(200, 60))
         self.assertRegex(txt, r"semana .*72%.*\+6 %/h · 100 % en ~4h(?:39|40) ⚠ antes del reinicio \(en 9h")
+
+    def test_la_vista_de_cuentas_dice_nd_si_ninguna_sesion_trae_costo(self):
+        for entradas, esperado, ausente in (([dueno(UUID_P), user("x")], "n/d en la ventana", "$0.00"),
+                                            ([dueno(UUID_P), {"type": "cost-state", "totalCostUSD": 1.5}, user("x")], "$1.50 en la ventana", "n/d")):
+            with self.subTest(esperado):
+                self.sesion("s1", entradas)
+                p = m.Panel(30)
+                p.recolectar()
+                txt = "\n".join(sin_color(l) for l in p.dib_cuentas(200, 60))
+                self.assertIn(esperado, txt)
+                self.assertNotIn(ausente, txt)
+
+    def test_el_costo_de_un_subagente_no_se_suma_al_de_la_cuenta(self):
+        self.sesion(RAIZ, [dueno(UUID_P), {"type": "cost-state", "totalCostUSD": 1.5}, user("x")])
+        sub = self.proj / RAIZ / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-cafe.jsonl").write_text("".join(json.dumps(e) + "\n" for e in (
+            {"type": "cost-state", "totalCostUSD": 2.0}, user("busca", entry="sdk-cli"), tool("t1", "Read", entry="sdk-cli"))))
+        p = m.Panel(30)
+        p.recolectar()
+        self.assertIn("$1.50 en la ventana", "\n".join(sin_color(l) for l in p.dib_cuentas(200, 60)))
 
     def test_sin_ejecutable_no_se_lanza_ni_se_promete(self):
         self.cuenta(".claudefalta", "uuid-f")
@@ -5135,6 +5501,240 @@ class DoctorYDegradaciones(Maquina):
 
 
 DELEGATE = os.environ.get("JAIV_DELEGATE", str(REPO / "examples/delegate"))
+
+
+class UmbralesYVentanas(Maquina):
+    """[umbrales] (global y por cuenta) y [ventanas] (modelo → tokens) en config.toml: lo que no vale avisa en el doctor y usa el default."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(lambda: (setattr(m, "UMBRALES", {}), setattr(m, "VENTANAS_CONFIG", {})))
+
+    def cuentas(self, global_="", principal="", cuenta2=""):
+        return (global_ + f'\n[[cuenta]]\nnombre = "principal"\nconfig_dir = "{self.p_dir}"\n{principal}\n'
+                f'[[cuenta]]\nnombre = "cuenta2"\nconfig_dir = "{self.s_dir}"\n{cuenta2}\n')
+
+    def items(self, **sesiones):
+        """sid → item, con cada sesión de su dueño: nombre → (cuenta, entradas, edad_s)."""
+        for sid, (uid, entradas, edad_s) in sesiones.items():
+            self.sesion(sid, [dueno(uid), *entradas], edad_s)
+        p = m.Panel(30)
+        self.p = p
+        return {it["sid"]: it for it in p.recolectar()}
+
+    def repite(self, n):
+        return [user("x")] + [e for k in range(n) for e in (tool(f"t{k}", "Read", {"file_path": "/a"}), resultado(f"t{k}"))]
+
+    def avisos(self):
+        return m.setup()["avisos"]
+
+    # ventanas de contexto
+    def modelo(self, nombre, ctx=100_000):
+        e = con_uso("m1", hace(10), inp=ctx)
+        e["message"]["model"] = nombre
+        return [user("x"), e]
+
+    def test_un_modelo_sin_dato_usa_200k_estimado_y_los_medidos_su_tabla(self):
+        for modelo, esperado in (("claude-foo-9", "/≈200k"), ("claude-opus-5-5", "/≈1M"), ("claude-opus-4-8", "/≈1M"),
+                                 ("claude-sonnet-5-5", "/≈1M"), ("claude-fable-5-2", "/≈200k")):
+            with self.subTest(modelo):
+                self.config("")
+                self.sesion("s1", self.modelo(modelo))
+                p = m.Panel(30)
+                p.recolectar()
+                self.assertIn(esperado, sin_color("\n".join(p.card(p.items[0], 70, 0, False, time.time()))))
+
+    def test_la_ventana_de_config_manda_se_dice_sin_aproximado_y_acepta_el_prefijo_claude(self):
+        for clave in ("foo-9", "claude-foo-9"):
+            with self.subTest(clave):
+                self.config(f'[ventanas]\n"{clave}" = 500000\n')
+                self.sesion("s1", self.modelo("claude-foo-9"))
+                p = m.Panel(30)
+                p.recolectar()
+                tarjeta = sin_color("\n".join(p.card(p.items[0], 70, 0, False, time.time())))
+                self.assertIn("100k/500k", tarjeta)
+                self.assertNotIn("≈500k", tarjeta)
+
+    def test_los_modelos_reales_miden_su_ventana_y_nunca_menos_que_el_contexto_visto(self):
+        casos = (("claude-opus-5", 300_000, "/≈1M"), ("claude-fable-5", 300_000, "/≈1M"), ("claude-fable-5-1", 300_000, "/≈1M"),
+                 ("claude-sonnet-5", 300_000, "/≈1M"), ("claude-opus-4-7", 300_000, "/≈1M"), ("claude-opus-4-6", 150_000, "/≈200k"),
+                 ("claude-haiku-5-5", 349_000, "/≈1M"), ("claude-foo-9", 250_000, "/≈1M"),  # estos dos, fuera de la tabla
+                 *((modelo, 150_000, "/≈1M") for modelo in ("claude-opus-5", "claude-fable-5", "claude-fable-5-1", "claude-sonnet-5", "claude-opus-4-7")))  # la tabla
+        self.config("")
+        for modelo, ctx, esperado in casos:
+            with self.subTest(modelo):
+                self.sesion("s1", self.modelo(modelo, ctx))
+                p = m.Panel(30)
+                p.recolectar()
+                self.assertIn(esperado, sin_color("\n".join(p.card(p.items[0], 70, 0, False, time.time()))))
+                self.assertNotIn("compactar", p.items[0]["alarmas"])
+
+    def test_con_mas_contexto_que_un_millon_la_ventana_es_el_contexto_visto(self):
+        self.config("")
+        self.sesion("s1", self.modelo("claude-foo-9", 1_200_000))
+        p = m.Panel(30)
+        p.recolectar()
+        self.assertIn("/≈1.2M", sin_color("\n".join(p.card(p.items[0], 70, 0, False, time.time()))))
+
+    def test_el_historial_de_costo_guarda_lo_que_pide_ventana_costo_s(self):
+        self.config(self.cuentas("[umbrales]\nventana_costo_s = 3600\n"))
+        self.sesion("s1", [cost_state(0, 0, 6.0), user("x")])
+        p = m.Panel(30)
+        ahora = time.time()
+        p.hist_costo.extend([(ahora - 7000, 0.0)] + [(ahora - 3000 + k * 3, float(k)) for k in range(1000)])
+        p.recolectar()
+        self.assertGreater(len(p.hist_costo), 900)  # más que los 400 de antes
+        self.assertGreaterEqual(min(t_ for t_, _ in p.hist_costo), ahora - 3600)  # y lo más viejo que la ventana, fuera
+
+    def test_el_contexto_recuerda_lo_que_pide_ventana_ctx_s(self):
+        self.config(self.cuentas("[umbrales]\nventana_ctx_s = 3600\n"))
+        m.setup()
+        ent = [user("x")] + [con_uso(f"m{k}", hace(3590 - 12 * k), inp=50_000 if k < 100 else 51_000 + 1000 * (k - 100), stop="tool_use")
+                             for k in range(300)]
+        self.assertAlmostEqual(self.seguir("s1", ent).vel_ctx(time.time())[0], 200_000 / 3588 * 60, delta=200)  # con 200 respuestas daría 5000
+
+    def test_un_subagente_usa_los_umbrales_de_la_cuenta_de_su_padre(self):
+        self.config(self.cuentas(cuenta2="umbrales = {stall_s = 100}"))
+        for padre, uid in (("pa", UUID_P), ("pb", UUID_S)):
+            self.sesion(padre, [dueno(uid), user("x")], 200)
+            sub = self.proj / padre / "subagents"
+            sub.mkdir(parents=True)
+            f = sub / f"agent-s{padre[1]}.jsonl"
+            f.write_text("".join(json.dumps(e) + "\n" for e in (user("busca", entry="sdk-cli"), tool("t1", "Bash", {"command": "npm test"}, entry="sdk-cli"))))
+            os.utime(f, (time.time() - 200,) * 2)
+        p = m.Panel(30)
+        its = {it["sid"]: it for it in p.recolectar()}
+        self.assertNotIn("¿colgado?", its["sa"]["alarmas"])
+        self.assertIn("¿colgado?", its["sb"]["alarmas"])
+
+    def test_el_trabajo_de_una_sesion_muerta_se_acota_con_el_stall_s_de_su_cuenta(self):
+        self.config(self.cuentas(cuenta2="umbrales = {stall_s = 100}"))
+        ahora = time.time()
+        for sid, uid in (("sa", UUID_P), ("sb", UUID_S)):
+            self.sesion(sid, [dueno(uid), user("x", ts=iso(ahora - 1600)), en(tool("b1", "Bash", {"command": "npm test"}), iso(ahora - 1500))], 1500)
+        its = {it["sid"]: it for it in m.Panel(30).recolectar()}
+        self.assertAlmostEqual(its["sa"]["s"].tiempos(ahora)[0], 100 + m.STALL_S, delta=5)
+        self.assertAlmostEqual(its["sb"]["s"].tiempos(ahora)[0], 100 + 100, delta=5)
+
+    def test_la_ventana_de_config_gana_a_la_que_aprendio_una_compactacion(self):
+        m.anota_ventana("opus-5-5", 190_000)
+        self.config('[ventanas]\nopus-5-5 = 400000\n')
+        s = self.seguir("s1", self.modelo("claude-opus-5-5"))
+        m.setup()
+        self.assertEqual(s.ventana_ctx, 400_000)
+
+    def test_una_ventana_invalida_avisa_y_se_ignora(self):
+        self.config('[ventanas]\nfoo-9 = "grande"\nbar-1 = -5\nbaz-2 = true\nok-3 = 300000\n')
+        avisos = self.avisos()
+        for modelo in ("foo-9", "bar-1", "baz-2"):
+            self.assertTrue(any(f"[ventanas] {modelo}" in a for a in avisos), (modelo, avisos))
+        self.assertEqual(m.VENTANAS_CONFIG, {"ok-3": 300_000})
+        txt, _, _ = DoctorYDegradaciones.main(self, ["doctor"])
+        self.assertRegex(txt, r"⚠ config.*\[ventanas\] foo-9")
+
+    # umbrales
+    def test_sin_seccion_los_umbrales_son_los_de_siempre(self):
+        self.config(self.cuentas())
+        self.assertEqual(self.avisos(), [])
+        self.assertEqual((m.umbral("loop_min"), m.umbral("ctx_alto"), m.umbral("stall_s")), (m.LOOP_MIN, m.CTX_ALTO, m.STALL_S))
+
+    def test_un_umbral_global_vale_para_todas_las_cuentas_y_el_de_la_cuenta_manda(self):
+        self.config(self.cuentas("[umbrales]\nloop_min = 4\n", cuenta2="umbrales = {loop_min = 6}"))
+        its = self.items(a=(UUID_P, self.repite(5), 0), b=(UUID_S, self.repite(5), 0), c=(UUID_P, self.repite(3), 0))
+        self.assertIn("LOOP×5", its["a"]["alarmas"])  # global 4
+        self.assertNotIn("LOOP×5", its["b"]["alarmas"])  # cuenta2: 6
+        self.assertEqual(its["c"]["alarmas"], [])  # 3 < 4
+
+    def test_la_subtabla_de_la_cuenta_equivale_a_la_inline(self):
+        self.config(self.cuentas(cuenta2="[cuenta.umbrales]\nloop_min = 6\n"))
+        its = self.items(a=(UUID_P, self.repite(4), 0), b=(UUID_S, self.repite(4), 0))
+        self.assertIn("LOOP×4", its["a"]["alarmas"])
+        self.assertNotIn("LOOP×4", its["b"]["alarmas"])
+
+    def test_ctx_alto_cambia_cuando_pide_compactar(self):
+        self.config(self.cuentas("[umbrales]\nctx_alto = 0.5\n", cuenta2="umbrales = {ctx_alto = 0.9}"))
+        grande = [user("x"), tool("t1", "Read", ctx=600_000)]
+        its = self.items(a=(UUID_P, grande, 0), b=(UUID_S, grande, 0))
+        self.assertIn("compactar", its["a"]["alarmas"])
+        self.assertNotIn("compactar", its["b"]["alarmas"])
+
+    def test_stall_s_cambia_cuando_un_comando_sin_escribir_es_colgado(self):
+        self.config(self.cuentas(cuenta2="umbrales = {stall_s = 100}"))
+        colgada = [user("x"), tool("b1", "Bash", {"command": "npm test"})]
+        its = self.items(a=(UUID_P, colgada, 200), b=(UUID_S, colgada, 200))
+        self.assertNotIn("¿colgado?", its["a"]["alarmas"])
+        self.assertIn("¿colgado?", its["b"]["alarmas"])
+
+    def test_terminada_gris_y_pliega_se_leen_de_la_cuenta(self):
+        self.config(self.cuentas(cuenta2="umbrales = {terminada_gris_s = 30, terminada_pliega_s = 60}"))
+        fin = [user("x", entry="sdk-cli"), texto("listo", entry="sdk-cli")]
+        its = self.items(a=(UUID_P, fin, 120), b=(UUID_S, fin, 120))
+        ahora = time.time()
+        self.assertEqual((m.glifo_de(its["a"], ahora)[1], self.p.plegada(its["a"], ahora)), ("32", False))
+        self.assertEqual((m.glifo_de(its["b"], ahora)[1], self.p.plegada(its["b"], ahora)), ("90", True))
+
+    def test_ventana_ctx_s_cambia_cuanto_mira_atras_la_velocidad_del_contexto(self):
+        self.config(self.cuentas(cuenta2="umbrales = {ventana_ctx_s = 250}"))
+        puntos = [user("x"), con_uso("m0", hace(500), inp=100_000), con_uso("m1", hace(200), inp=160_000), con_uso("m2", hace(100), inp=190_000)]
+        its = self.items(a=(UUID_P, puntos, 0), b=(UUID_S, puntos, 0))
+        self.assertAlmostEqual(its["a"]["s"].vel_ctx(time.time())[0], 13_500, delta=300)  # (190-100)k en 400 s
+        self.assertAlmostEqual(its["b"]["s"].vel_ctx(time.time())[0], 18_000, delta=300)  # (190-160)k en 100 s
+
+    def test_thrash_s_y_cache_bajo_se_leen_de_la_cuenta(self):
+        self.config(self.cuentas(cuenta2="umbrales = {thrash_s = 300, cache_bajo = 0.8}"))
+        ent = [user("x")] + [con_uso(f"m{k}", hace(2000 - 100 * k), cr=7000, cc=3000) for k in range(4)] + [compacta_en(1200), compacta_en(600)]
+        its = self.items(a=(UUID_P, ent, 0), b=(UUID_S, ent, 0))
+        ahora = time.time()
+        self.assertEqual((its["a"]["s"].thrashing(ahora), its["a"]["s"].recrea_cache), (True, False))
+        self.assertEqual((its["b"]["s"].thrashing(ahora), its["b"]["s"].recrea_cache), (False, True))  # 600 s > 300; 70% < 80%
+
+    def test_ventana_costo_s_cambia_cuanto_mira_atras_el_gasto_por_hora(self):
+        for ventana, esperado in ((None, r"\(\+4[23]\.\d\d/h\)"), (200, r"\(\+(29\.9\d|30\.0\d)/h\)")):
+            with self.subTest(ventana):
+                self.config(self.cuentas("" if ventana is None else f"[umbrales]\nventana_costo_s = {ventana}\n"))
+                self.sesion("s1", [{"type": "cost-state", "totalCostUSD": 6.0}, user("x")])
+                p = m.Panel(30)
+                p.recolectar()
+                ahora = time.time()
+                p.hist_costo.clear()
+                p.hist_costo.extend([(ahora - 500, 0.0), (ahora - 120, 5.0), (ahora - 1, 6.0)])
+                self.assertRegex(sin_color(p.cabecera(p.items, 250)), esperado)
+
+    def test_un_valor_invalido_avisa_en_el_doctor_y_usa_el_default(self):
+        self.config(self.cuentas('[umbrales]\nloop_min = "tres"\nctx_alto = 2\nstall_s = -1\ncache_bajo = true\nthrash_s = 0\nfoo = 1\n',
+                                 cuenta2="umbrales = {ventana_ctx_s = 'x', ventana_costo_s = 100}"))
+        avisos = self.avisos()
+        for clave in ("loop_min", "ctx_alto", "stall_s", "cache_bajo", "thrash_s", "foo"):
+            self.assertTrue(any(f"[umbrales] {clave}" in a for a in avisos), (clave, avisos))
+        self.assertTrue(any("cuenta2" in a and "ventana_ctx_s" in a for a in avisos), avisos)
+        self.assertTrue(any("cuenta2" in a and "ventana_costo_s" in a and "global" in a for a in avisos), avisos)
+        self.assertEqual((m.umbral("loop_min"), m.umbral("ctx_alto"), m.umbral("stall_s"), m.umbral("cache_bajo"), m.umbral("thrash_s")),
+                         (m.LOOP_MIN, m.CTX_ALTO, m.STALL_S, m.CACHE_BAJO, m.THRASH_S))
+        self.assertEqual(m.umbral("ventana_ctx_s", "cuenta2"), m.VENTANA_CTX_S)
+        txt, _, _ = DoctorYDegradaciones.main(self, ["doctor"])
+        self.assertRegex(txt, r"⚠ config.*\[umbrales\] loop_min")
+        self.assertRegex(txt, r"⚠ config.*cuenta2.*ventana_ctx_s")
+
+    def test_un_valor_valido_junto_a_uno_invalido_se_conserva(self):
+        self.config(self.cuentas("[umbrales]\nloop_min = 5\nctx_alto = 7\n"))
+        self.avisos()
+        self.assertEqual((m.umbral("loop_min"), m.umbral("ctx_alto")), (5, m.CTX_ALTO))
+
+    def test_un_loop_min_de_uno_no_vale(self):
+        self.config(self.cuentas("[umbrales]\nloop_min = 1\n"))
+        self.assertTrue(any("[umbrales] loop_min" in a for a in self.avisos()))
+        self.assertEqual(m.umbral("loop_min"), m.LOOP_MIN)
+
+    def test_umbrales_que_no_es_tabla_avisa(self):
+        self.config(self.cuentas(cuenta2='umbrales = "mucho"'))
+        self.assertTrue(any("cuenta2" in a and "umbrales" in a for a in self.avisos()))
+
+    def test_los_umbrales_y_las_ventanas_estan_en_el_readme_y_la_man_page(self):
+        for archivo in ("README.md", "man/jaiv.1"):
+            texto_ = (REPO / archivo).read_text().replace("\\-", "-")
+            for clave in (*m.UMBRALES_DEF, "[umbrales]", "[ventanas]"):
+                with self.subTest(archivo=archivo, clave=clave):
+                    self.assertIn(clave, texto_)
 
 
 class SextaColumna(Maquina):
@@ -7157,6 +7757,25 @@ class EstadoDePRs(Base):
     def test_cada_pr_queda_en_su_estado_y_un_gh_que_falla_no_dice_nada(self):
         self.p.prs.esperar(self.p.urls_pr())
         self.assertEqual(self.estados(), self.ESPERADO)
+
+    def detalle(self, p):
+        p.detalle = p.items[0]["sid"]
+        return "\n".join(sin_color(l) for l in p.pantalla(170, 60, interactivo=False))
+
+    def test_el_agente_cuenta_sus_pr_mergeados_cerrados_sin_merge_y_abiertos(self):
+        self.assertIsNone(self.p.prs_de(self.p.items[0]))  # aún sin ningún estado leído
+        self.assertNotIn("PRs:", self.detalle(self.p))
+        self.p.prs.esperar(self.p.urls_pr())
+        self.assertEqual(self.p.prs_de(self.p.items[0]), (1, 1, 6))  # el 7 no se pudo leer: no cuenta como nada
+        self.assertIn("PRs: mergeados 1 · cerrados sin merge 1 · abiertos 6", self.detalle(self.p))
+
+    def test_sin_gh_no_se_muestra_el_reparto_de_pr(self):
+        m.GH = "gh-que-no-existe-en-tests"
+        p = m.Panel(30)
+        p.recolectar()
+        p.prs.esperar(p.urls_pr())
+        self.assertIsNone(p.prs_de(p.items[0]))
+        self.assertNotIn("PRs:", self.detalle(p))
 
     def test_con_checks_fallando_y_corriendo_a_la_vez_manda_el_fallo(self):
         d = {"state": "OPEN", "reviewDecision": "APPROVED",
