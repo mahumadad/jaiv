@@ -842,6 +842,18 @@ class ContratoDelSeguidor(Base):
         self.assertEqual(self.secuencia([e for e in s.drenar_eventos() if e.event_type == "waiting_input"]),
                          [("waiting_input", "ExitPlanMode", "p1", "pending")])
 
+    def test_los_eventos_sin_drenar_tienen_tope_y_se_cuenta_lo_descartado(self):
+        extra = 100
+        s = self.seguir("s1", [user("x", ts=iso(T)), *[tool(f"t{i}", "Read") for i in range(m.EVENTOS_MAX + extra)]])
+        self.assertEqual(s.eventos_perdidos, 2 + extra)  # session_start, prompt y 100 tool_call de más: los más viejos
+        eventos = s.drenar_eventos()
+        self.assertEqual((len(eventos), eventos[-1].call_id), (m.EVENTOS_MAX, f"t{m.EVENTOS_MAX + extra - 1}"))
+        self.assertEqual(eventos[0].call_id, f"t{extra}")  # el más viejo que queda
+        self.assertEqual(s.drenar_eventos(), [])
+
+    def test_los_eventos_y_las_relaciones_no_llevan_diccionario_por_instancia(self):
+        self.assertEqual((hasattr(m.Evento, "__slots__"), hasattr(m.Relacion, "__slots__")), (True, True))
+
     def test_cada_herramienta_cae_en_su_categoria(self):
         nombres = {"Read": "read", "Glob": "read", "Grep": "read", "Edit": "edit", "Write": "edit", "MultiEdit": "edit",
                    "NotebookEdit": "edit", "Bash": "shell", "WebFetch": "web", "WebSearch": "web", "Agent": "agent", "Task": "agent",
@@ -925,10 +937,21 @@ class FuentesDeSesiones(Base):
             f"{hace(100)}\t{raiz}\t{headless}\timplementar\t/r\n{hace(90)}\t{interrumpida}\t{headless}\treply\t/r\n"
             f"{hace(80)}\tsin-padre\t{interrumpida}\timplementar\t/r\n")  # un reply no es una relación, sin-padre no es nadie
         fuente = m.FuenteClaude()
-        fuente.descubrir(time.time() - 600)
-        self.assertEqual(sorted(fuente.relaciones(), key=lambda r: r.child_session_id), [
+        refs = fuente.descubrir(time.time() - 600)
+        self.assertEqual(sorted(fuente.relaciones(refs), key=lambda r: r.child_session_id), [
             m.Relacion("anthropic", headless, "anthropic", raiz, "registry", "high"),
-            m.Relacion("anthropic", "agent-a1b2c3", "anthropic", raiz, "native", "high")])
+            m.Relacion("anthropic", "a1b2c3", "anthropic", raiz, "native", "high")])
+        self.assertEqual([r.child_session_id for r in fuente.relaciones([])], [headless])  # lo nativo sale de las refs que se le dan
+
+    def test_cada_relacion_se_une_con_un_item_y_con_una_sesion_del_json_por_su_id(self):
+        self.carpeta_con_los_cinco_casos()
+        p = m.Panel(30)
+        p.recolectar()
+        fuente = m.FuenteClaude()
+        hijos = {r.child_session_id for r in fuente.relaciones(fuente.descubrir(time.time() - 600))}
+        self.assertEqual(hijos, {"a1b2c3"})
+        self.assertLessEqual(hijos, {it["sid"] for it in p.items})
+        self.assertLessEqual(hijos, {s["id"] for s in m.snapshot(p)["sesiones"]})
 
     def test_cada_origen_de_una_relacion_tiene_su_confianza(self):
         self.assertEqual(m.CONFIANZA, {"native": "high", "registry": "high", "agent_view": "medium", "env": "medium", "process": "low"})
@@ -5410,6 +5433,23 @@ class IdentidadDeCuenta(ConCuentas):
         panel.recolectar()
         self.assertTrue(1 <= len(log.read_text().splitlines()) <= 2)
 
+    def ps_de_una_forma(self, pedido, salida):
+        """Un `ps` en el PATH que solo contesta a una forma de pedirlo (las demás no imprimen nada)."""
+        carpeta = self.tmp / "ps-una-forma"
+        carpeta.mkdir(exist_ok=True)
+        (carpeta / "salida.txt").write_text(salida)
+        (carpeta / "ps").write_text(f'#!/bin/sh\ncase "$*" in\n  \'{pedido}\') cat \'{carpeta}/salida.txt\';;\nesac\n')
+        (carpeta / "ps").chmod(0o755)
+        os.environ["PATH"] = f"{carpeta}:{os.environ['PATH']}"  # Base devuelve el PATH al terminar
+
+    def test_si_la_foto_del_refresco_viene_vacia_en_curso_y_procesos_con_entorno_preguntan_a_ps(self):
+        for pedido, leer, lectura in (("-axo args", self._en_curso, f"claude -p x --resume {RAIZ}\n"),
+                                      ("-axEww -o args=", self._entorno, f"claude -p x --resume {RAIZ} HOME=/h\n")):
+            with self.subTest(pedido):
+                self.ps_de_una_forma(pedido, lectura)
+                with m.Foto():  # la foto pide `-axww …` y `-axEww -o pid=,args=`: este ps no las conoce, así que viene vacía
+                    self.assertEqual(leer().strip(), lectura.strip())
+
     def test_el_valor_de_una_variable_de_nombre_raro_tras_claude_config_dir_no_se_retiene(self):
         token = f"npm_config_//reg.example/:_authToken={self.CENTINELA}"  # no es un identificador: el corte por «NOMBRE=» no la ve
         self.ps_falso([(5001, 1, f"claude -p tarea --session-id {RAIZ}",
@@ -5877,6 +5917,12 @@ class CuentasYConfig(Maquina):
         self.assertEqual(conf["acciones"], False)
         self.assertRegex(conf["error"], r"(?s)No pude leer la config.*acciones.*apagadas")
         self.assertEqual(self.nombres(), ["principal", "delegate"])  # lo demás sigue con la autodetección
+
+    def test_si_la_carpeta_de_la_config_es_un_archivo_no_hay_config_y_las_acciones_siguen_encendidas(self):
+        (self.tmp / "archivo").write_text("x")
+        m.CONFIG = self.tmp / "archivo" / "config.toml"
+        conf = m.setup()
+        self.assertEqual((conf["acciones"], conf["error"]), (True, ""))
 
     def test_sin_archivo_de_config_las_acciones_siguen_encendidas(self):
         self.assertFalse(m.CONFIG.exists())
@@ -7338,15 +7384,28 @@ class FamiliasArbol(Base):
         x, y, h = caja
         return lineas[y + h // 2][:x - 1]
 
-    def test_una_relacion_medium_o_low_se_dibuja_con_tilde_y_una_high_no_y_no_comparten_fila(self):
+    def test_una_relacion_medium_o_low_marca_la_tarjeta_si_la_fila_se_comparte_con_una_high_y_las_filas_no_cambian(self):
         sid = lambda edad: f"{edad:08x}-1111-0000-0000-000000000000"  # armar() las crea por edad: orq 1, A 2, P 3, E 4
         m.procesos_vivos = lambda: {100: (1, f"claude --session-id {RAIZ}", None), 101: (100, f"claude --session-id {sid(3)}", None),
                                     102: (1, f"claude --session-id {sid(4)}", RAIZ)}  # P cuelga por el árbol de procesos, E por su entorno
         p = self.armar(workers=[("A", "orq")], solos=["P", "E"])  # A cuelga de padres.tsv
         self.assertEqual({it["sid"]: it["padre_origen"] for it in p.items}, {RAIZ: None, sid(2): "registry", sid(3): "process", sid(4): "env"})
         lineas, cajas = self.dibujar(p)
-        self.assertEqual({n: self.rama(lineas, cajas[n]) for n in "APE"}, {"A": " └─▶ ", "P": " ├≈▶ ", "E": " ├≈▶ "})
-        self.assertEqual(len({cajas[n][1] for n in "APE"}), 3)  # tres filas: la seguridad de cada una se ve en su conector
+        primera = min("APE", key=lambda n: cajas[n][0])  # el conector de una fila va a la izquierda de su primera tarjeta
+        self.assertEqual(self.rama(lineas, cajas[primera]), " └─▶ ")  # hay una high en la fila: el conector no dice ≈
+        self.assertEqual(len({cajas[n][1] for n in "APE"}), 1)  # la confianza no parte filas
+        self.assertEqual(sum(l.count("≈ ") for l in lineas), 2)  # solo las tarjetas de P y E, no la de A
+
+    def test_si_toda_la_fila_es_medium_o_low_el_conector_lleva_la_tilde_y_la_fila_es_la_misma_de_siempre(self):
+        sid = lambda edad: f"{edad:08x}-1111-0000-0000-000000000000"  # armar() crea P 1 y E 2; el orquestador lo creamos aquí
+        self.sesion(RAIZ, [{"type": "ai-title", "aiTitle": "orq"}, user("x")], edad_s=5)
+        m.procesos_vivos = lambda: {100: (1, f"claude --session-id {RAIZ}", None), 101: (100, f"claude --session-id {sid(1)}", None),
+                                    102: (1, f"claude --session-id {sid(2)}", RAIZ)}
+        p = self.armar(solos=["P", "E"])
+        lineas, cajas = self.dibujar(p)
+        self.assertEqual(self.rama(lineas, cajas[min("PE", key=lambda n: cajas[n][0])]), " └≈▶ ")
+        self.assertEqual(len({cajas[n][1] for n in "PE"}), 1)
+        self.assertEqual(sum(l.count("≈ ") for l in lineas), 0)  # la fila ya lo dice: las tarjetas no repiten la marca
 
     def test_dos_hijos_cuelgan_del_padre_sin_encadenarse(self):
         lineas, cajas = self.dibujar(self.armar([("A", "orq"), ("B", "orq")]))

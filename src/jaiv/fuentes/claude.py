@@ -16,6 +16,7 @@ from jaiv.comun import (
 # jaiv:fin
 CATEGORIAS = {"Read": "read", "Glob": "read", "Grep": "read", "Bash": "shell", "WebFetch": "web", "WebSearch": "web",
               "Agent": "agent", "Task": "agent"}
+EVENTOS_MAX = 2000  # eventos sin drenar por seguidor: al pasarlo se suelta el más viejo y se cuenta en eventos_perdidos
 ESTADOS_WORKER = ("terminado", "pregunta", "bloqueado")  # lo único que de un StructuredOutput llega a un evento
 
 
@@ -77,6 +78,7 @@ class Seguidor:
         self.t_trabajo, self.t_pregunta, self.t_permiso, self._esp_turno, self._turno_contado, self._esp_fin = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         self.n_preguntas, self.n_denegados, self.fallos_tool = 0, 0, collections.Counter()
         self._por_entregar = {}   # event_id → Evento aún sin drenar; una respuesta que sigue creciendo reemplaza a la anterior
+        self.eventos_perdidos = 0  # los que el tope (EVENTOS_MAX) soltó sin que nadie los drenara
         self._linea, self._uid = 0, ""  # dónde empieza la línea que se lee y cómo se llama su entrada en los eventos (uuid u offset)
         self._iniciada = False    # ya emitió session_start
         self._final_ids = set()   # tool_use_id de StructuredOutput: su resultado no es un tool_result
@@ -121,7 +123,13 @@ class Seguidor:
         """Anota un evento de la entrada que se lee. La clave natural es su uuid (o su posición en el archivo si no lo trae) y el
         bloque dentro de ella; nunca lleva texto: solo nombres, ids, contadores y estados."""
         eid = id_evento(self.proveedor, self.ruta.stem, self._uid, tipo, bloque)
-        self._por_entregar[eid] = Evento(eid, ts or self.mtime, self.proveedor, None, self.ruta.stem, tipo, **campos)
+        self._guarda(eid, Evento(eid, ts or self.mtime, self.proveedor, None, self.ruta.stem, tipo, **campos))
+
+    def _guarda(self, eid, evento):
+        self._por_entregar[eid] = evento
+        if len(self._por_entregar) > EVENTOS_MAX:
+            del self._por_entregar[next(iter(self._por_entregar))]
+            self.eventos_perdidos += 1
 
     def _respuesta(self, ts, msg, contadores):
         """Una respuesta llega en varias líneas con el mismo message.id: queda un response con los contadores mayores."""
@@ -130,12 +138,14 @@ class Seguidor:
         n = tuple(max(a, b or 0) for a, b in zip(contadores, (antes.tok_in, antes.tok_cache_read, antes.tok_cache_write, antes.tok_out))) \
             if antes else contadores
         modelo = msg.get("model")
-        self._por_entregar[eid] = Evento(eid, antes.ts if antes else ts or self.mtime, self.proveedor, None, self.ruta.stem, "response",
-                                         model=modelo if isinstance(modelo, str) and not modelo.startswith("<") else None,
-                                         tok_in=n[0], tok_cache_read=n[1], tok_cache_write=n[2], tok_out=n[3], ctx=sum(n[:3]))
+        self._guarda(eid, Evento(eid, antes.ts if antes else ts or self.mtime, self.proveedor, None, self.ruta.stem, "response",
+                                 model=modelo if isinstance(modelo, str) and not modelo.startswith("<") else None,
+                                 tok_in=n[0], tok_cache_read=n[1], tok_cache_write=n[2], tok_out=n[3], ctx=sum(n[:3])))
 
     def drenar_eventos(self):
-        """Los eventos desde la última vez, en orden, con la cuenta que el panel fijó a esta sesión; la lista queda vacía."""
+        """Los eventos desde la última vez, en orden, con la cuenta que el panel fijó a esta sesión; la lista queda vacía.
+        Contrato para el almacén: un mismo event_id puede volver en un drenado posterior con contadores mayores (una respuesta
+        sigue creciendo), así que debe guardarlo con UPSERT tomando el máximo de cada contador, no con INSERT OR IGNORE."""
         cuenta = self.cuenta_u or None
         eventos = [replace(e, account=cuenta) for e in self._por_entregar.values()]
         self._por_entregar.clear()
@@ -563,9 +573,6 @@ class FuenteClaude:
     def disponible(self):
         return any(p.is_dir() for p in proyectos())
 
-    def __init__(self):
-        self._subagentes = []  # los subagentes de la última descubrir: de ahí salen sus relaciones nativas
-
     def descubrir(self, desde_ts, vivos=()):
         """Los transcripts escritos después de desde_ts y, aunque lleven más sin escribir (un worker esperando un CI), los de las
         sesiones de `vivos`: ids con un claude vivo."""
@@ -588,18 +595,19 @@ class FuenteClaude:
                     refs.append(RefSesion(self.provider, None, f.stem, str(f), f.stat().st_mtime))
                 except OSError:
                     continue
-        self._subagentes = [r for r in refs if es_subagente(r)]
         return refs
 
     def seguidor(self, ref):
         return Seguidor(Path(ref.locator))
 
-    def relaciones(self):
-        """Quién lanzó a quién según Claude Code (la carpeta de subagentes de cada sesión) y según el lanzador (padres.tsv), de la
-        última descubrir. Un reply no cambia de quién cuelga un worker y sin-padre no es una sesión."""
+    def relaciones(self, refs):
+        """Quién lanzó a quién según Claude Code (la carpeta de subagentes de cada ref que se le da) y según el lanzador (padres.tsv).
+        Un subagente se llama como en el panel y el JSON (sin «agent-»). Un reply no cambia de quién cuelga un worker y sin-padre no
+        es una sesión."""
         registro = {hijo: padre for _, padre, hijo, rol, *_ in filas_registro() if rol != "reply"}
-        return [Relacion(self.provider, r.session_id, self.provider, Path(r.locator).parent.parent.name, "native", CONFIANZA["native"])
-                for r in self._subagentes] + \
+        return [Relacion(self.provider, r.session_id.removeprefix("agent-"), self.provider, Path(r.locator).parent.parent.name,
+                         "native", CONFIANZA["native"])
+                for r in refs if es_subagente(r)] + \
                [Relacion(self.provider, hijo, self.provider, padre, "registry", CONFIANZA["registry"])
                 for hijo, padre in registro.items() if padre != "sin-padre"]
 

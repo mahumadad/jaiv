@@ -25,7 +25,7 @@ class Fuente(Protocol):
     def seguidor(self, ref: RefSesion):
         """El estado vivo de una sesión: el contrato que lee Panel."""
 
-    def relaciones(self) -> list:
+    def relaciones(self, refs: list[RefSesion]) -> list:
         """Padre-hijo que el propio proveedor declara."""
 
     def uso(self, account: str) -> dict | None:

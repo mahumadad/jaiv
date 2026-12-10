@@ -1324,7 +1324,7 @@ def leer_config():
     f = ruta_config()
     try:
         texto_ = f.read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # sin archivo (o su carpeta es un archivo): no hay config
         return {}, ""
     except OSError as error:  # existe pero no se lee (permisos): igual que una config rota, las acciones quedan apagadas
         return {"acciones": {"activas": False}}, t("cfg.no_leida", f=f, error=error) + " " + t("cfg.acciones_apagadas")
@@ -2346,7 +2346,7 @@ def anota_ventana(modelo, pre):
         pass  # sin dónde escribir se pierde lo aprendido, no el panel
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Evento:
     """Un hecho de una sesión. Solo trae nombres, contadores, horas y estados: nunca el texto de un mensaje, un argumento
     ni una salida. event_id sale de una clave natural, así que leer dos veces lo mismo da los mismos ids."""
@@ -2369,7 +2369,7 @@ class Evento:
     category: str | None = None  # edit | read | shell | web | agent | other
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Relacion:
     """El padre de una sesión y de dónde se sabe. origin: native | registry | env | process | agent_view."""
     provider: str
@@ -2410,13 +2410,14 @@ class Fuente(Protocol):
     def seguidor(self, ref: RefSesion):
         """El estado vivo de una sesión: el contrato que lee Panel."""
 
-    def relaciones(self) -> list:
+    def relaciones(self, refs: list[RefSesion]) -> list:
         """Padre-hijo que el propio proveedor declara."""
 
     def uso(self, account: str) -> dict | None:
         """Los límites del plan, si la fuente los trae."""
 CATEGORIAS = {"Read": "read", "Glob": "read", "Grep": "read", "Bash": "shell", "WebFetch": "web", "WebSearch": "web",
               "Agent": "agent", "Task": "agent"}
+EVENTOS_MAX = 2000  # eventos sin drenar por seguidor: al pasarlo se suelta el más viejo y se cuenta en eventos_perdidos
 ESTADOS_WORKER = ("terminado", "pregunta", "bloqueado")  # lo único que de un StructuredOutput llega a un evento
 
 
@@ -2478,6 +2479,7 @@ class Seguidor:
         self.t_trabajo, self.t_pregunta, self.t_permiso, self._esp_turno, self._turno_contado, self._esp_fin = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         self.n_preguntas, self.n_denegados, self.fallos_tool = 0, 0, collections.Counter()
         self._por_entregar = {}   # event_id → Evento aún sin drenar; una respuesta que sigue creciendo reemplaza a la anterior
+        self.eventos_perdidos = 0  # los que el tope (EVENTOS_MAX) soltó sin que nadie los drenara
         self._linea, self._uid = 0, ""  # dónde empieza la línea que se lee y cómo se llama su entrada en los eventos (uuid u offset)
         self._iniciada = False    # ya emitió session_start
         self._final_ids = set()   # tool_use_id de StructuredOutput: su resultado no es un tool_result
@@ -2522,7 +2524,13 @@ class Seguidor:
         """Anota un evento de la entrada que se lee. La clave natural es su uuid (o su posición en el archivo si no lo trae) y el
         bloque dentro de ella; nunca lleva texto: solo nombres, ids, contadores y estados."""
         eid = id_evento(self.proveedor, self.ruta.stem, self._uid, tipo, bloque)
-        self._por_entregar[eid] = Evento(eid, ts or self.mtime, self.proveedor, None, self.ruta.stem, tipo, **campos)
+        self._guarda(eid, Evento(eid, ts or self.mtime, self.proveedor, None, self.ruta.stem, tipo, **campos))
+
+    def _guarda(self, eid, evento):
+        self._por_entregar[eid] = evento
+        if len(self._por_entregar) > EVENTOS_MAX:
+            del self._por_entregar[next(iter(self._por_entregar))]
+            self.eventos_perdidos += 1
 
     def _respuesta(self, ts, msg, contadores):
         """Una respuesta llega en varias líneas con el mismo message.id: queda un response con los contadores mayores."""
@@ -2531,12 +2539,14 @@ class Seguidor:
         n = tuple(max(a, b or 0) for a, b in zip(contadores, (antes.tok_in, antes.tok_cache_read, antes.tok_cache_write, antes.tok_out))) \
             if antes else contadores
         modelo = msg.get("model")
-        self._por_entregar[eid] = Evento(eid, antes.ts if antes else ts or self.mtime, self.proveedor, None, self.ruta.stem, "response",
-                                         model=modelo if isinstance(modelo, str) and not modelo.startswith("<") else None,
-                                         tok_in=n[0], tok_cache_read=n[1], tok_cache_write=n[2], tok_out=n[3], ctx=sum(n[:3]))
+        self._guarda(eid, Evento(eid, antes.ts if antes else ts or self.mtime, self.proveedor, None, self.ruta.stem, "response",
+                                 model=modelo if isinstance(modelo, str) and not modelo.startswith("<") else None,
+                                 tok_in=n[0], tok_cache_read=n[1], tok_cache_write=n[2], tok_out=n[3], ctx=sum(n[:3])))
 
     def drenar_eventos(self):
-        """Los eventos desde la última vez, en orden, con la cuenta que el panel fijó a esta sesión; la lista queda vacía."""
+        """Los eventos desde la última vez, en orden, con la cuenta que el panel fijó a esta sesión; la lista queda vacía.
+        Contrato para el almacén: un mismo event_id puede volver en un drenado posterior con contadores mayores (una respuesta
+        sigue creciendo), así que debe guardarlo con UPSERT tomando el máximo de cada contador, no con INSERT OR IGNORE."""
         cuenta = self.cuenta_u or None
         eventos = [replace(e, account=cuenta) for e in self._por_entregar.values()]
         self._por_entregar.clear()
@@ -2964,9 +2974,6 @@ class FuenteClaude:
     def disponible(self):
         return any(p.is_dir() for p in proyectos())
 
-    def __init__(self):
-        self._subagentes = []  # los subagentes de la última descubrir: de ahí salen sus relaciones nativas
-
     def descubrir(self, desde_ts, vivos=()):
         """Los transcripts escritos después de desde_ts y, aunque lleven más sin escribir (un worker esperando un CI), los de las
         sesiones de `vivos`: ids con un claude vivo."""
@@ -2989,18 +2996,19 @@ class FuenteClaude:
                     refs.append(RefSesion(self.provider, None, f.stem, str(f), f.stat().st_mtime))
                 except OSError:
                     continue
-        self._subagentes = [r for r in refs if es_subagente(r)]
         return refs
 
     def seguidor(self, ref):
         return Seguidor(Path(ref.locator))
 
-    def relaciones(self):
-        """Quién lanzó a quién según Claude Code (la carpeta de subagentes de cada sesión) y según el lanzador (padres.tsv), de la
-        última descubrir. Un reply no cambia de quién cuelga un worker y sin-padre no es una sesión."""
+    def relaciones(self, refs):
+        """Quién lanzó a quién según Claude Code (la carpeta de subagentes de cada ref que se le da) y según el lanzador (padres.tsv).
+        Un subagente se llama como en el panel y el JSON (sin «agent-»). Un reply no cambia de quién cuelga un worker y sin-padre no
+        es una sesión."""
         registro = {hijo: padre for _, padre, hijo, rol, *_ in filas_registro() if rol != "reply"}
-        return [Relacion(self.provider, r.session_id, self.provider, Path(r.locator).parent.parent.name, "native", CONFIANZA["native"])
-                for r in self._subagentes] + \
+        return [Relacion(self.provider, r.session_id.removeprefix("agent-"), self.provider, Path(r.locator).parent.parent.name,
+                         "native", CONFIANZA["native"])
+                for r in refs if es_subagente(r)] + \
                [Relacion(self.provider, hijo, self.provider, padre, "registry", CONFIANZA["registry"])
                 for hijo, padre in registro.items() if padre != "sin-padre"]
 
@@ -4496,7 +4504,8 @@ class Panel:
         vivos = set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos))
         refs = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - ventana, vivos)]
         sesiones, subagentes_ = [r for r in refs if not es_subagente(r)], [r for r in refs if es_subagente(r)]
-        relaciones = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.relaciones()]
+        relaciones = [r for fuente in self.fuentes if fuente.disponible()
+                      for r in fuente.relaciones([r for r in refs if r.provider == fuente.provider])]
         relaciones += [Relacion(Seguidor.proveedor, hijo, Seguidor.proveedor, padre, origen, CONFIANZA[origen])
                        for hijo, (padre, origen) in inferidos.items()]
         por_hijo = collections.defaultdict(list)
@@ -4579,7 +4588,7 @@ class Panel:
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
                                   subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final="",
-                                  proveedor=ref.provider, padre_origen=self.origen_del_padre(por_hijo[ref.session_id], padre)))
+                                  proveedor=ref.provider, padre_origen=self.origen_del_padre(por_hijo[f.stem.removeprefix("agent-")], padre)))
             except Exception as error:
                 items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre, ref.provider))
         vivos = set(SID_ARGS.findall(procesos))
@@ -4919,8 +4928,9 @@ class Panel:
         if not (self.hubo_mouse or self.aviso_mouse_dado) and ahora - self.abierto >= AVISO_MOUSE_S:
             self.aviso, self.aviso_mouse_dado = t("aviso.mouse"), True
 
-    def card(self, it, w, i, interactivo, ahora, compacta=None):
+    def card(self, it, w, i, interactivo, ahora, compacta=None, marca_incierta=False):
         color, titulo, lineas, icono = self.lineas_de(it, ahora)
+        titulo = "≈ " + titulo if marca_incierta else titulo  # el padre de esta tarjeta es solo una suposición
         marca = c(color_familia(it["fam"]), "■") if it["fam"] else None
         letra = self.letra_de(it)
         if letra:
@@ -5465,10 +5475,8 @@ class Panel:
             ancho_c = min(w, W - SANGRIA * nivel)
             por_fila = max(1, (W - SANGRIA * nivel + 1) // (ancho_c + 1))
             grupos = []
-            seguridad = lambda it: CONFIANZA.get(it.get("padre_origen"), "high")  # cada fila, con una sola: su conector la dice
             for it in hermanos:  # quien tiene hijos va solo en su fila, para que queden debajo de él
-                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys() \
-                        and seguridad(it) == seguridad(grupos[-1][-1]):
+                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys():
                     grupos[-1].append(it)
                 else:
                     grupos.append([it])
@@ -5499,6 +5507,8 @@ class Panel:
 
         salud = {fam: self.salud_familia(fam) for fam in {f[1] for f in filas if f[1]}}
 
+        incierto = lambda it: CONFIANZA.get(it.get("padre_origen"), "high") != "high"
+
         def alto(a, b):  # las filas a..b, más el título de cada familia (y su línea de fallos si la tiene)
             return sum(h + (n == a or filas[n][1] != filas[n - 1][1]) * (1 + bool(salud.get(filas[n][1])))
                        for n in range(a, b + 1))
@@ -5523,7 +5533,9 @@ class Panel:
                         out.append(c("90", "  " + salud[fam]))
                 else:
                     out.append(c(col_fam, t("familia.sigue", f=fam[:8]) if fam else t("familia.sin")))
-            cards = [self.card(orden[i], ancho_c, i, interactivo, ahora) for i in celdas]
+            fila_incierta = all(incierto(orden[i]) for i in celdas)  # si solo algunas lo son, la marca va en su tarjeta
+            cards = [self.card(orden[i], ancho_c, i, interactivo, ahora, marca_incierta=incierto(orden[i]) and not fila_incierta)
+                     for i in celdas]
             y0 = self._y0 + len(out)
             for j, i in enumerate(celdas):
                 x0 = SANGRIA * len(ramas) + j * (ancho_c + 1) + 1
@@ -5532,7 +5544,7 @@ class Panel:
                 pref = "".join(" │   " if v else " " * SANGRIA for v in ramas[:-1])
                 if ramas:
                     if k == h // 2:
-                        flecha = "─▶" if CONFIANZA.get(orden[celdas[0]].get("padre_origen"), "high") == "high" else "≈▶"  # ≈: no es seguro
+                        flecha = "≈▶" if all(incierto(orden[i]) for i in celdas) else "─▶"  # ≈: ninguna de la fila es segura
                         pref += (" ├" if ramas[-1] else " └") + flecha + " "
                     else:
                         pref += " │   " if k < h // 2 or ramas[-1] else " " * SANGRIA

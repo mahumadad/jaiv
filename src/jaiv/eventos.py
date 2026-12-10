@@ -3,7 +3,7 @@
 import hashlib
 from dataclasses import dataclass
 # jaiv:fin
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Evento:
     """Un hecho de una sesión. Solo trae nombres, contadores, horas y estados: nunca el texto de un mensaje, un argumento
     ni una salida. event_id sale de una clave natural, así que leer dos veces lo mismo da los mismos ids."""
@@ -26,7 +26,7 @@ class Evento:
     category: str | None = None  # edit | read | shell | web | agent | other
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Relacion:
     """El padre de una sesión y de dónde se sabe. origin: native | registry | env | process | agent_view."""
     provider: str

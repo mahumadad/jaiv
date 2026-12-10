@@ -140,7 +140,7 @@ def leer_config():
     f = ruta_config()
     try:
         texto_ = f.read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # sin archivo (o su carpeta es un archivo): no hay config
         return {}, ""
     except OSError as error:  # existe pero no se lee (permisos): igual que una config rota, las acciones quedan apagadas
         return {"acciones": {"activas": False}}, t("cfg.no_leida", f=f, error=error) + " " + t("cfg.acciones_apagadas")

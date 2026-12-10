@@ -111,3 +111,13 @@ It acts on processes only from `acciones.py`: `lanzar_respuesta()` runs the conf
 - **Missing data degrades, it does not crash.** No `gh`, no `claude agents`, an unreadable transcript or a dead ssh host
   leaves that piece blank.
 - **One namespace.** The generated file shares its module state by name; see "How to edit".
+
+## Notes for the history store (not done yet)
+
+- `Seguidor.drenar_eventos()` may hand over the same `event_id` again with larger counters (a response that keeps growing):
+  the store must UPSERT taking the maximum of each counter. Events beyond `EVENTOS_MAX` per follower are dropped oldest
+  first and counted in `eventos_perdidos`, so the store has to drain every cycle.
+- When another response is interleaved between lines of the same `message.id`, `Seguidor.tok` counts the split response
+  twice (already so in 0.2.0) while the `response` events do not. The events are the truth; fix `tok` then.
+- A resumed session in a new file (a fork) repeats the copied history under another session id, so nothing is shared:
+  deduplicate `response` by `message.id` without the session, or document it.

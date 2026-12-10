@@ -211,7 +211,8 @@ class Panel:
         vivos = set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos))
         refs = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - ventana, vivos)]
         sesiones, subagentes_ = [r for r in refs if not es_subagente(r)], [r for r in refs if es_subagente(r)]
-        relaciones = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.relaciones()]
+        relaciones = [r for fuente in self.fuentes if fuente.disponible()
+                      for r in fuente.relaciones([r for r in refs if r.provider == fuente.provider])]
         relaciones += [Relacion(Seguidor.proveedor, hijo, Seguidor.proveedor, padre, origen, CONFIANZA[origen])
                        for hijo, (padre, origen) in inferidos.items()]
         por_hijo = collections.defaultdict(list)
@@ -294,7 +295,7 @@ class Panel:
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
                                   subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final="",
-                                  proveedor=ref.provider, padre_origen=self.origen_del_padre(por_hijo[ref.session_id], padre)))
+                                  proveedor=ref.provider, padre_origen=self.origen_del_padre(por_hijo[f.stem.removeprefix("agent-")], padre)))
             except Exception as error:
                 items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre, ref.provider))
         vivos = set(SID_ARGS.findall(procesos))
@@ -634,8 +635,9 @@ class Panel:
         if not (self.hubo_mouse or self.aviso_mouse_dado) and ahora - self.abierto >= AVISO_MOUSE_S:
             self.aviso, self.aviso_mouse_dado = t("aviso.mouse"), True
 
-    def card(self, it, w, i, interactivo, ahora, compacta=None):
+    def card(self, it, w, i, interactivo, ahora, compacta=None, marca_incierta=False):
         color, titulo, lineas, icono = self.lineas_de(it, ahora)
+        titulo = "≈ " + titulo if marca_incierta else titulo  # el padre de esta tarjeta es solo una suposición
         marca = c(color_familia(it["fam"]), "■") if it["fam"] else None
         letra = self.letra_de(it)
         if letra:
@@ -1180,10 +1182,8 @@ class Panel:
             ancho_c = min(w, W - SANGRIA * nivel)
             por_fila = max(1, (W - SANGRIA * nivel + 1) // (ancho_c + 1))
             grupos = []
-            seguridad = lambda it: CONFIANZA.get(it.get("padre_origen"), "high")  # cada fila, con una sola: su conector la dice
             for it in hermanos:  # quien tiene hijos va solo en su fila, para que queden debajo de él
-                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys() \
-                        and seguridad(it) == seguridad(grupos[-1][-1]):
+                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys():
                     grupos[-1].append(it)
                 else:
                     grupos.append([it])
@@ -1214,6 +1214,8 @@ class Panel:
 
         salud = {fam: self.salud_familia(fam) for fam in {f[1] for f in filas if f[1]}}
 
+        incierto = lambda it: CONFIANZA.get(it.get("padre_origen"), "high") != "high"
+
         def alto(a, b):  # las filas a..b, más el título de cada familia (y su línea de fallos si la tiene)
             return sum(h + (n == a or filas[n][1] != filas[n - 1][1]) * (1 + bool(salud.get(filas[n][1])))
                        for n in range(a, b + 1))
@@ -1238,7 +1240,9 @@ class Panel:
                         out.append(c("90", "  " + salud[fam]))
                 else:
                     out.append(c(col_fam, t("familia.sigue", f=fam[:8]) if fam else t("familia.sin")))
-            cards = [self.card(orden[i], ancho_c, i, interactivo, ahora) for i in celdas]
+            fila_incierta = all(incierto(orden[i]) for i in celdas)  # si solo algunas lo son, la marca va en su tarjeta
+            cards = [self.card(orden[i], ancho_c, i, interactivo, ahora, marca_incierta=incierto(orden[i]) and not fila_incierta)
+                     for i in celdas]
             y0 = self._y0 + len(out)
             for j, i in enumerate(celdas):
                 x0 = SANGRIA * len(ramas) + j * (ancho_c + 1) + 1
@@ -1247,7 +1251,7 @@ class Panel:
                 pref = "".join(" │   " if v else " " * SANGRIA for v in ramas[:-1])
                 if ramas:
                     if k == h // 2:
-                        flecha = "─▶" if CONFIANZA.get(orden[celdas[0]].get("padre_origen"), "high") == "high" else "≈▶"  # ≈: no es seguro
+                        flecha = "≈▶" if all(incierto(orden[i]) for i in celdas) else "─▶"  # ≈: ninguna de la fila es segura
                         pref += (" ├" if ramas[-1] else " └") + flecha + " "
                     else:
                         pref += " │   " if k < h // 2 or ramas[-1] else " " * SANGRIA

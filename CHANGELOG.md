@@ -4,13 +4,15 @@
 
 ### Added
 - `--json` sessions carry `proveedor` (`"anthropic"`) and `padre_origen` (where the parent link came from).
-- The families view marks a parent link that is only a guess (environment or process tree) with `≈`.
+- The families view marks a parent link that is only a guess (environment or process tree) with `≈`: on the branch
+  connector when every card in the row is a guess, otherwise on the card's title. Rows are laid out exactly as before.
 - The session detail shows the Claude Code version that wrote the transcript, and `jaiv doctor` the newest one seen next
   to the newest one jAIv was tested with.
 - Internal: the panel finds sessions through a list of sources, and each session follower queues events (no text, no
   arguments) for a future history store.
 
 ### Fixed
+- A config whose folder is a file counts as no config (as before), not as an unreadable one.
 - A config file that exists but cannot be read (permissions) now turns the actions off, like a broken one.
 
 ## 0.2.0 — 2026-12-09
