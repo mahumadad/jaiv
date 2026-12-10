@@ -5214,6 +5214,20 @@ class CuentasYConfig(Maquina):
         self.assertEqual(self.nombres(), ["principal", "delegate"])
         self.assertIn("config", m.setup()["error"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root lee cualquier archivo: sin permisos que negar")
+    def test_una_config_que_existe_pero_no_se_puede_leer_falla_cerrada_igual_que_una_rota(self):
+        self.config("[acciones]\nactivas = true\n")
+        m.CONFIG.chmod(0)
+        conf = m.setup()
+        self.assertEqual(conf["acciones"], False)
+        self.assertRegex(conf["error"], r"(?s)No pude leer la config.*acciones.*apagadas")
+        self.assertEqual(self.nombres(), ["principal", "delegate"])  # lo demás sigue con la autodetección
+
+    def test_sin_archivo_de_config_las_acciones_siguen_encendidas(self):
+        self.assertFalse(m.CONFIG.exists())
+        conf = m.setup()
+        self.assertEqual((conf["acciones"], conf["error"]), (True, ""))
+
     def test_sin_tomllib_la_config_va_en_json(self):
         self.addCleanup(setattr, m, "tomllib", m.tomllib)
         m.tomllib = None

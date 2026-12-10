@@ -1317,8 +1317,10 @@ def leer_config():
     f = ruta_config()
     try:
         texto_ = f.read_text()
-    except OSError:
+    except FileNotFoundError:
         return {}, ""
+    except OSError as error:  # existe pero no se lee (permisos): igual que una config rota, las acciones quedan apagadas
+        return {"acciones": {"activas": False}}, t("cfg.no_leida", f=f, error=error) + " " + t("cfg.acciones_apagadas")
     try:
         d = tomllib.loads(texto_) if tomllib else json.loads(texto_)
     except ValueError as error:  # ilegible: no se sabe qué decía, así que las acciones quedan apagadas
