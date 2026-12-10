@@ -2,7 +2,7 @@
 
 Usan transcripts armados en carpetas temporales: no leen tus sesiones reales ni ejecutan /usage.
 """
-import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, time, types, unittest, uuid
+import contextlib, fcntl, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -3595,6 +3595,115 @@ class AccionesSobreWorkers(Base):
                 self.assertIn("brief", self.p.aviso)
 
 
+    # ── solo lectura: [acciones] activas = false ──
+    def con_acciones(self, activas):
+        m.CONFIG.write_text(f"[acciones]\nactivas = {str(activas).lower()}\n")
+        self.p = m.Panel(30)
+        self.p.orden_i = [n for n, _ in m.ORDENES].index("estado")
+        self.refrescar()
+
+    def hecho(self):
+        return bool(self.lanzados or self.muertos)
+
+    def test_en_solo_lectura_r_x_b_y_las_opciones_numeradas_no_lanzan_proceso_ni_senal(self):
+        casos = {"r": ("", ["hola", "si"], None), "b": ("", ["si"], None), "x": (claude_de(HIJO), ["si"], None),
+                 "1": ("", [], "1"), "x x": (claude_de(HIJO), [], "xx")}
+        for nombre, (ps, respuestas, rapida) in casos.items():
+            for activas in (True, False):
+                with self.subTest(tecla=nombre, activas=activas):
+                    self.ps = ps
+                    self.con_acciones(activas)
+                    self.con_opciones()
+                    self.preguntas.clear(), self.lanzados.clear(), self.muertos.clear()
+                    if rapida:
+                        self.rapida()
+                        for k in ("x", "x") if rapida == "xx" else (rapida,):
+                            m.entrada(self.p, k)
+                    else:
+                        self.tecla(nombre, HIJO, respuestas)
+                    self.assertEqual((self.hecho(), "solo lectura" in self.p.aviso.lower()), (activas, not activas))
+                    self.assertEqual(bool(self.preguntas), activas and not rapida)  # en solo lectura ni siquiera pregunta
+
+    def test_una_config_mala_en_otra_parte_no_vuelve_a_encender_las_acciones(self):
+        m.CONFIG.write_text('[acciones]\nactivas = false\n[uso]\ncada_s = "mucho"\n')
+        self.assertFalse(m.setup()["acciones"])
+        m.CONFIG.write_text('[acciones]\nactivas = "no"\n')
+        conf = m.setup()
+        self.assertEqual((conf["acciones"], "[acciones]" in conf["error"] or "activas" in conf["error"]), (False, True))
+
+    def test_con_la_config_rota_o_invalida_las_acciones_fallan_cerradas_salvo_activas_true(self):
+        casos = {"sin archivo: el default las enciende": (None, True, False),
+                 "TOML roto tras activas = false": ("[acciones]\nactivas = false\n[uso\n", False, True),
+                 "TOML roto aunque diga activas = true": ("[acciones]\nactivas = true\n[uso\n", False, True),
+                 'activas = "false"': ('[acciones]\nactivas = "false"\n', False, True),
+                 "acciones = false en el nivel superior": ("acciones = false\n", False, True),
+                 "activas = 0": ("[acciones]\nactivas = 0\n", False, True),
+                 "activas = 1": ("[acciones]\nactivas = 1\n", False, True),
+                 "error en otra parte sin decir activas": ('[uso]\ncada_s = "mucho"\n', False, True),
+                 "error en otra parte con activas = true": ('[acciones]\nactivas = true\n[uso]\ncada_s = "mucho"\n', True, True),
+                 "config válida sin [acciones]": ("[costo]\nmostrar = false\n", True, False)}
+        for caso, (texto_, acciones, con_error) in casos.items():
+            with self.subTest(caso):
+                m.CONFIG.unlink(missing_ok=True)
+                if texto_ is not None:
+                    m.CONFIG.write_text(texto_)
+                conf = m.setup()
+                self.assertEqual((conf["acciones"], bool(conf["error"])), (acciones, con_error))
+
+    def test_con_las_acciones_apagadas_por_una_config_mala_el_aviso_de_la_config_y_la_tecla_dicen_por_que(self):
+        m.CONFIG.write_text("[acciones]\nactivas = false\n[uso\n")
+        conf = m.setup()
+        self.assertRegex(conf["error"], r"(?s)No pude leer la config.*acciones.*apagadas")  # el aviso de la config dice qué pasó y por qué
+        self.p = m.Panel(30)
+        self.refrescar()
+        self.ps = claude_de(HIJO)
+        self.tecla("x", respuestas=["si"])
+        self.assertEqual((self.preguntas, self.muertos, self.lanzados), ([], [], []))
+        self.assertRegex(self.p.aviso, r"(?s)solo lectura.*(config|activas = true)")
+        m.CONFIG.write_text('[acciones]\nactivas = "false"\n')  # legible pero inválida: también lo dice
+        self.assertRegex(m.setup()["error"], r"(?s)activas debe ser true o false.*acciones.*apagadas")
+        m.CONFIG.write_text('[acciones]\nactivas = true\n[uso]\ncada_s = "mucho"\n')  # con activas = true siguen encendidas: no dice lo contrario
+        self.assertNotIn("apagadas", m.setup()["error"])
+
+    def test_una_pregunta_ya_abierta_no_actua_si_antes_del_si_se_apagaron_las_acciones(self):
+        casos = {"r": ("", ["hola", "si"], 2), "b": ("", ["si"], 1), "x": (claude_de(HIJO), ["si"], 1)}  # (ps, respuestas, pregunta tras la que se apaga)
+        for nombre, (ps, respuestas, apagar_en) in casos.items():
+            with self.subTest(tecla=nombre):
+                self.ps = ps
+                self.con_acciones(True)
+                self.preguntas.clear(), self.lanzados.clear(), self.muertos.clear()
+
+                def apagar(n):
+                    if n == apagar_en:
+                        m.CONFIG.write_text("[acciones]\nactivas = false\n")
+                        self.p.recargar_setup()  # lo que el panel hace cada minuto
+                self.al_preguntar = apagar
+                self.tecla(nombre, HIJO, respuestas)
+                self.assertEqual(len(self.preguntas), apagar_en)  # la pregunta sí estuvo abierta
+                self.assertFalse(self.p.setup["acciones"])
+                self.assertEqual((self.hecho(), "solo lectura" in self.p.aviso.lower()), (False, True))
+
+    def test_en_solo_lectura_el_detalle_y_la_vista_rapida_no_ofrecen_r_x_ni_b(self):
+        ofrecido = {}
+        for activas in (True, False):
+            self.con_acciones(activas)
+            self.con_opciones()
+            bandeja = "\n".join(sin_color(l) for l in self.p.pantalla(120, 50))
+            rapida = self.rapida()
+            m.entrada(self.p, " ")
+            self.elegir(HIJO)
+            m.entrada(self.p, "\r")
+            detalle = "\n".join(sin_color(l) for l in self.p.pantalla(120, 50))
+            m.entrada(self.p, "\x1b")
+            m.entrada(self.p, "?")
+            ayuda = "\n".join(sin_color(l) for l in self.p.pantalla(120, 50))
+            m.entrada(self.p, "\x1b")
+            ofrecido[activas] = [tok in rapida for tok in ("1-3 responder", "r escribir", "x x detener", "b relanzar brief")] \
+                + ["r responder · x detener" in detalle, bool(re.search(r"r responder +x detener", detalle)),  # el pie y los botones
+                   "r responder" in bandeja, "responder o detener un worker" in ayuda, "→ r responder" in detalle]
+        self.assertEqual(ofrecido, {True: [True] * 9, False: [False] * 9})
+
+
 class LineaDeEdicion(Base):
     """La pregunta de r, x y / se escribe dentro del bucle: el panel no se detiene."""
 
@@ -3674,6 +3783,115 @@ class ProcesosDeVerdad(unittest.TestCase):
         finally:
             p.stdin.close()
             p.wait(timeout=5)
+
+
+    def test_inicio_de_un_proceso_vivo_sale_de_ps_con_lstart_en_el_locale_c(self):
+        p = subprocess.Popen(["claude", "-c", "read x"], executable="/bin/sh", stdin=subprocess.PIPE)
+        try:
+            with mock.patch.object(m.subprocess, "run", wraps=m.subprocess.run) as run:
+                inicio = m.inicio_de(p.pid)
+            self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+            self.assertRegex(inicio, r"^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \d{4}$")
+            self.assertEqual(m.inicio_de(p.pid), inicio)
+        finally:
+            p.stdin.close()
+            p.wait(timeout=5)
+        self.assertEqual(m.inicio_de(p.pid), "")  # un pid que ya no existe no tiene hora de inicio
+
+
+class DetenerConProcesosDeVerdad(Base):
+    """La tecla x sobre procesos reales con el ps real: la hora de inicio de la confirmación es la del proceso que se vio al preguntar."""
+
+    def setUp(self):
+        super().setUp()
+        m.en_curso = self._en_curso  # el ps de verdad
+        self.sesion(HIJO, [{"type": "ai-title", "aiTitle": "Maker"}, user("tarea", entry="sdk-cli"),
+                           tool("so", "StructuredOutput", {}, entry="sdk-cli")], edad_s=10)
+        (self.runs / f"{HIJO}.jsonl").write_text(json.dumps({"structured_output": {"estado": "pregunta", "respuesta": "¿A o B?"}}) + "\n")
+        (self.runs / "padres.tsv").write_text(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO}\timplementar\t/r/b\n")
+        self.p = m.Panel(30)
+
+    def claude(self):
+        """Un proceso propio e inofensivo que ps ve como el claude de HIJO; solo espera que le cierren la entrada."""
+        p = subprocess.Popen(["claude", "-c", "read x", "tarea", "--resume", HIJO, "--model", "x"], executable="/bin/sh",
+                             stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (p.stdin.close(), p.wait(timeout=10)))
+        for _ in range(100):
+            if p.pid in m.pids_worker(HIJO):
+                return p
+            time.sleep(0.05)
+        self.fail("ps no ve el proceso")
+
+    def x_con(self, durante_la_pregunta):
+        """Pulsa x sobre HIJO, hace lo dado con la pregunta abierta y contesta «si»."""
+        self.p.recolectar()
+        self.p.pantalla(120, 50)
+        m.entrada(self.p, "\x1b[C")
+        m.entrada(self.p, "\x1b[D")
+        self.p.pantalla(120, 50)
+        m.entrada(self.p, "x")
+        self.assertTrue(self.p.prompt)
+        durante_la_pregunta()
+        m.entrada(self.p, "si")
+        m.entrada(self.p, "\r")
+
+    def test_x_no_detiene_al_proceso_que_reemplazo_al_visto_al_preguntar_aunque_tenga_los_mismos_argumentos(self):
+        uno = self.claude()
+        otro = []
+
+        def reemplazar():
+            uno.stdin.close()
+            uno.wait(timeout=10)
+            otro.append(self.claude())
+        self.x_con(reemplazar)
+        self.assertIsNone(otro[0].poll())  # el nuevo sigue vivo: nadie le mandó SIGTERM
+        self.assertIn("no se detuvo", self.p.aviso.lower())
+
+    def test_x_no_detiene_si_con_la_pregunta_abierta_aparece_otro_proceso_de_la_misma_sesion(self):
+        uno = self.claude()
+        otro = []
+        self.x_con(lambda: otro.append(self.claude()))  # el visto sigue vivo con la misma hora de inicio
+        self.assertEqual((uno.poll(), otro[0].poll()), (None, None))
+        self.assertIn("no se detuvo", self.p.aviso.lower())
+
+    def test_x_no_detiene_si_el_pid_ahora_tiene_otra_hora_de_inicio(self):
+        """El reuso de pid no se puede provocar en un ps real: el pid se queda con el proceso original y `ps` contesta,
+        solo para -o lstart=, con la hora de inicio (real) de otro proceso lanzado después."""
+        uno = self.claude()
+        time.sleep(1.1)  # lstart tiene resolución de un segundo
+        posterior = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (posterior.kill(), posterior.wait(timeout=10)))
+        real = shutil.which("ps")
+        desvio = self.tmp / "desvio"
+        (self.tmp / "ps-desvio").mkdir()
+        ps = self.tmp / "ps-desvio" / "ps"
+        ps.write_text(f'#!/bin/sh\nif [ "$1 $2" = "-o lstart=" ] && [ -f "{desvio}" ]; then exec "{real}" -o lstart= -p {posterior.pid}; fi\nexec "{real}" "$@"\n')
+        ps.chmod(0o755)
+        os.environ["PATH"] = f"{self.tmp / 'ps-desvio'}:{os.environ['PATH']}"  # Base devuelve el PATH al terminar
+        self.x_con(desvio.touch)
+        self.assertIsNone(uno.poll())
+        self.assertIn("no se detuvo", self.p.aviso.lower())
+        desvio.unlink()
+        self.x_con(lambda: None)  # con su hora de siempre, sí
+        self.assertEqual(uno.wait(timeout=10), -m.signal.SIGTERM)
+
+    def test_x_se_niega_si_ps_no_da_la_hora_de_inicio_al_preguntar(self):
+        uno = self.claude()
+        real = shutil.which("ps")
+        (self.tmp / "ps-sin-lstart").mkdir()
+        ps = self.tmp / "ps-sin-lstart" / "ps"
+        ps.write_text(f'#!/bin/sh\nif [ "$1 $2" = "-o lstart=" ]; then exit 0; fi\nexec "{real}" "$@"\n')  # un ps sin lstart: no imprime nada
+        ps.chmod(0o755)
+        os.environ["PATH"] = f"{self.tmp / 'ps-sin-lstart'}:{os.environ['PATH']}"
+        self.p.recolectar()
+        self.p.pantalla(120, 50)
+        m.entrada(self.p, "\x1b[C")
+        m.entrada(self.p, "\x1b[D")
+        self.p.pantalla(120, 50)
+        m.entrada(self.p, "x")
+        self.assertIsNone(self.p.prompt)  # ni siquiera pregunta
+        self.assertIn("hora de inicio", self.p.aviso)
+        self.assertIsNone(uno.poll())
 
 
 class TurnoSinResultado(Base):
@@ -4277,6 +4495,12 @@ class UsoGuardado(Base):
             v["ts"] -= segundos
         f.write_text(json.dumps(d))
 
+    def test_uso_json_y_su_historia_quedan_en_0600_dentro_de_una_carpeta_0700(self):
+        self.leer()
+        archivos = {f.name: stat.S_IMODE(f.stat().st_mode) for f in m.ESTADO.iterdir()}
+        self.assertEqual(archivos, {"uso.json": 0o600, "uso.tsv": 0o600})
+        self.assertEqual(stat.S_IMODE(m.ESTADO.stat().st_mode), 0o700)
+
     def test_otra_instancia_reutiliza_la_lectura_reciente_sin_lanzar_usage(self):
         leido = self.leer().datos["principal"]["limites"]
         self.envejecer(240)
@@ -4486,6 +4710,61 @@ class IdentidadDeCuenta(ConCuentas):
                 if residuo:
                     self.assertRaises(ValueError, json.loads, f.read_text())  # el archivo real ya no es JSON
                 self.assertEqual(self.cuentas_de()[1], {RAIZ: "delegate"})
+
+    CENTINELA = "valor-centinela-7f3a91"
+
+    def ps_falso(self, procesos):
+        """Un `ps` en el PATH que contesta como el de macOS (con -E, el entorno va tras los argumentos).
+        procesos: (pid, ppid, args, entorno)."""
+        carpeta = self.tmp / "ps-falso"
+        carpeta.mkdir()
+        salidas = {"-axo args": [a for _, _, a, _ in procesos],
+                   "-axo pid=,args=": [f"{p} {a}" for p, _, a, _ in procesos],
+                   "-axww -o pid=,ppid=,args=": [f"{p} {pp} {a}" for p, pp, a, _ in procesos],
+                   "-axEww -o pid=,args=": [f"{p} {a} {e}" for p, _, a, e in procesos],
+                   "-axEww -o args=": [f"{a} {e}" for _, _, a, e in procesos]}
+        casos = ""
+        for i, (pedido, lineas) in enumerate(salidas.items()):
+            (carpeta / f"{i}.txt").write_text("".join(ln + "\n" for ln in lineas))
+            casos += f"  '{pedido}') cat '{carpeta}/{i}.txt';;\n"
+        (carpeta / "ps").write_text(f'#!/bin/sh\ncase "$*" in\n{casos}esac\n')
+        (carpeta / "ps").chmod(0o755)
+        os.environ["PATH"] = f"{carpeta}:{os.environ['PATH']}"  # Base devuelve el PATH al terminar
+
+    def test_el_entorno_ajeno_no_se_retiene_ni_llega_a_ninguna_salida_ni_archivo(self):
+        entorno = f"HOME={self.home} SECRETO_X={self.CENTINELA}"
+        self.ps_falso([(5001, 1, f"claude -p tarea --session-id {RAIZ}",
+                        f"{entorno}-claude CLAUDE_CONFIG_DIR={self.s_dir} CLAUDE_CODE_SESSION_ID={HIJO} TOKEN_Y={self.CENTINELA}-despues"),
+                       (5002, 1, "/usr/bin/sleep 600", f"{entorno}-ajeno")])
+        m.en_curso, m.procesos_con_entorno, m.procesos_vivos = self._en_curso, self._entorno, self._vivos  # el ps de verdad (el falso)
+        s = self.seguir(RAIZ, [user("x")])
+        ident = m.Identidad(m.en_curso(), m.setup()["cuentas"], [])
+        self.assertEqual(ident.de(RAIZ, s), "delegate")  # el entorno se siguió usando para la cuenta
+        self.assertNotIn(self.CENTINELA, repr(vars(ident)))
+        self.assertNotIn(self.CENTINELA, repr(m.procesos_vivos()))
+        (self.p_dir / "projects/-r-repo").mkdir(parents=True)
+        (self.p_dir / "projects/-r-repo" / f"{RAIZ}.jsonl").write_text(json.dumps(user("x")) + "\n")
+        for args in (["--json"], ["--una", "--sin-uso"], ["doctor"]):
+            with self.subTest(args=args):
+                r = subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, timeout=60,
+                                   stdin=subprocess.DEVNULL, env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn(self.CENTINELA, r.stdout + r.stderr)
+        archivos = [f for f in (self.home / ".local/state/jaiv").rglob("*") if f.is_file()]
+        self.assertTrue(archivos)  # algo se escribió: la búsqueda no es sobre una carpeta vacía
+        for f in archivos:
+            self.assertNotIn(self.CENTINELA, f.read_text(errors="replace"), f.name)
+
+    def test_el_valor_de_una_variable_de_nombre_raro_tras_claude_config_dir_no_se_retiene(self):
+        token = f"npm_config_//reg.example/:_authToken={self.CENTINELA}"  # no es un identificador: el corte por «NOMBRE=» no la ve
+        self.ps_falso([(5001, 1, f"claude -p tarea --session-id {RAIZ}",
+                        f"HOME={self.home} CLAUDE_CONFIG_DIR={self.s_dir} {token} PATH=/bin")])
+        m.en_curso, m.procesos_con_entorno, m.procesos_vivos = self._en_curso, self._entorno, self._vivos
+        s = self.seguir(RAIZ, [user("x")])
+        ident = m.Identidad(m.en_curso(), m.setup()["cuentas"], [])
+        cuenta = ident.de(RAIZ, s)
+        self.assertNotIn(self.CENTINELA, repr(vars(ident)))
+        self.assertEqual(cuenta, "delegate")  # la cuenta se resuelve igual
 
     def de_proceso(self, sid, args, env=None, home=None):
         """La cuenta que sale de un claude vivo con esa línea de comandos y ese entorno (None: el entorno no se ve)."""
@@ -5811,6 +6090,25 @@ class DoctorYDegradaciones(Maquina):
         for pieza in ("Python", "claude en el PATH", "avisos", "memoria", "portapapeles"):
             self.assertIn(pieza, txt)
         self.assertFalse(m.CONFIG.exists())
+
+    def test_doctor_dice_si_las_acciones_estan_activas_o_en_solo_lectura(self):
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"acciones \(r, x, b\) +✓ activas")
+        m.CONFIG.write_text("[acciones]\nactivas = false\n")
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"acciones \(r, x, b\) +solo lectura")
+        m.CONFIG.write_text('[acciones]\nactivas = "no"\n')
+        txt, _, _ = self.main(["doctor"])
+        self.assertIn("[acciones] activas debe ser true o false", txt)
+
+    def test_doctor_dice_que_las_acciones_estan_apagadas_porque_la_config_no_se_pudo_leer(self):
+        m.CONFIG.write_text("[acciones]\nactivas = true\n[uso\n")
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"acciones \(r, x, b\) +solo lectura \(la config")
+        self.assertRegex(txt, r"(?s)No pude leer la config.*acciones.*apagadas")
+        m.CONFIG.write_text("[acciones]\nactivas = true\n[uso]\ncada_s = \"mucho\"\n")  # inválida en otra parte pero con activas = true
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, r"acciones \(r, x, b\) +✓ activas")
 
     def test_doctor_dice_si_hay_gh_para_el_estado_de_los_pr(self):
         m.GH = "gh-que-no-existe-en-tests"
@@ -7239,6 +7537,89 @@ class BypassSinGuard(Maquina):
         self.assertEqual(sorted(f.name for f in self.cwd.glob(".claude/*")), [])
 
 
+class PermisosDelEstado(Base):
+    """Ahí viven logs de ssh, eventos y resúmenes: solo su dueño los lee (carpeta 0700, archivos 0600), también si la
+    carpeta ya existía abierta."""
+
+    ARCHIVOS = ("eventos.jsonl", "cuentas.json", "ventanas.json", "resumen.json", "panel.json", "ssh-detener-<id>.log",
+                "reply-<id>.pid", "primer-arranque")
+
+    def escritores(self, estado):
+        """Qué escribe cada archivo de ESTADO; cada uno deja el suyo en `estado`."""
+        bin_ = self.tmp / "claude-bin"
+        (bin_ / "ssh").write_text("#!/bin/sh\nexit 0\n")
+        (bin_ / "delegate").write_text("#!/bin/sh\nexit 0\n")
+        for f in ("ssh", "delegate"):
+            (bin_ / f).chmod(0o755)
+        (self.runs / "padres.tsv").write_text(f"2026-12-08T10:00:00Z\t{RAIZ}\t{HIJO}\timplementar\t/r\n")
+        resumenes = m.Resumenes({"cuentas": []})
+        resumenes.datos = {HIJO: {"mtime": 1.0, "t": 2.0, "texto": "x"}}
+
+        def panel():
+            p = m.Panel(30)
+            p.setup["maquinas"] = [{"nombre": "srv", "ssh": "u@srv.example", "cada_s": 30}]
+            return p
+
+        def por_ssh():
+            p = panel()
+            p.lanzar_ssh({"sid": HIJO, "maquina": "srv"}, ["jaiv", "detener", HIJO], p.detenciones, "detener")
+            p.detenciones[HIJO][0].wait(timeout=10)
+
+        def responder():
+            lanzados, real = [], m.subprocess.Popen
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(m.subprocess, "Popen", side_effect=lambda *a, **k: lanzados.append(real(*a, **k)) or lanzados[-1]):
+                self.assertEqual(m.responder_cmd(HIJO, "hola"), 0)
+            for proc in lanzados:  # el delegate de mentira sale solo: se recoge para no dejarlo suelto
+                proc.wait(timeout=10)
+
+        def primer_arranque():
+            with mock.patch.object(m, "TTY", True), mock.patch.object(m.sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
+                    mock.patch.object(m, "doctor"), mock.patch("builtins.input", return_value=""):
+                m.primer_arranque()
+        return {"eventos.jsonl": lambda: subprocess.run(
+                    [sys.executable, "-I", SCRIPT, "hook"], input=json.dumps({"session_id": RAIZ, "hook_event_name": "Stop"}).encode(),
+                    check=True, env={"HOME": str(estado.parents[2]), "PATH": os.environ["PATH"]}),
+                "cuentas.json": lambda: m.cuentas(m.setup()["cuentas"]),
+                "ventanas.json": lambda: m.anota_ventana("opus-5-5", 300_000),
+                "resumen.json": resumenes.guardar,
+                "panel.json": lambda: panel().guardar_preferencias(),
+                "ssh-detener-<id>.log": por_ssh,
+                "reply-<id>.pid": responder,
+                "primer-arranque": primer_arranque}
+
+    def modos(self, estado):
+        return {f.relative_to(estado).as_posix(): stat.S_IMODE(f.stat().st_mode) for f in estado.rglob("*")} \
+            | {".": stat.S_IMODE(estado.stat().st_mode)}
+
+    def test_carpeta_nueva_0700_y_archivos_0600_y_una_carpeta_abierta_se_corrige(self):
+        for nombre in self.ARCHIVOS:
+            for abierta in (False, True):
+                with self.subTest(archivo=nombre, carpeta_abierta=abierta):
+                    estado = self.tmp / f"{abierta}-{nombre.replace('<', '').replace('>', '')}/.local/state/jaiv"
+                    m.ESTADO = estado
+                    if abierta:
+                        estado.mkdir(parents=True)
+                        estado.chmod(0o755)
+                    self.escritores(estado)[nombre]()
+                    modos = self.modos(estado)
+                    self.assertGreater(len(modos), 1)  # el escritor dejó algo
+                    self.assertEqual(modos.pop("."), 0o700)
+                    self.assertEqual(set(modos.values()), {0o600}, modos)
+
+    def test_un_archivo_que_ya_existia_abierto_vuelve_a_0600_al_reescribirse(self):
+        m.ESTADO = self.tmp / "estado"
+        m.ESTADO.mkdir()
+        for nombre in ("ventanas.json", "panel.json"):
+            (m.ESTADO / nombre).write_text("{}")
+            (m.ESTADO / nombre).chmod(0o644)
+        m.anota_ventana("opus-5-5", 300_000)
+        p = m.Panel(30)
+        p.guardar_preferencias()
+        self.assertEqual({n: stat.S_IMODE((m.ESTADO / n).stat().st_mode) for n in ("ventanas.json", "panel.json")},
+                         {"ventanas.json": 0o600, "panel.json": 0o600})
+
+
 class HookDeEventos(Base):
     """`jaiv hook`: el JSON de un hook de Claude Code entra por stdin y queda una línea en eventos.jsonl.
     Se ejecuta el script de verdad, con un HOME de mentira."""
@@ -7286,6 +7667,86 @@ class HookDeEventos(Base):
         roto.write_text("x")  # HOME es un archivo: no se puede crear ~/.local/state
         r = self.hook(json.dumps({"session_id": RAIZ, "hook_event_name": "Stop"}), home=roto)
         self.assertEqual((r.returncode, r.stdout), (0, b""))
+
+
+    def evento(self, sid, ts=None):
+        return json.dumps({"ts": ts or time.time(), "sid": sid, "evento": "Notification", "tipo": "permission_prompt"}) + "\n"
+
+    def test_pasado_el_tope_eventos_rota_a_un_1_y_los_recientes_se_siguen_leyendo(self):
+        m.ESTADO = self.archivo.parent
+        m.ESTADO.mkdir(parents=True)
+        relleno = json.dumps({"ts": 1.0, "sid": HIJO2, "evento": "Stop", "tipo": None}) + "\n"
+        self.archivo.write_text(relleno * (1_100_000 // len(relleno)) + self.evento(RAIZ))  # el aviso reciente, al final
+        self.hook(json.dumps({"session_id": HIJO, "hook_event_name": "Notification", "notification_type": "permission_prompt"}))
+        anterior = self.archivo.with_name("eventos.jsonl.1")
+        self.assertLess(self.archivo.stat().st_size, 1000)
+        self.assertGreater(anterior.stat().st_size, 1_000_000)
+        self.assertEqual(sorted(m.eventos_hook()), sorted([RAIZ, HIJO]))  # el de antes de rotar y el de después
+
+    def test_si_la_rotacion_falla_el_evento_se_escribe_igual(self):
+        self.archivo.parent.mkdir(parents=True)
+        relleno = json.dumps({"ts": 1.0, "sid": HIJO2, "evento": "Stop", "tipo": None}) + "\n"
+        self.archivo.write_text(relleno * (1_100_000 // len(relleno)))
+        (self.archivo.with_name("eventos.jsonl.1") / "ocupado").mkdir(parents=True)  # el replace no puede pisar una carpeta con cosas
+        r = self.hook(json.dumps({"session_id": RAIZ, "hook_event_name": "Stop"}))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.lineas()[-1]["sid"], RAIZ)
+
+    def test_hooks_concurrentes_en_el_tope_no_pierden_ningun_evento(self):
+        self.archivo.parent.mkdir(parents=True)
+        relleno = json.dumps({"ts": 1.0, "sid": HIJO2, "evento": "Stop", "tipo": None}) + "\n"
+        for ronda in range(3):
+            self.archivo.write_text(relleno * (1_100_000 // len(relleno)))  # justo pasado el tope: el primero rota y los demás compiten
+            self.archivo.with_name("eventos.jsonl.1").unlink(missing_ok=True)
+            sids = [f"{ronda:02d}{n:02d}0000-0000-4000-8000-000000000000" for n in range(40)]
+            procesos = [subprocess.Popen([sys.executable, "-I", SCRIPT, "hook"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         env={"HOME": str(self.home), "PATH": os.environ["PATH"]}) for _ in sids]
+            time.sleep(1)  # todos arrancados y esperando su stdin: así salen a la vez
+            for proceso, sid in zip(procesos, sids):
+                proceso.stdin.write(json.dumps({"session_id": sid, "hook_event_name": "Stop"}).encode())
+                proceso.stdin.close()
+            for proceso in procesos:
+                proceso.wait(timeout=30)
+                proceso.stdout.close()
+            guardados = {json.loads(ln)["sid"] for f in (self.archivo, self.archivo.with_name("eventos.jsonl.1"))
+                         if f.exists() for ln in f.read_text().splitlines()}
+            self.assertEqual(set(sids) - guardados, set(), f"ronda {ronda}")
+
+    def test_un_hook_que_vio_el_archivo_grande_no_rota_el_nuevo_que_otro_ya_dejo(self):
+        """Dos hooks ven el archivo grande; el primero rota. El segundo, que esperaba, no debe volver a rotar: pisaría el .1
+        (con los eventos que llegaron entre medio) por un archivo chico."""
+        self.archivo.parent.mkdir(parents=True)
+        relleno = json.dumps({"ts": 1.0, "sid": HIJO2, "evento": "Stop", "tipo": None}) + "\n"
+        self.archivo.write_text(relleno * (1_100_000 // len(relleno)))
+        with (self.archivo.parent / "eventos.lock").open("a") as candado:
+            fcntl.flock(candado, fcntl.LOCK_EX)  # el hook que está rotando
+            segundo = subprocess.Popen([sys.executable, "-I", SCRIPT, "hook"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+            segundo.stdin.write(json.dumps({"session_id": HIJO, "hook_event_name": "Stop"}).encode())
+            segundo.stdin.close()
+            time.sleep(1)
+            self.assertIsNone(segundo.poll())  # espera su turno
+            self.archivo.rename(self.archivo.with_name("eventos.jsonl.1"))  # el primero terminó de rotar
+            self.archivo.write_text(self.evento(RAIZ))
+        segundo.wait(timeout=30)
+        segundo.stdout.close()
+        self.assertGreater(self.archivo.with_name("eventos.jsonl.1").stat().st_size, 1_000_000)  # el .1 grande sigue ahí
+        self.assertEqual([e["sid"] for e in self.lineas()], [RAIZ, HIJO])
+
+    def test_bajo_el_tope_eventos_no_rota(self):
+        self.archivo.parent.mkdir(parents=True)
+        self.archivo.write_text(self.evento(RAIZ) * 3)
+        self.hook(json.dumps({"session_id": HIJO, "hook_event_name": "Stop"}))
+        self.assertFalse(self.archivo.with_name("eventos.jsonl.1").exists())
+        self.assertEqual(len(self.lineas()), 4)
+
+    def test_el_hook_deja_la_carpeta_de_estado_en_0700_y_eventos_en_0600_tambien_si_existian_abiertos(self):
+        self.archivo.parent.mkdir(parents=True)
+        self.archivo.parent.chmod(0o755)
+        self.archivo.write_text("")
+        self.archivo.chmod(0o644)
+        self.hook(json.dumps({"session_id": RAIZ, "hook_event_name": "Stop"}))
+        self.assertEqual((stat.S_IMODE(self.archivo.parent.stat().st_mode), stat.S_IMODE(self.archivo.stat().st_mode)), (0o700, 0o600))
 
 
 class TeNecesitaPorEvento(Base):
@@ -7771,6 +8232,24 @@ HOME="{self.homes}/$host" ARBOL_PROJECTS="{self.homes}/$host/.claude/projects" A
         self.assertEqual(self.acciones(), [f"jaiv detener {R1}"])
         self.assertIn("detenido", p.aviso)
 
+    def test_x_remoto_con_la_pregunta_abierta_no_detiene_si_antes_del_si_se_apagaron_las_acciones(self):
+        self.worker_en(R1, estado="corriendo")
+        proceso = self.claude_corriendo(R1)
+        p = self.panel()
+        p.pantalla(170, 50)
+        i = next(n for n, it in enumerate(p.orden) if it["sid"] == R1)
+        for tecla in ["\x1b[C"] * i or ["\x1b[C", "\x1b[D"]:
+            m.entrada(p, tecla)
+        p.pantalla(170, 50)
+        m.entrada(p, "x")
+        self.assertTrue(p.prompt)  # la pregunta está abierta
+        m.CONFIG.write_text(m.CONFIG.read_text() + "[acciones]\nactivas = false\n")
+        p.recargar_setup()  # lo que el panel hace cada minuto
+        m.entrada(p, "si")
+        m.entrada(p, "\r")
+        self.assertEqual((self.acciones(), proceso.poll(), p.detenciones), ([], None, {}))
+        self.assertIn("solo lectura", p.aviso.lower())
+
     def test_x_remoto_no_acepta_y_y_el_aviso_nombra_la_accion_en_el_idioma_de_la_pantalla(self):
         self.worker_en(R1, estado="corriendo")
         proceso = self.claude_corriendo(R1)
@@ -7837,6 +8316,40 @@ HOME="{self.homes}/$host" ARBOL_PROJECTS="{self.homes}/$host/.claude/projects" A
         r = self.cli("detener", R1)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(uno.wait(timeout=10), -m.signal.SIGTERM)
+
+    def test_con_las_acciones_apagadas_responder_y_detener_salen_con_1_sin_lanzar_ni_senalar_nada(self):
+        self.worker_en(R1)
+        self.worker_en(R2)
+        corriendo = self.claude_corriendo(R1)
+        config = self.homes / self.HOST / ".config/jaiv/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[acciones]\nactivas = false\n")
+        detener, responder = self.cli("detener", R1), self.cli("responder", R2, "hola")
+        time.sleep(0.3)
+        self.assertEqual((detener.returncode, responder.returncode), (1, 1))
+        self.assertIn("solo lectura", detener.stdout.lower())
+        self.assertIn("solo lectura", responder.stdout.lower())
+        self.assertEqual((corriendo.poll(), (self.tmp / "delegate.args").exists()), (None, False))
+        config.write_text("[acciones]\nactivas = true\n")  # con las acciones encendidas los mismos comandos sí actúan
+        self.assertEqual((self.cli("detener", R1).returncode, self.cli("responder", R2, "hola").returncode), (0, 0))
+        self.assertEqual(corriendo.wait(timeout=10), -m.signal.SIGTERM)
+
+    def test_con_la_config_rota_responder_y_detener_tambien_salen_con_1_sin_actuar(self):
+        self.worker_en(R1)
+        self.worker_en(R2)
+        corriendo = self.claude_corriendo(R1)
+        config = self.homes / self.HOST / ".config/jaiv/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[acciones]\nactivas = false\n[uso\n")
+        detener, responder = self.cli("detener", R1), self.cli("responder", R2, "hola")
+        time.sleep(0.3)
+        self.assertEqual((detener.returncode, responder.returncode), (1, 1))
+        self.assertEqual((corriendo.poll(), (self.tmp / "delegate.args").exists()), (None, False))
+        config.write_text("[acciones]\nactivas = true\n[uso\n")  # roto pero declarando activas = true
+        self.assertEqual(self.cli("detener", R1).returncode, 1)  # tampoco: con el TOML roto no se puede leer
+        config.write_text("[acciones]\nactivas = true\n[uso]\ncada_s = \"mucho\"\n")
+        self.assertEqual(self.cli("detener", R1).returncode, 0)
+        self.assertEqual(corriendo.wait(timeout=10), -m.signal.SIGTERM)
 
     def test_detener_remoto_no_toca_un_claude_que_no_es_worker_registrado(self):
         self.sesion_en(R2, [user("x"), texto("listo")])
@@ -9212,7 +9725,7 @@ class Idioma(Maquina):
 class PanelEnPty(Maquina):
     """El panel de verdad, en un pseudo-terminal y con un HOME de mentira: arranca, abre la vista rápida y sale limpio."""
 
-    def correr(self, teclas=(), segundos=1.6, **entorno):
+    def correr(self, teclas=(), segundos=1.6, args=(), **entorno):
         import fcntl, pty, select, struct, termios
         (self.home / ".config/jaiv").mkdir(parents=True, exist_ok=True)
         (self.home / ".config/jaiv/config.toml").write_text("")  # con config no hay primer arranque (que pregunta)
@@ -9222,7 +9735,7 @@ class PanelEnPty(Maquina):
         pid, fd = pty.fork()
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
-            os.execve(sys.executable, [sys.executable, "-I", SCRIPT, "--sin-uso"], env)
+            os.execve(sys.executable, [sys.executable, "-I", SCRIPT, "--sin-uso", *args], env)
         salida = bytearray()
 
         def leer(duracion):
@@ -9269,6 +9782,18 @@ class PanelEnPty(Maquina):
         self.assertEqual(codigo, 0)
         self.assertIn("\x1b[?25h", todo)  # devolvió el cursor
         self.assertIn(m.MOUSE_OFF, todo)  # y apagó el mouse
+
+    def test_solo_lectura_por_bandera_no_ofrece_ni_ejecuta_r_x_ni_b(self):
+        self.poblar()
+        (self.runs / "padres.tsv").write_text(f"{hace(100)}\t{HIJO}\t{RAIZ}\timplementar\t/r\n")  # la primera tarjeta es un worker
+        _, con_acciones, _ = self.correr([" "])
+        self.assertIn("r escribir", con_acciones)
+        _, solo_lectura, codigo = self.correr([" ", "r", "x", "x", "b"], args=["--solo-lectura"])
+        self.assertIn("Vista rápida", solo_lectura)
+        self.assertNotIn("r escribir", solo_lectura)
+        self.assertNotIn("Mensaje (Enter envía", solo_lectura)  # la pregunta de r no se abrió
+        self.assertIn("solo lectura", solo_lectura.lower())
+        self.assertEqual(codigo, 0)
 
     def test_con_sesiones_quietas_no_repinta_en_cada_tick(self):
         self.poblar()
@@ -9346,6 +9871,23 @@ class Distribucion(unittest.TestCase):
         ayuda = self.cli("--version", "-h").stdout
         self.assertIn("panel en vivo", ayuda)  # sin LANG la ayuda sale en español
         self.assertNotIn(f"jaiv {m.__version__}", ayuda)
+
+    def test_el_readme_y_la_man_page_dicen_que_con_la_config_mala_las_acciones_fallan_cerradas(self):
+        readme, man = (REPO / "README.md").read_text(), self.MAN.read_text().replace("\\-", "-")
+        self.assertIn("fails closed", readme)
+        self.assertIn("fails closed", man)
+        self.assertIn("activas = true", man.split("fails closed")[1])  # y cómo se mantienen encendidas
+
+    def test_el_modo_solo_lectura_esta_en_la_ayuda_el_readme_y_la_man_page(self):
+        for idioma in ("es", "en"):
+            ayuda = m.TEXTOS[idioma]["ayuda"]
+            for pieza in ("--solo-lectura", "[acciones]"):
+                self.assertIn(pieza, ayuda, idioma)
+        readme, man = (REPO / "README.md").read_text(), self.MAN.read_text().replace("\\-", "-")
+        self.assertRegex(readme, r"\[acciones\]\nactivas = true")  # en la plantilla de config
+        self.assertIn("jaiv --solo-lectura", readme)
+        self.assertIn("[acciones]", man)
+        self.assertIn("--solo-lectura", self.definiciones("OPTIONS"))
 
     def test_las_completions_mencionan_cada_subcomando_y_cada_bandera(self):
         for archivo in ("jaiv.zsh", "jaiv.bash"):

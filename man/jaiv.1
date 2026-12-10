@@ -98,6 +98,17 @@ Do not launch
 .IR /usage :
 show only the saved reading, if it is recent.
 .TP
+.B \-\-solo\-lectura
+Read-only mode: the keys
+.BR r ,
+.B x
+and
+.BR b ,
+and the numbered options of the quick view, do nothing.
+Same as
+.B [acciones]
+.BR "activas = false" .
+.TP
 .B \-\-json
 Print the state of this machine as JSON and exit.
 Another jaiv reads it over ssh.
@@ -268,6 +279,27 @@ is
 or
 .BR contraste .
 .TP
+.B [acciones]
+.B activas
+= false turns the keys
+.BR r ,
+.B x
+and
+.BR b ,
+and the numbered options of the quick view, off, and makes
+.B jaiv responder
+and
+.B jaiv detener
+exit with status 1 without doing anything (also when they arrive over ssh).
+This fails closed: if the file exists but cannot be parsed,
+or does not validate (a wrong value anywhere in it), the actions stay off and
+.B jaiv doctor
+says why.
+Only
+.B activas = true
+(a boolean) in a file that parses but has an error elsewhere keeps them on.
+Without a config file they are on.
+.TP
 .B [costo]
 .B mostrar
 = false hides every amount in dollars (header, cards, detail, accounts view,
@@ -339,13 +371,14 @@ never less than the context already seen.
 The configuration.
 .TP
 .I ~/.local/state/jaiv/
-The state of jaiv, including
+The state of jaiv (directory mode 0700, files 0600), including
 .IR panel.json
 (pins, names, groups and the lanes zoom) and
 .IR eventos.jsonl ,
 where
 .B jaiv hook
-records events.
+records events; at 1 MB it moves to
+.IR eventos.jsonl.1 .
 .TP
 .I <config_dir>/projects/
 The transcripts of each account.

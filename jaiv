@@ -8,6 +8,7 @@
   jaiv --una [-g] [-z] [-a]     una captura sin interacción (-g familias, -z compacto, -a cuentas)
   jaiv --sin-uso                no lanza /usage: muestra solo la lectura guardada si es reciente
                                 (el estado de los PR se pide con gh si está en el PATH; sin gh no se muestra)
+  jaiv --solo-lectura           apaga r, x, b y las opciones numeradas (igual que [acciones] activas = false)
   jaiv --json                   el estado de esta máquina en JSON (lo lee otro jAIv por ssh); no lanza /usage
   jaiv responder <id> <texto>   lo que hace la tecla r sobre un worker, sin preguntar (para otro jAIv por ssh)
   jaiv detener <id>             lo que hace la tecla x sobre un worker, sin preguntar (para otro jAIv por ssh)
@@ -24,12 +25,12 @@ su estado en ~/.local/state/jaiv (y ahí `jaiv hook` anota eventos.jsonl) y, si 
 [[maquina]] corre `ssh <host> jaiv --json` en segundo plano; r y x sobre sus workers corren `jaiv responder|detener` por ssh.
 
 Cuentas: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando, proveedor;
-[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria], [costo]); sin él, ~/.claude y las ~/.claude* con sesión
+[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria], [acciones], [costo]); sin él, ~/.claude y las ~/.claude* con sesión
 iniciada. La de una sesión sale de su session-owner, de <config>/sessions/<pid>.json, de CLAUDE_CONFIG_DIR del proceso
 vivo, de padres.tsv o de una carpeta projects propia ("nombre?"); sin nada de eso, "?".
 Idioma: `idioma` de la config manda; si no, LC_ALL, LC_MESSAGES o LANG (es* → español, otro valor → inglés); sin ninguno, español.
 """
-import codecs, json, os, re, shlex, subprocess, sys, tempfile, time
+import codecs, fcntl, json, os, re, shlex, subprocess, sys, tempfile, time
 from datetime import datetime
 from pathlib import Path
 
@@ -61,6 +62,7 @@ SUB_TERMINADOS = 3       # subagentes terminados que se muestran por sesión
 TTY = sys.stdout.isatty()
 NO_COLOR = bool(os.environ.get("NO_COLOR"))  # no-color.org: con la variable puesta no sale ningún código de color
 COSTO_MOSTRAR = True  # [costo] mostrar: con false no sale ningún importe en dinero (los tokens siguen)
+SOLO_LECTURA = False  # --solo-lectura (o [acciones] activas = false): r, x, b, las opciones numeradas y responder/detener se niegan
 TEMA = {}  # código SGR → el que lo reemplaza en el tema elegido ([panel] tema); vacío = la paleta de siempre
 def c(code, s): return f"\033[{TEMA.get(code, code)}m{s}\033[0m" if TTY and not NO_COLOR else s
 
@@ -111,6 +113,8 @@ TEXTOS = {
         "cfg.resumen_activo": '[resumen] activo debe ser true o false',
         "cfg.tema_texto": '[panel] tema debe ser texto',
         "cfg.costo_mostrar": '[costo] mostrar debe ser true o false',
+        "cfg.acciones_activas": '[acciones] activas debe ser true o false',
+        "cfg.acciones_apagadas": 'Las acciones (r, x, b) quedan apagadas mientras la config tenga errores.',
         "cfg.resumen_sin_cuenta": '[resumen] la cuenta «{x}» no existe; no hay resúmenes',
         "cfg.resumen_sin_comando": '[resumen] la cuenta «{x}» no tiene comando (falta en el PATH); no hay resúmenes',
         "cfg.tema_inexistente": '[panel] tema «{x}» no existe (oscuro, claro o contraste); uso el de siempre',
@@ -140,6 +144,10 @@ TEXTOS = {
         "doc.maquinas": 'máquinas',
         "doc.maquina_sesion": '✓ {n} sesión',
         "doc.maquina_sesiones": '✓ {n} sesiones',
+        "doc.acciones": 'acciones (r, x, b)',
+        "doc.acciones_si": '✓ activas',
+        "doc.acciones_no": 'solo lectura ([acciones] activas = false)',
+        "doc.acciones_config": 'solo lectura (la config tiene errores)',
         "doc.resumen": 'resumen',
         "doc.resumen_apagado": 'apagado (sin [resumen] cuenta)',
         "doc.resumen_ok": '✓ cuenta {x} (haiku, sin herramientas)',
@@ -383,6 +391,7 @@ TEXTOS = {
         "det.sin_texto": '(sin texto)',
         "det.pista_worker": 'r responder',
         "det.pista_ventana": 'contéstala en su ventana',
+        "det.pista_lectura": 'solo lectura: contéstala fuera de jAIv',
         "det.espera": 'Espera tu respuesta',
         "det.pie": 'Tab/v/1-{n} pestaña · ←→ pestaña · ↑↓ desplazar · Enter/Esc/doble click volver',
         "det.pie_worker": ' · r responder · x detener',
@@ -524,6 +533,7 @@ TEXTOS = {
         "a.detenido": 'Worker {sid} detenido (SIGTERM a {pid}).',
         "a.pulsa_x": 'Pulsa x otra vez (en {s} s) para detener a «{x}».',
         "a.solo_detener": 'Detener solo funciona con workers de delegate que estén corriendo.',
+        "a.solo_lectura": 'Modo solo lectura: r, x y b están apagados ([acciones] activas = false, --solo-lectura o una config con errores).',
         "a.sin_portapapeles": 'Sin portapapeles, copia a mano: {x}',
         "a.copiado": 'Copiado: {x}',
         "a.retomar": 'Retomar solo funciona con sesiones de esta máquina que no sean subagentes.',
@@ -541,6 +551,7 @@ TEXTOS = {
         "a.detener_remoto": "¿Detener a {quien} en {maquina}? Escribe 'si' para confirmar:",
         "a.hay_pids": 'Hay {n} procesos con la sesión {sid} (pids {pids}): no detengo ninguno.',
         "a.ya_no_pid": 'El worker {sid} ya no corre con el pid {pid}: no se detuvo nada.',
+        "a.sin_inicio": 'ps no da la hora de inicio del pid {pid}: sin ella no puedo confirmar que siga siendo el mismo proceso, no lo detengo.',
         "a.detener_pid": "¿Detener a {quien}, pid {pid}? Escribe 'si' para confirmar:",
         "a.reply_lanzado": 'Respuesta lanzada a {sid}; si falla lo verás aquí. Salida en {log}',
         "a.no_lanzar": 'No se pudo lanzar {x}: {error}',
@@ -551,6 +562,7 @@ TEXTOS = {
         "a.reply_fallo": 'El reply a {sid} falló (código {rc}): mira {log}',
         "a.ssh_salio": 'ssh salió con código {rc}: mira {log}',
         "c.no_worker": '{sid} no es un worker de delegate de esta máquina.',
+        "c.solo_lectura": 'Modo solo lectura ([acciones] activas = false o una config con errores): responder y detener están apagados en esta máquina.',
         "c.trabajando": '{sid} sigue trabajando: espera a que termine o detenlo. No se envió nada.',
         "c.lanzada": 'Respuesta lanzada a {sid}. Salida en {log}',
         "c.no_corre": 'El worker {sid} no está corriendo: no se detuvo nada.',
@@ -627,7 +639,7 @@ TEXTOS = {
         "accion.reply": 'reply',
     },
     "en": {
-        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n  jaiv --version                prints the version\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando, proveedor;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria], [costo]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
+        "ayuda": 'jAIv (read "hive") — watch all your Claude Code agents live, across all your accounts.\n\n  jaiv [-m min]                 live panel: one card per agent (desktop, terminal, headless\n                                and subagents) active in the last min minutes (default 30) or with\n                                a live process; plan usage per account; flags what needs attention\n  jaiv --una [-g] [-z] [-a]     one snapshot, no interaction (-g families, -z compact, -a accounts)\n  jaiv --sin-uso                does not launch /usage: shows only the saved reading if it is recent\n                                (PR status is asked of gh if it is on the PATH; without gh it is not shown)\n  jaiv --solo-lectura           turns r, x, b and the numbered options off (same as [acciones] activas = false)\n  jaiv --json                   this machine\'s state as JSON (another jAIv reads it over ssh); does not launch /usage\n  jaiv responder <id> <text>    what the r key does on a worker, without asking (for another jAIv over ssh)\n  jaiv detener <id>             what the x key does on a worker, without asking (for another jAIv over ssh)\n  jaiv arbol [-w] [hours]       tree orchestrator → workers → subagents (-w live)\n  jaiv doctor                   what it detects on this machine; offers to save ~/.config/jaiv/config.toml\n  jaiv hook                     for a Claude Code hook (Notification, Stop): records the event from stdin\n  jaiv --version                prints the version\n\nIt only reads Claude\'s data: each account\'s transcripts (with their subagents), /usage (without\nsaving a session), the live claude processes (ps: tree, arguments, CLAUDE_CODE_SESSION_ID), `claude agents --json`\nif it exists, the settings*.json files (only to see whether they declare hooks) and, if they exist, runs/padres.tsv\n(date, parent, child, role, folder and, optionally, the worker\'s config folder) with each worker\'s final state. It\nwrites only its own state in ~/.local/state/jaiv (where `jaiv hook` records eventos.jsonl) and, if you say yes, the config.\nWith [[maquina]] it runs `ssh <host> jaiv --json` in the background; r and x on its workers run `jaiv responder|detener` over ssh.\n\nAccounts: ~/.config/jaiv/config.toml (idioma = "es"|"en"; [[cuenta]] config_dir, nombre, alias, color, comando, proveedor;\n[[maquina]] nombre, ssh, cada_s; [uso], [delegador], [avisos], [memoria], [acciones], [costo]); without it, ~/.claude and the ~/.claude* that\nare signed in. A session\'s account comes from its session-owner, from <config>/sessions/<pid>.json, from the live process\'s\nCLAUDE_CONFIG_DIR, from padres.tsv or from its own projects folder ("name?"); without any of those, "?".\nLanguage: idioma in the config wins; otherwise LC_ALL, LC_MESSAGES or LANG (es* → Spanish, anything else → English);\nwith none of them, Spanish.',
         "uso.responder": 'usage: jaiv responder <id> <text>',
         "uso.detener": 'usage: jaiv detener <id>',
         "cfg.no_leida": 'Could not read the config {f}: {error}. Using autodetection.',
@@ -649,6 +661,8 @@ TEXTOS = {
         "cfg.resumen_activo": '[resumen] activo must be true or false',
         "cfg.tema_texto": '[panel] tema must be a string',
         "cfg.costo_mostrar": '[costo] mostrar must be true or false',
+        "cfg.acciones_activas": '[acciones] activas must be true or false',
+        "cfg.acciones_apagadas": 'Actions (r, x, b) stay off while the config has errors.',
         "cfg.resumen_sin_cuenta": '[resumen] the account «{x}» does not exist; no summaries',
         "cfg.resumen_sin_comando": '[resumen] the account «{x}» has no command (missing from the PATH); no summaries',
         "cfg.tema_inexistente": '[panel] tema «{x}» does not exist (oscuro, claro or contraste); using the default',
@@ -678,6 +692,10 @@ TEXTOS = {
         "doc.maquinas": 'machines',
         "doc.maquina_sesion": '✓ {n} session',
         "doc.maquina_sesiones": '✓ {n} sessions',
+        "doc.acciones": 'actions (r, x, b)',
+        "doc.acciones_si": '✓ enabled',
+        "doc.acciones_no": 'read-only ([acciones] activas = false)',
+        "doc.acciones_config": 'read-only (the config has errors)',
         "doc.resumen": 'summary',
         "doc.resumen_apagado": 'off (no [resumen] cuenta)',
         "doc.resumen_ok": '✓ account {x} (haiku, no tools)',
@@ -921,6 +939,7 @@ TEXTOS = {
         "det.sin_texto": '(no text)',
         "det.pista_worker": 'r reply',
         "det.pista_ventana": 'answer it in its window',
+        "det.pista_lectura": 'read-only: answer it outside jAIv',
         "det.espera": 'Waiting for your answer',
         "det.pie": 'Tab/v/1-{n} tab · ←→ tab · ↑↓ scroll · Enter/Esc/double click back',
         "det.pie_worker": ' · r reply · x stop',
@@ -1062,6 +1081,7 @@ TEXTOS = {
         "a.detenido": 'Worker {sid} stopped (SIGTERM to {pid}).',
         "a.pulsa_x": 'Press x again (within {s} s) to stop «{x}».',
         "a.solo_detener": 'Stop only works on running delegate workers.',
+        "a.solo_lectura": 'Read-only mode: r, x and b are turned off ([acciones] activas = false, --solo-lectura or a config with errors).',
         "a.sin_portapapeles": 'No clipboard, copy by hand: {x}',
         "a.copiado": 'Copied: {x}',
         "a.retomar": 'Resume only works on sessions of this machine that are not subagents.',
@@ -1079,6 +1099,7 @@ TEXTOS = {
         "a.detener_remoto": "Stop {quien} on {maquina}? Type 'yes' to confirm:",
         "a.hay_pids": 'There are {n} processes with session {sid} (pids {pids}): I am not stopping any.',
         "a.ya_no_pid": 'Worker {sid} no longer runs with pid {pid}: nothing was stopped.',
+        "a.sin_inicio": 'ps gives no start time for pid {pid}: without it I cannot confirm it is still the same process, so I am not stopping it.',
         "a.detener_pid": "Stop {quien}, pid {pid}? Type 'yes' to confirm:",
         "a.reply_lanzado": 'Reply launched to {sid}; if it fails you will see it here. Output in {log}',
         "a.no_lanzar": 'Could not launch {x}: {error}',
@@ -1089,6 +1110,7 @@ TEXTOS = {
         "a.reply_fallo": 'The reply to {sid} failed (code {rc}): see {log}',
         "a.ssh_salio": 'ssh exited with code {rc}: see {log}',
         "c.no_worker": '{sid} is not a delegate worker of this machine.',
+        "c.solo_lectura": 'Read-only mode ([acciones] activas = false or a config with errors): reply and stop are turned off on this machine.',
         "c.trabajando": '{sid} is still working: wait for it to finish or stop it. Nothing was sent.',
         "c.lanzada": 'Reply launched to {sid}. Output in {log}',
         "c.no_corre": 'Worker {sid} is not running: nothing was stopped.',
@@ -1178,6 +1200,24 @@ def oauth_de(carpeta):
     return o if isinstance(o, dict) else {}
 
 
+def asegurar_estado():
+    """ESTADO con permisos 0700 (ahí van logs de ssh, eventos, resúmenes): se crea así y, si ya existía abierto, se corrige."""
+    ESTADO.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ESTADO, 0o700)
+
+
+def abrir_estado(ruta, modo="w"):
+    """open() de un archivo de ESTADO con permisos 0600, también si ya existía con otros ("w" trunca, "a" agrega)."""
+    f = os.fdopen(os.open(ruta, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if modo == "a" else os.O_TRUNC), 0o600), modo)
+    os.fchmod(f.fileno(), 0o600)
+    return f
+
+
+def escribir_estado(ruta, texto_):
+    with abrir_estado(ruta) as f:
+        f.write(texto_)
+
+
 def cuentas(lista):
     """accountUuid → nombre. Recuerda en qué carpeta se vio cada uuid: tras un /login las sesiones viejas siguen."""
     try:
@@ -1192,8 +1232,8 @@ def cuentas(lista):
             ahora[uuid_] = str(x["dir"])
     if any(historia.get(u) != d for u, d in ahora.items()):
         try:
-            ESTADO.mkdir(parents=True, exist_ok=True)
-            (ESTADO / "cuentas.json").write_text(json.dumps(historia | ahora))
+            asegurar_estado()
+            escribir_estado(ESTADO / "cuentas.json", json.dumps(historia | ahora))
         except OSError:
             pass
     nombres = {str(x["dir"]): x["nombre"] for x in lista}
@@ -1206,6 +1246,25 @@ def procesos_con_entorno():
         return subprocess.run(["ps", "-axEww", "-o", "args="], capture_output=True, text=True, errors="replace").stdout
     except OSError:
         return ""
+
+
+def entorno_de_claudes(texto_ps, procesos, lista):
+    """[(argumentos, ¿se ve su entorno?, nombre de su cuenta o None)] de los claude de `procesos` según `ps -E`. Del entorno
+    de cada proceso solo queda el nombre de la cuenta que dice su CLAUDE_CONFIG_DIR (sin la variable, la de ~/.claude): ni el
+    valor crudo ni el resto (secretos incluidos) se guardan en ninguna parte, tampoco si el corte entre variables falla."""
+    claudes = {ln.strip() for ln in procesos.splitlines() if CLAUDE_ARGS.match(ln.strip())}
+    por_carpeta = {x["dir"].resolve(): x["nombre"] for x in reversed(lista)}  # con una carpeta compartida gana la primera cuenta
+    por_defecto = next((x["nombre"] for x in lista if x["dir"] == HOME / ".claude"), None)
+    vistos = []
+    for ln in texto_ps.splitlines():
+        args = ln.strip()
+        for a in claudes:
+            if args.startswith(a + " "):
+                entorno = args[len(a):]
+                valores = re.findall(r"(?:^| )CLAUDE_CONFIG_DIR=(.*?)(?= \S*=|$)", entorno)  # la siguiente variable puede no ser un identificador
+                valor = valores[-1] if valores else ""
+                vistos.append((a, " HOME=" in entorno, por_carpeta.get(Path(valor).resolve()) if valor else por_defecto))
+    return vistos
 
 
 def ruta_config():
@@ -1262,14 +1321,17 @@ def leer_config():
         return {}, ""
     try:
         d = tomllib.loads(texto_) if tomllib else json.loads(texto_)
-    except ValueError as error:
-        return {}, t("cfg.no_leida", f=f, error=error)
+    except ValueError as error:  # ilegible: no se sabe qué decía, así que las acciones quedan apagadas
+        return {"acciones": {"activas": False}}, t("cfg.no_leida", f=f, error=error) + " " + t("cfg.acciones_apagadas")
     try:
         validar_config(d)
     except (ValueError, AttributeError, TypeError) as error:
-        # el resto se descarta, pero «no mostrar el costo» no puede volver a mostrarlo por un error en otra parte
-        apagado = isinstance(d, dict) and isinstance(d.get("costo"), dict) and d["costo"].get("mostrar") is False
-        return ({"costo": {"mostrar": False}} if apagado else {}), t("cfg.no_leida", f=f, error=error)
+        # el resto se descarta; «no mostrar el costo» no puede deshacerse por un error en otra parte y las acciones fallan
+        # cerradas: solo siguen encendidas si el propio archivo dice [acciones] activas = true
+        costo_apagado = isinstance(d, dict) and isinstance(d.get("costo"), dict) and d["costo"].get("mostrar") is False
+        activas = isinstance(d, dict) and isinstance(d.get("acciones"), dict) and d["acciones"].get("activas") is True
+        return ({"costo": {"mostrar": False}} if costo_apagado else {}) | {"acciones": {"activas": activas}}, \
+            t("cfg.no_leida", f=f, error=error) + ("" if activas else " " + t("cfg.acciones_apagadas"))
     return d, ""
 
 
@@ -1322,7 +1384,7 @@ def validar_config(d):
     cada, registro, responder, cola = seccion("uso").get("cada_s"), seccion("delegador").get("registro"), \
         seccion("delegador").get("responder"), seccion("memoria").get("cola")
     cuenta_r, activo_r, tema = seccion("resumen").get("cuenta"), seccion("resumen").get("activo"), seccion("panel").get("tema")
-    mostrar_costo = seccion("costo").get("mostrar")
+    mostrar_costo, acciones_activas = seccion("costo").get("mostrar"), seccion("acciones").get("activas")
     for ok, que in ((cada is None or isinstance(cada, (int, float)) and not isinstance(cada, bool), t("cfg.uso_cada")),
                     (registro is None or texto_(registro), t("cfg.registro")),
                     (responder is None or lista_(responder), t("cfg.responder")),
@@ -1330,7 +1392,9 @@ def validar_config(d):
                     (cuenta_r is None or texto_(cuenta_r), t("cfg.resumen_cuenta")),
                     (activo_r is None or isinstance(activo_r, bool), t("cfg.resumen_activo")),
                     (tema is None or texto_(tema), t("cfg.tema_texto")),
-                    (mostrar_costo is None or isinstance(mostrar_costo, bool), t("cfg.costo_mostrar"))):
+                    (mostrar_costo is None or isinstance(mostrar_costo, bool), t("cfg.costo_mostrar")),
+                    (isinstance(d.get("acciones", {}), dict) and (acciones_activas is None or isinstance(acciones_activas, bool)),
+                     t("cfg.acciones_activas"))):
         if not ok:
             raise ValueError(que)
 
@@ -1440,6 +1504,7 @@ def setup():
     return {"ts": time.time(), "cuentas": lista, "maquinas": maquinas, "error": error, "avisos": avisos_config,
             "resumen": {"cuenta": resumen.get("cuenta"), "activo": resumen.get("activo", True)},
             "delegador": bool(RUNS or registros_), "responder": deleg.get("responder") or RESPONDER,
+            "acciones": bool(seccion("acciones").get("activas", True)) and not SOLO_LECTURA,
             "uso_activo": uso.get("activo", True), "uso_cada": uso.get("cada_s") or USO_CADA_S,
             "avisos_activo": avisos.get("activo", True), "sonido": avisos.get("sonido", True),
             "mem_activo": memoria.get("activo", True), "mem_cola": cola,
@@ -1587,17 +1652,10 @@ class Identidad:
         if not solos:
             return None
         if self._env is None:
-            self._env = procesos_con_entorno().splitlines()
-        for ln in self._env:
-            args = ln.strip()
-            entorno = next((args[len(a):] for a in solos if args.startswith(a + " ")), None)
-            if entorno is None or " HOME=" not in entorno:  # sin entorno visible no se sabe
-                continue
-            valores = re.findall(r"(?:^| )CLAUDE_CONFIG_DIR=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|$)", entorno)
-            carpeta = Path(valores[-1]).resolve() if valores and valores[-1] else None
-            for x in self.lista:
-                if x["dir"].resolve() == carpeta or (carpeta is None and x["dir"] == HOME / ".claude"):
-                    return x["nombre"]
+            self._env = entorno_de_claudes(procesos_con_entorno(), self.procesos, self.lista)
+        for a, con_entorno, cuenta in self._env:
+            if a in solos and con_entorno and cuenta:  # sin entorno visible no se sabe
+                return cuenta
         return None
 
     def _de_la_carpeta(self, ruta):
@@ -2230,9 +2288,9 @@ def anota_ventana(modelo, pre):
     datos = {**datos, modelo: pre}
     _ventanas[ESTADO / "ventanas.json"] = (time.time(), datos)
     try:
-        ESTADO.mkdir(parents=True, exist_ok=True)
+        asegurar_estado()
         nuevo = ESTADO / f"ventanas.json.{os.getpid()}"
-        nuevo.write_text(json.dumps(datos))
+        escribir_estado(nuevo, json.dumps(datos))
         os.replace(nuevo, ESTADO / "ventanas.json")
     except OSError:
         pass  # sin dónde escribir se pierde lo aprendido, no el panel
@@ -3157,7 +3215,7 @@ USO_CADA_S = 300
 USO_ESCALON_S = 60  # entre el refresco de una cuenta y el de la siguiente
 USO_MAX_S = 60     # un /usage que tarda más se mata; se reintenta en el ciclo siguiente
 USO_VIEJO_S = 600  # sobre esto, el porcentaje muestra su edad
-ESTADO = HOME / ".local/state/jaiv"  # lo único que jAIv escribe: uso.json (última lectura) y uso.tsv (historia)
+ESTADO = HOME / ".local/state/jaiv"  # lo único que jAIv escribe (carpeta 0700, archivos 0600), fuera de la config: uso.json y uso.tsv, eventos.jsonl, cuentas.json, ventanas.json, resumen.json, panel.json, los pid de replies y los logs de ssh
 USO_HISTORIA_MAX_B = 1_000_000  # uso.tsv pasa a uso.tsv.1 al llegar a este tamaño
 RITMO_S = 6 * 3600    # la proyección usa el ritmo de las últimas 6 h de la ventana del límite
 RITMO_MIN_S = 900     # con lecturas más juntas que esto, un punto de diferencia daría un ritmo absurdo
@@ -3243,16 +3301,16 @@ class Uso:
 
     def _guardar(self, cuenta, leido):
         try:
-            ESTADO.mkdir(parents=True, exist_ok=True)
+            asegurar_estado()
             nuevo = ESTADO / f"uso.json.{os.getpid()}"  # con dos jAIv abiertos, nadie lee un archivo a medias
-            nuevo.write_text(json.dumps(self._migrado() | {self.carpetas[cuenta]: leido}, ensure_ascii=False))
+            escribir_estado(nuevo, json.dumps(self._migrado() | {self.carpetas[cuenta]: leido}, ensure_ascii=False))
             os.replace(nuevo, ESTADO / "uso.json")
             hora = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(leido["ts"]))
             etiqueta = self._etiqueta(cuenta)
             historia = ESTADO / "uso.tsv"
             if historia.exists() and historia.stat().st_size > USO_HISTORIA_MAX_B:
                 os.replace(historia, ESTADO / "uso.tsv.1")
-            with historia.open("a") as fh:
+            with abrir_estado(historia, "a") as fh:
                 fh.write("".join(f"{hora}\t{etiqueta}\t{n}\t{pct}\t{reset}\n" for n, pct, reset in leido["limites"]))
         except OSError:
             pass  # sin dónde escribir se pierde la historia, no el panel
@@ -3553,9 +3611,9 @@ class Resumenes:
         todo.update({sid: x for sid, x in self.datos.items() if x["t"] >= todo.get(sid, {}).get("t", 0)})
         recientes = dict(sorted(todo.items(), key=lambda kv: kv[1]["t"])[-RESUMEN_GUARDA:])
         try:
-            ESTADO.mkdir(parents=True, exist_ok=True)
+            asegurar_estado()
             nuevo = ESTADO / f"resumen.json.{os.getpid()}"
-            nuevo.write_text(json.dumps(recientes, ensure_ascii=False))
+            escribir_estado(nuevo, json.dumps(recientes, ensure_ascii=False))
             os.replace(nuevo, ESTADO / "resumen.json")
         except OSError:
             pass  # sin caché solo se vuelve a preguntar
@@ -3602,7 +3660,7 @@ class Resumenes:
             salida, entrada = tempfile.TemporaryFile(mode="w+"), tempfile.TemporaryFile(mode="w+")
             entrada.write(self.extracto(it))
             entrada.seek(0)
-            ESTADO.mkdir(parents=True, exist_ok=True)
+            asegurar_estado()
             env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
             binario, *resto = self.comando
             # sin herramientas ni MCP ni skills, en la carpeta de estado (no en la del panel), con el extracto por stdin; --tools va
@@ -3735,6 +3793,7 @@ AGENTES_MAX_S = 3    # y un comando que tarda más se corta
 AGENTES_VIGENCIA_S = 6 * AGENTES_CADA_S  # una lectura más vieja que esto ya no dice nada de la sesión
 # ESTADO/eventos.jsonl lo escribe `jaiv hook`: una línea {ts, sid, evento, tipo} por aviso
 EVENTOS_LEE_B = 65536  # el panel solo lee el final del archivo
+EVENTOS_MAX_B = 1_000_000  # eventos.jsonl pasa a eventos.jsonl.1 al llegar a este tamaño
 EVENTO_MAX_S = 3600    # un aviso más viejo que esto ya no marca nada
 HOOK_EVENTOS = ("Notification", "Stop")
 # notification_type de Claude Code (2.1.337) que piden algo tuyo; idle_prompt y agent_completed no
@@ -3784,7 +3843,7 @@ class Agentes:
 def ssh_args(host, remoto):
     """El ssh de siempre: sin preguntar nada, con límite para conectar y con la conexión reutilizada un minuto."""
     try:
-        ESTADO.mkdir(parents=True, exist_ok=True)  # ahí va el socket de ControlPath
+        asegurar_estado()  # ahí va el socket de ControlPath
     except OSError:
         pass
     return [ejecutable("ssh") or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
@@ -3956,13 +4015,15 @@ class Maquinas:
 def eventos_hook():
     """sessionId → (cuándo, tipo) del último aviso de Notification que pide algo tuyo y que ningún evento posterior
     de esa sesión cierra. Lee solo el final de eventos.jsonl."""
-    try:
-        with (ESTADO / "eventos.jsonl").open("rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - EVENTOS_LEE_B))
-            datos = f.read()
-    except OSError:
-        return {}
+    datos = b""
+    for nombre in ("eventos.jsonl.1", "eventos.jsonl"):  # tras rotar, lo reciente puede estar al final del .1
+        try:
+            with (ESTADO / nombre).open("rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - EVENTOS_LEE_B))
+                datos = (datos + f.read())[-EVENTOS_LEE_B:]
+        except OSError:
+            pass
     ultimo = {}
     for ln in datos.decode(errors="replace").splitlines():
         try:
@@ -4099,11 +4160,11 @@ class Panel:
 
     def guardar_preferencias(self):
         try:
-            ESTADO.mkdir(parents=True, exist_ok=True)
+            asegurar_estado()
             nuevo = ESTADO / f"panel.json.{os.getpid()}"
-            nuevo.write_text(json.dumps({"agrupar_por": self.agrupar_por, "plegados": sorted(self.plegados),
-                                         "fijadas": self.fijadas, "nombres": self.nombres,
-                                         "zoom": self.zoom if self.zoom_guardado is None else self.zoom_guardado}, ensure_ascii=False))
+            escribir_estado(nuevo, json.dumps({"agrupar_por": self.agrupar_por, "plegados": sorted(self.plegados),
+                                               "fijadas": self.fijadas, "nombres": self.nombres,
+                                               "zoom": self.zoom if self.zoom_guardado is None else self.zoom_guardado}, ensure_ascii=False))
             os.replace(nuevo, ESTADO / "panel.json")
         except OSError:
             self.aviso = t("pref.no_guardo")
@@ -5017,7 +5078,7 @@ class Panel:
         """Reparte los botones en las filas que hagan falta para que ninguno quede fuera."""
         filas, fila, x = [], [], 1
         botones = BOTONES_DETALLE if self.detalle else BOTONES
-        if not self.setup["delegador"]:
+        if not self.setup["delegador"] or not self.setup["acciones"]:
             botones = [b for b in botones if b[1] not in ("r", "x")]
         botones = [(t(k), tecla) for k, tecla in botones]
         # si no caben en una fila con aire a los lados, van sin él
@@ -5434,7 +5495,8 @@ class Panel:
                 saltado = max(0, min(self.scroll, len(texto) - ver))
                 total, texto = len(texto), texto[saltado:saltado + ver]
                 texto.append(t("det.lineas", a=saltado + 1, b=saltado + ver, n=total))
-            pista = t("det.pista_worker") if it["worker"] and self.setup["delegador"] else t("det.pista_ventana")
+            pista = t("det.pista_lectura") if it["worker"] and self.setup["delegador"] and not self.setup["acciones"] else \
+                t("det.pista_worker") if it["worker"] and self.setup["delegador"] else t("det.pista_ventana")
             bloque = [c("7;1;33", t("det.espera"))] + [c("1;33", l) for l in texto] + [c("1;36", f"→ {pista}"), ""]
             self.scroll -= saltado
         cab = bloque + [c("1", ajustar(titulo, W).rstrip()),
@@ -5463,7 +5525,7 @@ class Panel:
             cuerpo = self.desplazar(self._texto_tab(it, W, ahora), resto)
         self.scroll += saltado
         return cab + cuerpo + ["", c("90", t("det.pie", n=len(tabs))
-                                 + (t("det.pie_worker") if self.setup["delegador"] else "") + t("det.pie_copiar"))]
+                                 + (t("det.pie_worker") if self.setup["delegador"] and self.setup["acciones"] else "") + t("det.pie_copiar"))]
 
     # ── vistas de grafos: mapa del enjambre, carriles, ciclo y conversación ──
     def _hijos(self):
@@ -5821,7 +5883,7 @@ class Panel:
                                     texto=t("bn.est_hace", nombre=nombre, est=est_ui(it["est"]), edad=edad(s.t_tool or s.mtime), extra=extra)))
             elif it["worker"] and it["est"] in ("pregunta", "bloqueado", "error"):
                 extra = f': "{corto(it["final"], 90)}"' if it["final"] else ""
-                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla=t("bn.responder"),
+                asuntos.append(dict(ts=s.mtime, sid=it["sid"], tecla=t("bn.responder" if self.setup["acciones"] else "bn.ver"),
                                     texto=t("bn.flecha_hace", nombre=nombre, est=est_ui(it["est"]), edad=edad(s.mtime), extra=extra)))
         return sorted(asuntos, key=lambda e: e["ts"])
 
@@ -5990,14 +6052,15 @@ class Panel:
             out += [c("1;32", "PR #{} {}".format(n, s.pr_repo.get(n, "")).rstrip()) + c("90", f" · {pr_ui(self.estado_de_pr(it, n)) or t('rap.sin_estado')}") for n in s.prs[-3:]]
         if self.resumenes.texto(it["sid"]):
             out += [c("36", "≈ " + self.resumenes.texto(it["sid"]))]
-        acciones = ([t("rap.resp_n", n=len(opciones)) if len(opciones) > 1 else t("rap.resp1")] if opciones and it["worker"] else []) \
-            + ([t("rap.escribir"), t("rap.xx")] if it["worker"] else []) + ([t("rap.brief")] if self.brief_de(it) else []) \
+        activas = self.setup["acciones"]
+        acciones = ([t("rap.resp_n", n=len(opciones)) if len(opciones) > 1 else t("rap.resp1")] if activas and opciones and it["worker"] else []) \
+            + ([t("rap.escribir"), t("rap.xx")] if activas and it["worker"] else []) + ([t("rap.brief")] if activas and self.brief_de(it) else []) \
             + [t("rap.resume")] + ([t("rap.pr")] if s.prs else []) + [t("rap.otra"), t("rap.cierra")]
         return out[:max(3, H - 1)] + [c("90", " · ".join(acciones))]
 
     def ayuda_visible(self):
         filas = [(t(k), t(d)) for k, d in AYUDA]
-        if self.setup["delegador"]:
+        if self.setup["delegador"] and self.setup["acciones"]:
             return filas
         return [("c", t("ay.d14b")) if k == "ay.k14" else fila for (k, _), fila in zip(AYUDA, filas)]
 
@@ -6140,7 +6203,8 @@ class Panel:
             return
         log = ESTADO / f"ssh-{que}-{sid}.log"
         try:
-            with log.open("w") as salida:
+            asegurar_estado()
+            with abrir_estado(log) as salida:
                 tabla[sid] = (subprocess.Popen(ssh_args(x["ssh"], remoto), stdin=subprocess.DEVNULL, stdout=salida,
                                                stderr=subprocess.STDOUT, start_new_session=True), log)
         except OSError as error:
@@ -6216,6 +6280,9 @@ def responder_cmd(sid, msg):
     """jaiv responder <id> <texto>: lo que hace la tecla r, sin preguntar (lo corre otro jAIv por ssh). Solo sobre workers
     del registro y parados; lanza el reply desprendido y vuelve. 0 si lo lanzó."""
     conf = setup()
+    if not conf["acciones"]:
+        print(t("c.solo_lectura"))
+        return 1
     worker = worker_de(sid)
     if not worker:
         print(t("c.no_worker", sid=sid[:8]))
@@ -6239,8 +6306,8 @@ def responder_cmd(sid, msg):
         print(t("a.no_lanzar", x=args[0], error=error))
         return 1
     try:
-        ESTADO.mkdir(parents=True, exist_ok=True)
-        pidfile.write_text(str(proc.pid))
+        asegurar_estado()
+        escribir_estado(pidfile, str(proc.pid))
     except OSError:
         pass  # sin dónde anotarlo, solo queda la guarda por procesos claude
     print(t("c.lanzada", sid=sid[:8], log=log))
@@ -6249,7 +6316,9 @@ def responder_cmd(sid, msg):
 
 def detener_cmd(sid):
     """jaiv detener <id>: lo que hace la tecla x, sin preguntar (lo corre otro jAIv por ssh). SIGTERM a su único proceso."""
-    setup()
+    if not setup()["acciones"]:
+        print(t("c.solo_lectura"))
+        return 1
     if not worker_de(sid):
         print(t("c.no_worker", sid=sid[:8]))
         return 1
@@ -6283,6 +6352,15 @@ def snapshot(p):
                 for it in p.items if "maquina" not in it]
     return {"version": SNAPSHOT_VERSION, "ts": time.time(),
             "cuentas": [{"nombre": x["nombre"], "uso": uso.get(x["nombre"])} for x in p.setup["cuentas"]], "sesiones": sesiones}
+
+
+def inicio_de(pid):
+    """La hora de inicio de un proceso según ps (lstart, en el locale C: no cambia con el idioma); "" si no la da."""
+    try:
+        return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                              env={**os.environ, "LC_ALL": "C"}).stdout.strip()
+    except OSError:
+        return ""
 
 
 def pids_worker(sid):
@@ -6349,8 +6427,18 @@ def abrir_rapida(p):
     p.sel_sid, p.rapida = it["sid"], True  # r, x, y y los números actúan sobre la que ves en el panel
 
 
+def solo_lectura(p):
+    """¿Están apagadas las acciones? Lo dice en el aviso: r, x, b y las opciones numeradas no lanzan nada."""
+    if p.setup["acciones"]:
+        return False
+    p.aviso = t("a.solo_lectura")
+    return True
+
+
 def responder_opcion(p, n):
     """Con la vista rápida abierta, la tecla n envía la opción n de la pregunta a su worker."""
+    if solo_lectura(p):
+        return
     it = p.fijada()
     if not it:
         p.aviso = t("a.elige")
@@ -6386,6 +6474,8 @@ def detener_ya(p, it):
 
 def detener_doble(p):
     """x en la vista rápida: la primera pulsación arma, la segunda dentro de DOBLE_S segundos detiene."""
+    if solo_lectura(p):
+        return
     it = p.fijada()
     if not it:
         p.aviso = t("a.elige")
@@ -6404,6 +6494,8 @@ def detener_doble(p):
 
 
 def accion(p, tecla, fd=None):
+    if tecla in ("r", "x", "b") and solo_lectura(p):
+        return
     it = p.elegida() if tecla in ("c", "y", "w") else p.fijada()
     if not it:
         p.aviso = t("a.elige_largo")
@@ -6436,6 +6528,8 @@ def accion(p, tecla, fd=None):
             return
 
         def relanzar(ok):
+            if solo_lectura(p):  # la pregunta pudo estar abierta mientras la config pasaba a solo lectura
+                return
             if ok.lower() not in SI:
                 p.aviso = t("a.nada_enviado")
             elif worker_ocupado(p, it):
@@ -6460,6 +6554,8 @@ def accion(p, tecla, fd=None):
                 return
 
             def enviar(ok):
+                if solo_lectura(p):
+                    return
                 if ok.lower() not in SI:
                     p.aviso = t("a.nada_enviado")
                 elif corre():
@@ -6474,6 +6570,8 @@ def accion(p, tecla, fd=None):
             return
 
         def detener_remoto(ok):
+            if solo_lectura(p):
+                return
             if ok.lower() not in SI:
                 p.aviso = t("a.no_detuvo")
             else:
@@ -6488,11 +6586,17 @@ def accion(p, tecla, fd=None):
             p.aviso = t("a.hay_pids", n=len(pids), sid=sid[:8], pids=", ".join(map(str, pids)))
             return
         pid = pids[0]
+        inicio = inicio_de(pid)
+        if not inicio:  # "" == "" dejaría pasar un pid reusado
+            p.aviso = t("a.sin_inicio", pid=pid)
+            return
 
         def detener(ok):
+            if solo_lectura(p):
+                return
             if ok.lower() not in SI:
                 p.aviso = t("a.no_detuvo")
-            elif pids_worker(sid) != [pid]:  # la pregunta pudo estar abierta horas
+            elif pids_worker(sid) != [pid] or inicio_de(pid) != inicio:  # la pregunta pudo estar abierta horas: el pid pudo reusarse
                 p.aviso = t("a.ya_no_pid", sid=sid[:8], pid=pid)
             else:
                 try:
@@ -6735,6 +6839,8 @@ def entrada(p, k, fd=None):
 
 def panel(argv):
     """delegate panel [-m minutos] [--una [-g] [-z]]: tarjetas en vivo de todas las sesiones de Claude."""
+    global SOLO_LECTURA
+    SOLO_LECTURA = "--solo-lectura" in argv
     minutos = int(argv[argv.index("-m") + 1]) if "-m" in argv else 30
     p = Panel(minutos)
     p.uso.activo = p.uso.activo and "--sin-uso" not in argv
@@ -6827,9 +6933,18 @@ def hook():
         d = json.loads(sys.stdin.read())
         sid, evento, tipo = d["session_id"], d["hook_event_name"], d.get("notification_type")
         if isinstance(sid, str) and evento in HOOK_EVENTOS:
-            ESTADO.mkdir(parents=True, exist_ok=True)
+            asegurar_estado()
             linea = json.dumps({"ts": time.time(), "sid": sid, "evento": evento, "tipo": tipo if isinstance(tipo, str) else None})
-            with (ESTADO / "eventos.jsonl").open("a") as f:
+            eventos = ESTADO / "eventos.jsonl"
+            try:  # perder la rotación no importa, perder el evento sí
+                if eventos.stat().st_size > EVENTOS_MAX_B:
+                    with abrir_estado(ESTADO / "eventos.lock", "a") as candado:
+                        fcntl.flock(candado, fcntl.LOCK_EX)  # con el candado se vuelve a mirar: otro hook pudo rotar ya y no hay que rotar lo nuevo
+                        if eventos.stat().st_size > EVENTOS_MAX_B:
+                            os.replace(eventos, ESTADO / "eventos.jsonl.1")
+            except OSError:
+                pass
+            with abrir_estado(eventos, "a") as f:
                 f.write(linea + "\n")
     except Exception:
         pass
@@ -6885,6 +7000,7 @@ def doctor(primer=False):
             print(t("doc.alias", x=o["emailAddress"]))
         guard = next((f for f in settings_de(d) if declara_hook(f, "PreToolUse")), None)
         print(t("doc.guard") + (f"✓ {corta_home(guard)}" if guard else t("doc.guard_no")))
+    fila(t("doc.acciones"), t("doc.acciones_si") if conf["acciones"] else t("doc.acciones_config") if conf["error"] else t("doc.acciones_no"))
     tsv = [r / "padres.tsv" for r in registros() if (r / "padres.tsv").exists()]
     workers = len({f[2] for f in filas_registro()})
     fila(t("doc.delegador"), t("doc.delegador_ok", x=", ".join(map(str, tsv)), n=workers) if tsv else t("doc.delegador_no"))
@@ -6928,8 +7044,8 @@ def primer_arranque():
     if not (TTY and sys.stdin.isatty()) or ruta_config().exists() or marca.exists():
         return
     try:
-        ESTADO.mkdir(parents=True, exist_ok=True)
-        marca.touch()
+        asegurar_estado()
+        escribir_estado(marca, "")
         doctor(primer=True)
         input(t("doc.enter"))
     except (OSError, EOFError):

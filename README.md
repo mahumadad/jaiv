@@ -147,6 +147,7 @@ jaiv                  live panel (activity in the last 30 minutes, or with a liv
 jaiv -m 120           same, over the last 120 minutes
 jaiv --una            one snapshot, no interaction (add -g families, -z compact, -a accounts, -M map, -L lanes)
 jaiv --sin-uso        do not run /usage; show only the saved reading if it is recent
+jaiv --solo-lectura   read-only: r, x, b and the numbered options of the quick view do nothing (see "Read-only mode")
 jaiv --json           this machine's sessions as JSON (version 1, see "Remote machines"); never runs /usage
 jaiv responder <id> <text>   what the r key does on a worker, without asking (used over ssh)
 jaiv detener <id>     what the x key does on a worker, without asking (used over ssh)
@@ -201,6 +202,9 @@ activo = true
 [panel]
 tema = "oscuro"                  # oscuro (default), claro or contraste
 
+[acciones]
+activas = true                   # false (or `jaiv --solo-lectura`): read-only, see "Read-only mode" below
+
 [costo]
 mostrar = true                   # false: no dollar amount anywhere (header, cards, detail, accounts, --json, --una); tokens stay
 
@@ -210,6 +214,17 @@ loop_min = 3
 [ventanas]                       # optional: context window per model, in tokens
 "opus-5-5" = 1000000
 ```
+
+**Read-only mode.** `[acciones] activas = false` in `config.toml`, or `jaiv --solo-lectura`, turns the three keys that act on
+your agents off: `r` (reply), `x` (stop) and `b` (relaunch the brief), plus `1`–`9` in the quick view (they send an option as a
+reply). Nothing is launched and no signal is sent; the footer, the detail and the quick view stop offering those keys and
+say so if you press them. `jaiv responder` and `jaiv detener` exit with status 1 and a message, also when another jAIv calls
+them over ssh, so an observer machine can be made harmless with that one setting. The mode fails closed: if
+`config.toml` exists but cannot be parsed (broken TOML) or does not validate (a wrong value anywhere in it, for instance
+`activas = "false"`, `activas = 0` or `acciones = false`), the actions stay off, and the config warning and `jaiv doctor` say
+so. The only way to keep them on with a config that has an error elsewhere is to declare `[acciones] activas = true` (a real
+boolean) in it; with unparseable TOML nothing can be read, so they are off whatever it says. Without a config file they are
+on. `jaiv doctor` shows the mode. `c`, `y` and `w` (copy, open a PR) still work.
 
 **Cost.** `[costo] mostrar = false` hides every amount in dollars: the `≈$… API` piece of the header, the cost on cards and
 family titles, the accounts view, the `costo` of `--json` (it becomes `null`) and `--una`; the sort by cost is skipped by `o`.
@@ -422,20 +437,23 @@ jAIv only reads local files and opens no network connection of its own. The exce
 - It reads each account's `projects/*/*.jsonl` transcripts (and their subagents), `sessions/*.json`, and
   `runs/` if you have a launcher. It lists processes with `ps` to know which sessions are alive and how much memory
   they use. It also reads `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_SESSION_ID` of each Claude process from the
-  environment `ps -E` shows (macOS only); no other variable is looked at, and nothing is stored. It reads each
+  environment `ps -E` shows (macOS only); no other variable is looked at, and nothing is stored (the rest of the environment
+  is dropped as soon as it is read). It reads each
   account's `settings.json` and `settings.local.json` and the project's `.claude/settings*.json` only to see whether a
   hook is declared; it never writes them.
 - It runs `claude -p --no-session-persistence /usage` for each account every 5 minutes (no session is saved). That
   call is made by Claude Code, not by jAIv, and it is the only thing that leaves your machine. Turn it off with
   `--sin-uso` or `activo = false` under `[uso]`. It also runs `claude agents --json` for each account (local, see
   above); that one is not turned off by `--sin-uso`.
-- It writes only to `~/.local/state/jaiv` (last usage reading, usage history, account history, observed context windows,
+- It writes only to `~/.local/state/jaiv`, a folder only you can read (mode 0700, files 0600; an older folder that was open is
+  fixed the next time jAIv writes there) (last usage reading, usage history, account history, observed context windows,
   your pins, names, groups, folded groups and lanes zoom in `panel.json`, the one-line summaries in `resumen.json`, a first-run marker)
   and, if you say yes, `~/.config/jaiv/config.toml`. If you activate `jaiv hook`, that command also appends to
-  `~/.local/state/jaiv/eventos.jsonl`, which grows without limit (about 100 bytes per event; delete it whenever you
-  like; the panel reads only its last 64 KB).
-- Keys that act outside jAIv: `r` runs your reply command (by default `delegate reply`, with its output in
-  `runs/reply-<id>.log`) after asking, and `x` sends `SIGTERM` to a running worker after asking (in the quick view the
+  `~/.local/state/jaiv/eventos.jsonl` (about 100 bytes per event); at 1 MB it moves to `eventos.jsonl.1`, replacing the previous
+  one, so the pair never passes about 2 MB (delete them whenever you like; the panel reads only the last 64 KB).
+- Keys that act outside jAIv (all of them off in read-only mode): `r` runs your reply command (by default `delegate reply`, with its output in
+  `runs/reply-<id>.log`) after asking, and `x` sends `SIGTERM` to a running worker after asking, once it checks that the pid still has the same arguments and the same start time
+  (`ps -o lstart=`), in case the pid was reused while the question was open (in the quick view the
   confirmation is pressing `x` twice within 2 s). `1`–`9` in the quick view send that option as a reply without asking:
   you chose it with a key. `b` re-sends a worker's last brief after asking. `w` opens a PR URL with `open` or
   `xdg-open`, and `y` copies to the clipboard.

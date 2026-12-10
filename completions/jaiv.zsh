@@ -24,6 +24,7 @@ _jaiv() {
     '-M[map view]' \
     '-L[lanes view]' \
     '--sin-uso[do not run /usage]' \
+    '--solo-lectura[turn r, x and b off]' \
     '--json[this machine'\''s state as JSON]' \
     '1: :->command' \
     '*:: :->args'
