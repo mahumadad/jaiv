@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- The README shows six real recordings of the panel (names anonymized), in English and Spanish, in `docs/screenshots/live-*.svg`.
 - `--json` sessions carry `proveedor` (`"anthropic"`) and `padre_origen` (where the parent link came from).
 - The families view marks a parent link that is only a guess (environment or process tree) with `≈`: on the branch
   connector when every card in the row is a guess, otherwise on the card's title. Rows are laid out exactly as before.

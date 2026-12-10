@@ -8,7 +8,10 @@ A TUI dashboard for [Claude Code](https://claude.com/claude-code): watch every s
 > The interface is available in English and Spanish (`idioma` in the config, or your `LANG`). This README is in English; the
 > screenshots show the English interface.
 
-![Animated demo that loops through jAIv's views on made-up data: the cards, the families tree, the swarm map, the lanes timeline and a worker's question](docs/screenshots/demo-en.svg)
+![Recording of the cards grid reordering with the o key: by state, cost, context, recent activity and age](docs/screenshots/live-cards-en.svg)
+
+The animations in this README are real recordings of the panel running on two real accounts (read-only), with every
+visible name (titles, projects, branches, commands, messages, PRs, ids, accounts) replaced by made-up ones before drawing.
 
 ## Why
 
@@ -27,18 +30,17 @@ question, a worker that answered `pregunta`, `bloqueado` or `error`. A session t
 (also when it has shell commands running in the background): it does not go to the tray. An exhausted account is flagged on the usage line.
 Health alarms (loops, stalled sessions, high context) go on a separate line.
 
-![Cards view: one card per agent with its repo, state and last message, and a tray at the top listing the worker that needs you](docs/screenshots/cards-en.png)
+![Recording of the tray at the top listing what needs you, and the ; shortcut that gives every card a letter to jump straight to its detail](docs/screenshots/live-tray-en.svg)
 
 **Families.** When an orchestrator launches workers or subagents, jAIv groups them: `g` draws each family as a tree.
 
-![Families view: an orchestrator with its subagent and four workers drawn as a tree of compact cards, and two loose sessions apart](docs/screenshots/families-en.png)
+![Recording of cards grouped under their orchestrator with g, shrunk with z, and the tree view with t showing orchestrator, workers and subagents](docs/screenshots/live-families-tree-en.svg)
 
 **Swarm map** (`m`) and **lanes** (`l`). The map shows each orchestrator over its children; lanes put every agent on a
 timeline (tools, waits, questions, failures, PRs) that you can zoom from 30 minutes to 8 hours (jAIv remembers the zoom).
 A vertical rule marks "now" at the right edge, and the empty part of the night (22:00–07:00, local time) is lightly shaded.
 
-![Swarm map: the orchestrator on top and its workers and subagent below, each box showing its state](docs/screenshots/map-en.png)
-![Lanes view: one timeline per agent over 30 minutes, with markers for tools, questions, failures and pull requests](docs/screenshots/lanes-en.png)
+![Recording of the swarm map showing who launched whom, then the lanes timeline of each agent zoomed out to 2 and 8 hours](docs/screenshots/live-map-lanes-en.svg)
 
 **Detail with the pending question.** Open any agent to see its steps, turns, conversation with its orchestrator,
 prompts and the exact command running. If it is waiting for you, the question comes first, in full. On a terminal of 160
@@ -47,6 +49,8 @@ open that agent.
 
 ![Detail of a worker that asked a question: the question comes first, in full, with two options, then the steps and tabs](docs/screenshots/detail-question-en.png)
 
+![Recording of selecting a card, opening the quick view with Space, the detail with Enter and browsing its tabs](docs/screenshots/live-detail-en.svg)
+
 **Accounts** (`a`). Any number of accounts, each with a letter and a color. Plan usage per account (5-hour and weekly
 limits, with reset time), who orchestrates whom across accounts, and memory use of the Claude processes. Under the usage
 line each account has a header: a colored glyph for its provider, its name and its plan (`✻ work · Claude Ultra`, read
@@ -54,7 +58,7 @@ from `oauthAccount.planDisplayName` in the account's `.claude.json`; `~/.claude`
 address or a real name, and an account without a readable plan shows no plan. Two accounts share one line when they fit;
 otherwise each gets its own. If no account has a readable plan the header is left out.
 
-![Accounts view: a table with plan, weekly and 5-hour usage, agents by state and tokens for each account, with memory use below](docs/screenshots/accounts-en.png)
+![Recording of the accounts view with plan usage and memory, the list of PRs opened by agents, the activity feed and the help screen](docs/screenshots/live-accounts-help-en.svg)
 
 **Orchestration metrics.** The header and each family title show tokens (input, cache and output, counted once per
 response), the share spent by the orchestrator against its workers (amber above 60 %), cost and PRs. Under a family title:
@@ -117,8 +121,9 @@ hours (`jaiv arbol -w` keeps it live).
 |---|---|
 | ![PRs view: a table of the pull requests the agents opened, with the agent that opened each](docs/screenshots/prs-en.png) | ![Output of jaiv arbol: a text tree of an orchestrator, its subagent and its workers](docs/screenshots/tree-en.png) |
 
-SVG versions of every screenshot, with a title and a description for screen readers, are in [docs/screenshots](docs/screenshots). They are generated from synthetic data
-(see [Tests and demo](#tests-and-demo)), never from real sessions.
+SVG versions of every screenshot and recording, with a title and a description for screen readers, are in [docs/screenshots](docs/screenshots)
+(Spanish ones without the `-en` suffix). The static screenshots and the demo are generated from synthetic data
+(see [Tests and demo](#tests-and-demo)); the `live-*` recordings come from real sessions, anonymized as described at the top.
 
 ## Install
 
@@ -508,7 +513,9 @@ python3 tools/demo.py --screenshots            # regenerate docs/screenshots: En
 
 The tests build their own transcripts in temporary folders: they do not read your sessions or run `/usage`. The demo
 does the same, and also replaces `ps` and the memory commands with stubs. `tools/ansi2svg.py` is the standard-library
-converter from terminal output to SVG used for the screenshots.
+converter from terminal output to SVG used for the screenshots. The synthetic demo it generates:
+
+![Animated demo that loops through jAIv's views on made-up data: the cards, the families tree, the swarm map, the lanes timeline and a worker's question](docs/screenshots/demo-en.svg)
 
 ## License
 
