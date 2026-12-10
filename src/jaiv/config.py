@@ -8,6 +8,7 @@ from jaiv.comun import TEMAS, UMBRALES_DEF
 from jaiv.tarjetas import LETRAS, PROVEEDOR_BASE
 from jaiv.uso import ESTADO, USO_CADA_S
 from jaiv.prs import CLAUDE_ARGS
+from jaiv.procesos import Foto
 # jaiv:fin
 def oauth_de(carpeta):
     """oauthAccount de una carpeta de config; la de ~/.claude vive en ~/.claude.json."""
@@ -61,6 +62,9 @@ def cuentas(lista):
 
 def procesos_con_entorno():
     """Líneas de ps con los argumentos y, detrás, el entorno de cada proceso."""
+    entornos = Foto.actual.con_entorno() if Foto.actual else {}
+    if entornos:  # en pleno refresco, de la foto que comparte con las demás
+        return "".join(f"{resto}\n" for resto in entornos.values())
     try:
         return subprocess.run(["ps", "-axEww", "-o", "args="], capture_output=True, text=True, errors="replace").stdout
     except OSError:

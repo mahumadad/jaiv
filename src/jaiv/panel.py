@@ -9,7 +9,7 @@ from jaiv.identidad import (
     Identidad, archivos_de_sesion, filas_registro, pids_de_claude, proceso_vivo, ruta_run, vigente,
 )
 from jaiv.transcripts import corto, en_curso, limpio, termina_en_pregunta
-from jaiv.procesos import corriendo, padres_con_origen, procesos_vivos
+from jaiv.procesos import Foto, corriendo, padres_con_origen, procesos_vivos
 from jaiv.eventos import CONFIANZA, Relacion
 from jaiv.arbol import COLOR, edad, estado_turno, render
 from jaiv.avisos import SALTAR_MAX_S, notificar, ruta_saltar
@@ -189,6 +189,10 @@ class Panel:
         self.setup = nuevo
 
     def recolectar(self):
+        with Foto():  # una sola lectura de ps para todo el refresco
+            return self._recolectar()
+
+    def _recolectar(self):
         if time.time() - self.setup["ts"] >= SETUP_CADA_S:
             self.recargar_setup()
         ahora, mapa, procesos = time.time(), cuentas(self.setup["cuentas"]), en_curso()

@@ -16,31 +16,57 @@ def corriendo(sid, procesos):
     return any(es_de_sesion(ln.strip(), sid) for ln in procesos.splitlines())
 
 
+class Foto:
+    """Lo que dice ps en un refresco, pedido a lo más una vez por forma aunque lo lean cuatro funciones: `with Foto():` abre un
+    refresco y en_curso, procesos_vivos, pids_de_claude y procesos_con_entorno leen de ella; fuera de uno, cada una pregunta a ps."""
+    actual = None
+
+    def __init__(self):
+        self._sin_entorno = self._con_entorno = None
+
+    def __enter__(self):
+        Foto.actual = self
+        return self
+
+    def __exit__(self, *_):
+        Foto.actual = None
+
+    def sin_entorno(self):
+        """[(pid, ppid, args)] de todos los procesos; vacío si ps no contesta."""
+        if self._sin_entorno is None:
+            try:
+                ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout
+            except OSError:
+                ps = ""
+            filas = (ln.split(None, 2) for ln in ps.splitlines())
+            self._sin_entorno = [(int(p[0]), int(p[1]), p[2]) for p in filas if len(p) == 3 and p[0].isdigit() and p[1].isdigit()]
+        return self._sin_entorno
+
+    def con_entorno(self):
+        """pid → sus argumentos y, detrás, su entorno; vacío si ps no contesta."""
+        if self._con_entorno is None:
+            try:
+                ps = subprocess.run(["ps", "-axEww", "-o", "pid=,args="],  # macOS solo muestra el entorno con -ax, no con -p
+                                    capture_output=True, text=True, errors="replace").stdout
+            except OSError:
+                ps = ""
+            filas = (ln.strip().partition(" ") for ln in ps.splitlines())
+            self._con_entorno = {int(pid): resto for pid, _, resto in filas if pid.isdigit()}
+        return self._con_entorno
+
+
 def procesos_vivos():
     """pid → (ppid, args, CLAUDE_CODE_SESSION_ID de su entorno o None). El entorno solo se lee en los claude."""
-    try:
-        ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout
-    except OSError:
-        return {}
-    tabla = {}
-    for ln in ps.splitlines():
-        p = ln.split(None, 2)
-        if len(p) == 3 and p[0].isdigit() and p[1].isdigit():
-            tabla[int(p[0])] = (int(p[1]), p[2])
+    foto = Foto.actual or Foto()
+    tabla = {pid: (ppid, args) for pid, ppid, args in foto.sin_entorno()}
     claudes = {pid for pid, (_, args) in tabla.items() if CLAUDE_ARGS.match(args)}
     entornos = {}
     if claudes:
-        try:
-            ps = subprocess.run(["ps", "-axEww", "-o", "pid=,args="],  # macOS solo muestra el entorno con -ax, no con -p
-                                capture_output=True, text=True, errors="replace").stdout
-        except OSError:
-            ps = ""
-        for ln in ps.splitlines():
-            pid, _, resto = ln.strip().partition(" ")
-            args = tabla[int(pid)][1] if pid.isdigit() and int(pid) in claudes else None
+        for pid, resto in foto.con_entorno().items():
+            args = tabla[pid][1] if pid in claudes else None
             if args is not None and resto.startswith(args + " "):  # detrás de los argumentos reales va el entorno: un prompt no lo es
                 sid = re.search(r"(?:^| )CLAUDE_CODE_SESSION_ID=([0-9a-f-]{36})(?= |$)", resto[len(args):])
-                entornos[int(pid)] = sid[1] if sid else None
+                entornos[pid] = sid[1] if sid else None
     return {pid: (ppid, args, entornos.get(pid)) for pid, (ppid, args) in tabla.items()}
 
 

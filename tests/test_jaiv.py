@@ -5354,6 +5354,37 @@ class IdentidadDeCuenta(ConCuentas):
         for f in archivos:
             self.assertNotIn(self.CENTINELA, f.read_text(errors="replace"), f.name)
 
+    def test_un_refresco_pide_ps_a_lo_mas_dos_veces_y_las_cuentas_y_los_padres_salen_igual(self):
+        entorno = lambda sid: f"HOME={self.home} CLAUDE_CONFIG_DIR={self.s_dir} CLAUDE_CODE_SESSION_ID={sid} TERM=x"
+        procesos = [(5001, 1, f"claude -p tarea --session-id {RAIZ}", entorno("otra")),  # con archivo de sesión: se pregunta por su pid
+                    (5002, 1, f"claude -p tarea --resume {HIJO}", entorno(RAIZ)),  # sin él: la cuenta y el padre salen de su entorno
+                    (5003, 1, "/usr/bin/sleep 600", "HOME=/h")]
+        carpeta, log = self.tmp / "ps-que-cuenta", self.tmp / "llamadas-a-ps"
+        carpeta.mkdir()
+        salidas = {"-axo args": [a for _, _, a, _ in procesos],
+                   "-axww -o pid=,ppid=,args=": [f"{p} {pp} {a}" for p, pp, a, _ in procesos],
+                   "-axEww -o pid=,args=": [f"{p} {a} {e}" for p, _, a, e in procesos],
+                   "-axEww -o args=": [f"{a} {e}" for _, _, a, e in procesos],
+                   "-ww -o pid=,args= -p 5001": [f"5001 {procesos[0][2]}"]}
+        casos = ""
+        for i, (pedido, lineas) in enumerate(salidas.items()):
+            (carpeta / f"{i}.txt").write_text("".join(ln + "\n" for ln in lineas))
+            casos += f"  '{pedido}') cat '{carpeta}/{i}.txt';;\n"
+        (carpeta / "ps").write_text(f'#!/bin/sh\necho "$*" >> "{log}"\ncase "$*" in\n{casos}esac\n')
+        (carpeta / "ps").chmod(0o755)
+        os.environ["PATH"] = f"{carpeta}:{os.environ['PATH']}"  # Base devuelve el PATH al terminar
+        m.en_curso, m.procesos_con_entorno, m.procesos_vivos = self._en_curso, self._entorno, self._vivos  # el ps de verdad (el falso)
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        escribir_sesion_real(self.s_dir / "sessions" / "5001.json", RAIZ, 5001)
+        panel = m.Panel(30)
+        log.write_text("")  # el panel puede mirar ps al abrir: aquí solo cuenta el refresco
+        items = {it["sid"]: it for it in panel.recolectar()}
+        llamadas = log.read_text().splitlines()
+        self.assertLessEqual(len(llamadas), 2, llamadas)
+        self.assertEqual((items[RAIZ]["cuenta"], items[HIJO]["cuenta"], items[HIJO]["padre"], items[HIJO]["padre_origen"], items[RAIZ]["s"].vivo),
+                         ("delegate", "delegate", RAIZ, "env", True))
+
     def test_el_valor_de_una_variable_de_nombre_raro_tras_claude_config_dir_no_se_retiene(self):
         token = f"npm_config_//reg.example/:_authToken={self.CENTINELA}"  # no es un identificador: el corte por «NOMBRE=» no la ve
         self.ps_falso([(5001, 1, f"claude -p tarea --session-id {RAIZ}",

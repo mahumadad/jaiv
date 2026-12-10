@@ -2,6 +2,7 @@
 # lectura de transcripts: texto de mensajes, subagentes, padres
 import json, re, subprocess, time
 from jaiv.identidad import filas_registro, proyectos
+from jaiv.procesos import Foto
 # jaiv:fin
 def leer_padres(horas):
     desde = time.time() - horas * 3600
@@ -123,6 +124,9 @@ def subagentes(f):
 
 
 def en_curso():
+    filas = Foto.actual.sin_entorno() if Foto.actual else []
+    if filas:  # en pleno refresco, de la foto que comparte con las demás
+        return "".join(f"{args}\n" for _, _, args in filas)
     try:
         return subprocess.run(["ps", "-axo", "args"], capture_output=True, text=True).stdout
     except OSError:

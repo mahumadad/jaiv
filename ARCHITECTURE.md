@@ -39,7 +39,7 @@ tests patch it there.
 | `src/jaiv/config.py` | `leer_config()`, `setup()`, `cuentas()`, `carpetas_detectadas()`, and the only writers of the state folder: `asegurar_estado()`, `abrir_estado()`, `escribir_estado()` |
 | `src/jaiv/identidad.py` | `filas_registro()` (padres.tsv), `archivos_de_sesion()`, `proceso_vivo()`, `vigente()`, `Identidad` (which account owns a session) |
 | `src/jaiv/transcripts.py` | helpers over transcript lines: `leer_padres()`, `ubicar()`, `texto_usuario()`, `subagentes()` |
-| `src/jaiv/procesos.py` | `procesos_vivos()`, `sesion_de_pid()`, `padres_por_proceso()` |
+| `src/jaiv/procesos.py` | `Foto` (one `ps` reading shared by a whole refresh), `procesos_vivos()`, `sesion_de_pid()`, `padres_con_origen()` |
 | `src/jaiv/arbol.py` | `estado_worker()` and `render()`, the text behind `jaiv arbol` |
 | `src/jaiv/avisos.py` | `notificar()`, `comando_saltar()`, window titles |
 | `src/jaiv/comun.py` | layout constants, thresholds, themes, context windows, `miles()`, `dur()`, `sparkline()` |
@@ -66,6 +66,7 @@ tests patch it there.
 Every cycle (`REFRESCO_S`) the live panel runs `Panel.recolectar()`:
 
 1. `setup()` and `cuentas()` give the accounts (from `config.toml` or auto-detected) and their config folders.
+   The whole refresh shares one reading of `ps` (`Foto`: at most two commands, with and without the environment).
 2. Each available source in `Panel.fuentes` (only `FuenteClaude` for now) lists its transcripts modified within the window
    (`*.jsonl` and `subagents/agent-*.jsonl` under each account's `projects/`), plus any older one whose headless worker
    process is still running. A source whose folder does not exist is skipped, not an error.

@@ -4,7 +4,7 @@ import collections, json, os, subprocess
 from pathlib import Path
 from jaiv import HOME, PROJECTS, RUNS, _PROYECTOS, _REGISTROS
 from jaiv.config import entorno_de_claudes, procesos_con_entorno
-from jaiv.procesos import es_de_sesion
+from jaiv.procesos import Foto, es_de_sesion
 from jaiv.comun import ts_epoch
 from jaiv.agentes import AGENTES_VIGENCIA_S
 # jaiv:fin
@@ -73,6 +73,9 @@ def pids_de_claude(archivos):
     pids = sorted({pid for c in archivos.values() for _, pid in c if pid > 0})
     if not pids:
         return set()
+    filas = Foto.actual.sin_entorno() if Foto.actual else []
+    if filas:  # en pleno refresco, de la foto que comparte con las demás
+        return {pid for pid, _, args in filas if pid in pids and os.path.basename(args.split(" ")[0]).startswith("claude")}
     try:
         salida = subprocess.run(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(map(str, pids))],
                                 capture_output=True, text=True, errors="replace", timeout=5).stdout
