@@ -2,7 +2,7 @@
 
 Usan transcripts armados en carpetas temporales: no leen tus sesiones reales ni ejecutan /usage.
 """
-import contextlib, fcntl, importlib.util, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, uuid
+import contextlib, dataclasses, fcntl, importlib.util, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -84,6 +84,7 @@ CON_DELEGATE = unittest.skipUnless(all(shutil.which(x, path=PATH_DE_DELEGATE) fo
 
 TRANSCRIPTS = REPO / "tests" / "fixtures" / "transcripts"  # sintéticos, con el formato de los transcripts de Claude Code
 T = 1767607200.0  # 2026-01-05T10:00:00Z: la hora de la primera línea de cada fixture
+CENTINELA_TEXTO = "SENTINELA"  # los fixtures lo llevan en prompts, razonamiento, argumentos, salidas y respuestas: no debe salir en ningún evento
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -689,6 +690,232 @@ class ContratoDelSeguidor(Base):
                          {self.SESIONES["headless"]: ("headless", "terminado", 4064),
                           self.SESIONES["interrumpida"]: ("terminal", "interrumpida (Esc)", 3003),
                           self.SESIONES["compactada"]: ("terminal", "en reposo", 20010)})
+
+    # ── eventos: drenar_eventos() ──
+    INICIO = [("session_start", None, None, None), ("prompt", None, None, None)]
+    RESPUESTA, FIN_DE_TURNO = ("response", None, None, None), ("turn_end", None, None, None)
+
+    @staticmethod
+    def secuencia(eventos):
+        return [(e.event_type, e.tool, e.call_id, e.status) for e in eventos]
+
+    def test_drenar_eventos_entrega_la_secuencia_de_cada_transcript_y_despues_queda_vacio(self):
+        R, FIN = self.RESPUESTA, self.FIN_DE_TURNO
+        esperado = {
+            "interactiva": [*self.INICIO, R, ("tool_call", "Read", "toolu_01", None), ("tool_result", "Read", "toolu_01", "ok"), R,
+                            ("tool_call", "Edit", "toolu_02", None), ("tool_result", "Edit", "toolu_02", "error"), R,
+                            ("tool_call", "Bash", "toolu_03", None), ("tool_result", "Bash", "toolu_03", "ok"), R, FIN],
+            "headless": [*self.INICIO, R, ("tool_call", "Bash", "toolu_h1", None), ("tool_result", "Bash", "toolu_h1", "ok"), R,
+                         ("final_state", None, None, "terminado"), FIN],
+            "interrumpida": [*self.INICIO, R, ("tool_call", "Bash", "toolu_i1", None), ("interrupted", None, None, "interrupted")],
+            "compactada": [*self.INICIO, R, FIN, ("prompt", None, None, None), R, FIN, ("compaction", None, None, None),
+                           ("prompt", None, None, None), R, FIN],
+            "subagente": [*self.INICIO, R, ("tool_call", "Grep", "toolu_s1", None), ("tool_result", "Grep", "toolu_s1", "ok"), R, FIN],
+        }
+        for nombre, secuencia in esperado.items():
+            with self.subTest(nombre):
+                s, _ = self.fixture(nombre, subagente=nombre == "subagente")
+                eventos = s.drenar_eventos()
+                self.assertEqual(self.secuencia(eventos), secuencia)
+                self.assertEqual(len({e.event_id for e in eventos}), len(eventos))  # ningún id se repite
+                self.assertEqual(s.drenar_eventos(), [])
+
+    def test_un_prompt_emite_un_evento_prompt_con_su_hora_y_la_sesion(self):
+        s, f = self.fixture("interactiva")
+        (prompt,) = [e for e in s.drenar_eventos() if e.event_type == "prompt"]
+        self.assertEqual((prompt.ts, prompt.provider, prompt.session_id, prompt.account), (T, "anthropic", f.stem, None))
+        self.assertEqual((prompt.tool, prompt.call_id, prompt.status, prompt.model, prompt.tok_out), (None,) * 5)
+
+    def test_tool_use_y_tool_result_con_error_comparten_call_id_y_el_resultado_trae_la_duracion(self):
+        s, _ = self.fixture("interactiva")
+        por_id = {(e.event_type, e.call_id): e for e in s.drenar_eventos() if e.call_id}
+        llamada, resultado = por_id["tool_call", "toolu_02"], por_id["tool_result", "toolu_02"]
+        self.assertEqual((llamada.tool, llamada.category, llamada.ts, llamada.status), ("Edit", "edit", T + 6, None))
+        self.assertEqual((resultado.tool, resultado.category, resultado.ts, resultado.status, resultado.dur_ms),
+                         ("Edit", "edit", T + 7, "error", 1000))
+        self.assertEqual(por_id["tool_result", "toolu_01"].status, "ok")
+
+    def test_una_respuesta_repetida_con_el_mismo_message_id_es_un_solo_response_con_los_contadores_mayores(self):
+        s, _ = self.fixture("interactiva")
+        respuestas = [e for e in s.drenar_eventos() if e.event_type == "response"]
+        self.assertEqual(len(respuestas), 4)  # msg_01 viene en dos líneas
+        medidos = [(e.model, e.tok_in, e.tok_cache_read, e.tok_cache_write, e.tok_out, e.ctx) for e in respuestas]
+        self.assertEqual(medidos, [("claude-opus-5-5", 3, 0, 5000, 45, 5003), ("claude-opus-5-5", 4, 5000, 300, 60, 5304),
+                                   ("claude-opus-5-5", 4, 5300, 100, 30, 5404), ("claude-opus-5-5", 5, 5400, 80, 40, 5485)])
+
+    def test_la_respuesta_que_sigue_creciendo_despues_de_drenar_vuelve_con_el_mismo_id_y_los_contadores_mayores(self):
+        f = self.sesion("s1", [user("x", ts=iso(T)), con_uso("m1", iso(T + 1), inp=3, cc=5000, out=20)])
+        s = m.Seguidor(f)
+        s.actualizar({})
+        antes = [e for e in s.drenar_eventos() if e.event_type == "response"]
+        with f.open("a") as fh:
+            fh.write(json.dumps(con_uso("m1", iso(T + 2), inp=3, cc=5000, out=45)) + "\n")
+        s.actualizar({})
+        despues = s.drenar_eventos()
+        self.assertEqual([(e.event_id, e.tok_out) for e in despues], [(antes[0].event_id, 45)])
+        self.assertEqual(antes[0].tok_out, 20)
+
+    def test_un_transcript_reanudado_que_recopia_la_historia_no_duplica_eventos_ni_cambia_sus_ids(self):
+        s, f = self.fixture("interactiva")
+        originales = s.drenar_eventos()
+        lineas = f.read_text().splitlines(keepends=True)
+        nueva = {"type": "user", "uuid": "ff000000-0000-4000-8000-000000000001", "timestamp": iso(T + 100), "entrypoint": "cli",
+                 "message": {"role": "user", "content": "una cosa más"}}
+        f.write_text("".join(lineas) + "".join(lineas[:12]) + json.dumps(nueva) + "\n")
+        reanudado = m.Seguidor(f)
+        reanudado.actualizar({})
+        eventos = reanudado.drenar_eventos()
+        self.assertEqual([e.event_id for e in eventos[:len(originales)]], [e.event_id for e in originales])
+        self.assertEqual(self.secuencia(eventos[len(originales):]), [("prompt", None, None, None)])
+
+    def test_una_entrada_sin_uuid_se_identifica_por_su_posicion_en_el_archivo_y_con_uuid_no_depende_de_ella(self):
+        entradas = [user("hola", ts=iso(T)), user("hola", ts=iso(T)), user("hola", ts=iso(T))]  # mismo contenido, distinto offset
+        f = self.sesion("s1", entradas)
+        completo = m.Seguidor(f)
+        completo.actualizar({})
+        ids = [e.event_id for e in completo.drenar_eventos() if e.event_type == "prompt"]
+        self.assertEqual(len(set(ids)), 3)
+        lineas = f.read_text().splitlines(keepends=True)
+        g = self.proj / "s2.jsonl"  # la lectura a pedazos (con una línea a medias) ve las mismas posiciones
+        g.write_text(lineas[0] + lineas[1][:10])
+        incremental = m.Seguidor(g)
+        incremental.actualizar({})
+        g.write_text("".join(lineas[:2]) + lineas[2][:20])
+        incremental.actualizar({})
+        g.write_text("".join(lineas))
+        incremental.actualizar({})
+        otra = m.Seguidor(self.proj / "s2.jsonl")
+        otra.actualizar({})
+        self.assertEqual([e.event_id for e in otra.drenar_eventos() if e.event_type == "prompt"],
+                         [e.event_id for e in incremental.drenar_eventos() if e.event_type == "prompt"])
+        s, h = self.fixture("interactiva")
+        con_uuid = [e.event_id for e in s.drenar_eventos()]
+        h.write_text(json.dumps({"type": "ai-title", "aiTitle": "otro"}) + "\n" + h.read_text())  # todo corre un poco más abajo
+        desplazado = m.Seguidor(h)
+        desplazado.actualizar({})
+        self.assertEqual([e.event_id for e in desplazado.drenar_eventos()], con_uuid)
+
+    def test_ningun_evento_lleva_texto_ni_argumentos(self):
+        campos = [fld.name for fld in dataclasses.fields(m.Evento)]
+        self.assertEqual(campos, ["event_id", "ts", "provider", "account", "session_id", "event_type", "tool", "call_id", "status",
+                                  "model", "tok_in", "tok_cache_read", "tok_cache_write", "tok_out", "ctx", "dur_ms", "category"])
+        total = 0
+        for nombre in ("interactiva", "headless", "interrumpida", "compactada"):
+            with self.subTest(nombre):
+                s, f = self.fixture(nombre)
+                self.assertIn(CENTINELA_TEXTO, f.read_text())  # el fixture lo lleva en el prompt, la respuesta, un argumento o una salida
+                eventos = s.drenar_eventos()
+                total += len(eventos)
+                self.assertEqual([e for e in eventos if CENTINELA_TEXTO in repr(e)], [])
+        self.assertGreater(total, 20)
+
+    def test_api_error_pregunta_y_estado_final_emiten_su_evento_sin_texto(self):
+        pregunta = {"questions": [{"question": "SENTINELA-pregunta ¿sigo?", "options": [{"label": "SENTINELA-si"}]}]}
+        error_final = {"type": "assistant", "isApiErrorMessage": True, "message": {"content": [{"type": "text", "text": "SENTINELA-api"}]}}
+        s = self.seguir("s1", [user("x", ts=iso(T)), {"type": "system", "subtype": "api_error", "timestamp": iso(T + 1)},
+                               tool("q1", "AskUserQuestion", pregunta), resultado("q1"), error_final,
+                               user("otra", ts=iso(T + 5)), tool("f1", "StructuredOutput", {"estado": "bloqueado", "respuesta": "SENTINELA-r"}),
+                               user("otra", ts=iso(T + 9)), tool("f2", "StructuredOutput", {"estado": "SENTINELA-libre"})])
+        eventos = s.drenar_eventos()
+        self.assertEqual(self.secuencia(eventos), [
+            *self.INICIO, ("api_error", None, None, "error"), ("tool_call", "AskUserQuestion", "q1", None),
+            ("waiting_input", "AskUserQuestion", "q1", "pending"), ("tool_result", "AskUserQuestion", "q1", "ok"),
+            ("api_error", None, None, "error"), ("prompt", None, None, None), ("final_state", None, None, "bloqueado"), ("turn_end", None, None, None),
+            ("prompt", None, None, None), ("final_state", None, None, None), ("turn_end", None, None, None)])
+        self.assertEqual([e for e in eventos if CENTINELA_TEXTO in repr(e)], [])
+
+    def test_cada_herramienta_cae_en_su_categoria(self):
+        nombres = {"Read": "read", "Glob": "read", "Grep": "read", "Edit": "edit", "Write": "edit", "MultiEdit": "edit",
+                   "NotebookEdit": "edit", "Bash": "shell", "WebFetch": "web", "WebSearch": "web", "Agent": "agent", "Task": "agent",
+                   "mcp__servidor__consulta": "other", "TodoWrite": "other"}
+        s = self.seguir("s1", [user("x", ts=iso(T)), *[tool(f"t{i}", n) for i, n in enumerate(nombres)]])
+        self.assertEqual({e.tool: e.category for e in s.drenar_eventos() if e.event_type == "tool_call"}, nombres)
+
+    def test_los_eventos_llevan_la_cuenta_que_el_panel_fijo_despues_de_leer(self):
+        for cuenta, esperada in (("delegate", "delegate"), ("", None), (None, None)):
+            with self.subTest(cuenta=cuenta):
+                s, _ = self.fixture("headless")
+                s.cuenta_u = cuenta
+                self.assertEqual({e.account for e in s.drenar_eventos()}, {esperada})
+
+
+class FuentesDeSesiones(Base):
+    """La lista de fuentes por la que el panel descubre sesiones: hoy solo Claude Code."""
+
+    def test_la_fuente_de_claude_descubre_sesiones_y_subagentes_recientes_como_referencias(self):
+        self.carpeta_con_los_cinco_casos()
+        fuente = m.FuenteClaude()
+        self.assertEqual((fuente.provider, fuente.disponible()), ("anthropic", True))
+        refs = fuente.descubrir(time.time() - 600)
+        self.assertEqual(sorted(r.session_id for r in refs), sorted([*self.SESIONES.values(), "agent-a1b2c3"]))
+        for r in refs:
+            self.assertIsInstance(r, m.RefSesion)
+            self.assertEqual((r.provider, r.account, Path(r.locator).stem, r.mtime), ("anthropic", None, r.session_id, Path(r.locator).stat().st_mtime))
+        self.assertEqual(fuente.descubrir(time.time()), [])  # nada más nuevo que ahora
+
+    def test_un_transcript_viejo_se_descubre_solo_si_su_proceso_sigue_vivo(self):
+        f = self.sesion(RAIZ, [user("x")], edad_s=3 * 86400)
+        fuente = m.FuenteClaude()
+        desde = time.time() - 600
+        self.assertEqual(fuente.descubrir(desde), [])
+        self.assertEqual([r.locator for r in fuente.descubrir(desde, vivos={RAIZ})], [str(f)])
+        self.assertEqual(fuente.descubrir(desde, vivos={"otra-sesion"}), [])
+
+    def test_sin_carpeta_de_proyectos_la_fuente_no_esta_disponible_y_el_refresco_sigue(self):
+        m.PROJECTS = self.tmp / "no-existe"
+        fuente = m.FuenteClaude()
+        self.assertEqual((fuente.disponible(), fuente.descubrir(0)), (False, []))
+        p = m.Panel(30)
+        self.assertEqual(p.recolectar(), [])
+        self.assertEqual(p.recolectar(), [])
+
+    def test_el_panel_solo_ve_lo_que_descubren_sus_fuentes(self):
+        self.carpeta_con_los_cinco_casos()
+        solo = self.SESIONES["headless"]
+
+        class SoloUna(m.FuenteClaude):
+            def descubrir(self, desde_ts, vivos=()):
+                return [r for r in super().descubrir(desde_ts, vivos) if r.session_id == solo]
+        p = m.Panel(30)
+        p.fuentes = [SoloUna()]
+        self.assertEqual([it["sid"] for it in p.recolectar()], [solo])
+        p.fuentes = []
+        self.assertEqual(p.recolectar(), [])
+
+    def test_una_fuente_no_disponible_no_se_consulta_y_las_demas_siguen(self):
+        self.carpeta_con_los_cinco_casos()
+
+        class Ausente:
+            provider = "otro"
+            consultas = 0
+
+            def disponible(self):
+                return False
+
+            def descubrir(self, desde_ts, vivos=()):
+                Ausente.consultas += 1
+                raise AssertionError("no debería consultarse")
+        p = m.Panel(30)
+        p.fuentes = [Ausente(), *p.fuentes]
+        self.assertEqual(len(p.recolectar()), 5)
+        self.assertEqual(Ausente.consultas, 0)
+
+    def test_cada_item_y_cada_sesion_del_json_trae_su_proveedor(self):
+        self.carpeta_con_los_cinco_casos()
+        p = m.Panel(30)
+        items = p.recolectar()
+        self.assertEqual({it["proveedor"] for it in items}, {"anthropic"})
+        self.assertEqual({it["s"].proveedor for it in items}, {"anthropic"})
+        sesiones = m.snapshot(p)["sesiones"]
+        self.assertEqual((len(sesiones), {s["proveedor"] for s in sesiones}), (5, {"anthropic"}))
+        self.assertEqual(m.snapshot(p)["version"], 1)  # aditivo: el esquema no cambia de versión
+
+    def test_un_archivo_ilegible_tambien_trae_su_proveedor(self):
+        self.sesion(RAIZ, [user("x")])
+        p = m.Panel(30)
+        with mock.patch.object(m, "clasificar", side_effect=ValueError("roto")):
+            (it,) = p.recolectar()
+        self.assertEqual((it["est"], it["proveedor"]), ("ilegible", "anthropic"))
 
 
 class Recoleccion(Base):

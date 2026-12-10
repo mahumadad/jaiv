@@ -6,7 +6,7 @@ from jaiv import COSTO_MOSTRAR, HOME, SETUP_CADA_S, c
 from jaiv.textos import idioma, t
 from jaiv.config import abrir_estado, asegurar_estado, corta_home, cuentas, escribir_estado, setup
 from jaiv.identidad import (
-    Identidad, archivos_de_sesion, filas_registro, pids_de_claude, proceso_vivo, proyectos, ruta_run, vigente,
+    Identidad, archivos_de_sesion, filas_registro, pids_de_claude, proceso_vivo, ruta_run, vigente,
 )
 from jaiv.transcripts import corto, en_curso, limpio, termina_en_pregunta
 from jaiv.procesos import corriendo, padres_por_proceso, procesos_vivos
@@ -17,7 +17,7 @@ from jaiv.comun import (
     PARPADEO_S, SANGRIA, SPINNER, TERMINADAS_VISIBLES, TICK_S, TOKENS_PRESUPUESTO_S, VEL_MAX_MIN, dur, miles,
     minutos_txt, sparkline, umbral, ventana_txt,
 )
-from jaiv.fuentes.claude import Seguidor
+from jaiv.fuentes.claude import FuenteClaude, Seguidor, es_subagente
 from jaiv.ui import ANSI, ajustar, alarma_ui, ancho, envolver, est_ui, lim_ui, motivo_ui, pr_ui, recortar, tipo_ui
 from jaiv.estados import (
     ATENCION, GRUPO_COLOR, clasificar, estado_visual, glifo_de, motivos, pide_permiso, respuesta_worker,
@@ -67,6 +67,7 @@ class Panel:
         self.nace = {}  # sid → su lugar en el orden de lanzamiento, que no cambia mientras el panel está abierto
         self.hist_costo = collections.deque()  # (t, {sid: $}) de la ventana del gasto por hora (ventana_costo_s)
         self.setup = setup()
+        self.fuentes = [FuenteClaude()]  # de dónde salen las sesiones
         self.uso, self.memoria, self.agentes = Uso(self.setup), Memoria(self.setup), Agentes()
         self.prs = EstadoPR()
         self.maquinas, self.maq_armadas = Maquinas(self.setup), set()  # máquinas ya vistas: lo que traen al llegar no se avisa
@@ -128,14 +129,15 @@ class Panel:
         self.zoom, self.zoom_guardado = self.zoom_guardado, None
         return True
 
-    def seguidor(self, ruta, mapa):
+    def seguidor(self, ref, mapa):
+        ruta = Path(ref.locator)
         s = self.seg.get(ruta)
         if s is None:
-            s = self.seg[ruta] = Seguidor(ruta)
+            s = self.seg[ruta] = next(f for f in self.fuentes if f.provider == ref.provider).seguidor(ref)
         s.actualizar(mapa)
         return s
 
-    def _ilegible(self, f, sid, error, padre=None):
+    def _ilegible(self, f, sid, error, padre=None, proveedor=Seguidor.proveedor):
         """Lo que no se pudo interpretar se muestra como tal; el resto del panel sigue."""
         self.seg.pop(f, None)  # en la próxima vuelta se relee entero
         s = Seguidor(f)
@@ -144,7 +146,8 @@ class Panel:
         except OSError:
             pass
         return dict(sid=sid, s=s, cuenta="?", est="ilegible", grupo=4, alarmas=[], tipo="?", subs=0,
-                    desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="")
+                    desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="",
+                    proveedor=proveedor)
 
     def recargar_setup(self):
         """La config se relee cada minuto. Lo que ya leyó el panel sigue a su cuenta aunque cambie de nombre."""
@@ -189,26 +192,16 @@ class Panel:
         for _, padre, hijo, rol, carpeta in self.filas_padres:
             if rol != "reply":
                 padres[hijo] = (padre, rol, carpeta)
-        sesiones, subagentes_ = [], []
         # alejar el zoom de carriles trae también a los que terminaron antes; en 30 min manda -m
         ventana = max(self.ventana, (DIA if self.dia else ZOOMS[self.zoom])[0] * 60) if self.zoom or self.dia else self.ventana
-        for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir()):
-            if not d.is_dir():
-                continue
-            for patron, destino in (("*.jsonl", sesiones), ("*/subagents/agent-*.jsonl", subagentes_)):
-                for f in d.glob(patron):
-                    try:
-                        if ahora - f.stat().st_mtime < ventana:
-                            destino.append(f)
-                    except OSError:
-                        pass
         # un worker headless puede pasar más que la ventana sin escribir (esperando un CI): si su
         # proceso sigue vivo, se muestra igual
-        ya = {f.stem for f in sesiones}
-        for sid in set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos)) - ya:
-            sesiones.extend(f for p in proyectos() for f in p.glob(f"*/{sid}.jsonl"))
+        vivos = set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos))
+        refs = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - ventana, vivos)]
+        sesiones, subagentes_ = [r for r in refs if not es_subagente(r)], [r for r in refs if es_subagente(r)]
         vivos_por_sesion, subs_mtime, subs = {}, {}, []
-        for f in subagentes_:
+        for ref in subagentes_:
+            f = Path(ref.locator)
             try:
                 meta = json.loads(f.with_name(f.name.replace(".jsonl", ".meta.json")).read_text())
             except (OSError, ValueError):
@@ -222,15 +215,15 @@ class Panel:
                 subs_mtime[padre] = max(f.stat().st_mtime, subs_mtime.get(padre, 0))
             except OSError:
                 pass
-            subs.append((f, meta, padre))
-        claudes = pids_de_claude({f.stem: archivos[f.stem] for f in sesiones if f.stem in archivos})
+            subs.append((ref, meta, padre))
+        claudes = pids_de_claude({r.session_id: archivos[r.session_id] for r in sesiones if r.session_id in archivos})
         items, lanzado, quien = [], {}, Identidad(procesos, self.setup["cuentas"], filas)
         for ts, _, hijo, _, _ in self.filas_padres:
             lanzado[hijo] = max(ts, lanzado.get(hijo, 0))
-        for f in sesiones:
-            sid = f.stem
+        for ref in sesiones:
+            f, sid = Path(ref.locator), ref.session_id
             try:
-                s = self.seguidor(f, mapa)
+                s = self.seguidor(ref, mapa)
                 cuenta = quien.de(sid, s)
                 s.cuenta_u = cuenta.rstrip("?")
                 worker = sid in padres
@@ -261,13 +254,14 @@ class Panel:
                     and not corriendo(sid, procesos) else ""
                 items.append(dict(sid=sid, s=s, cuenta=cuenta, est=est, grupo=grupo, alarmas=alarmas,
                                   tipo=tipo, subs=vivos_por_sesion.get(sid, 0), desc="", padre=padre,
-                                  worker=worker, dir=carpeta, final=final, nombre=nombre))
+                                  worker=worker, dir=carpeta, final=final, nombre=nombre, proveedor=ref.provider))
             except Exception as error:  # un archivo raro no puede tumbar el panel (ni volver a tumbarlo al reabrir)
-                items.append(self._ilegible(f, sid, error))
+                items.append(self._ilegible(f, sid, error, proveedor=ref.provider))
         por_sid = {it["sid"]: it for it in items}
-        for f, meta, padre in subs:
+        for ref, meta, padre in subs:
+            f = Path(ref.locator)
             try:
-                s = self.seguidor(f, mapa)
+                s = self.seguidor(ref, mapa)
                 if meta.get("model"):
                     s.modelo = meta["model"].replace("claude-", "")
                 dueño = por_sid.get(padre)
@@ -280,9 +274,10 @@ class Panel:
                     est, grupo = "terminando", (0 if alarmas else 1)
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
-                                  subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final=""))
+                                  subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final="",
+                                  proveedor=ref.provider))
             except Exception as error:
-                items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre))
+                items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre, ref.provider))
         vivos = set(SID_ARGS.findall(procesos))
         for it in items:  # extra: está en pantalla solo por el zoom
             it["extra"] = ahora - it["s"].mtime >= self.ventana and it["sid"] not in vivos
@@ -904,24 +899,17 @@ class Panel:
         None = sin límite. Cada 60 s se vuelve a reconocer qué archivos hay."""
         ahora = time.time()
         if ahora - self._lista24[0] >= 60:
-            archivos = []
-            for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir() if d.is_dir()):
-                for patron in ("*.jsonl", "*/subagents/agent-*.jsonl"):
-                    for f in d.glob(patron):
-                        try:
-                            if ahora - f.stat().st_mtime < 86400:
-                                archivos.append(f)
-                        except OSError:
-                            pass
+            archivos = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - 86400)]
             self._lista24, self._visto24 = (ahora, archivos), set()
             self._ident24 = Identidad(en_curso(), self.setup["cuentas"], filas_registro())
             self._mapa24 = cuentas(self.setup["cuentas"])
         fin = None if presupuesto is None else time.perf_counter() + presupuesto
-        for f in self._lista24[1]:
+        for ref in self._lista24[1]:
+            f = Path(ref.locator)
             if f in self._visto24:
                 continue
             try:
-                self.seguidor(f, self._mapa24)
+                self.seguidor(ref, self._mapa24)
             except Exception:  # un archivo raro no tumba la vista
                 pass
             self._visto24.add(f)

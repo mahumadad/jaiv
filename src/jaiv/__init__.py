@@ -30,9 +30,11 @@ iniciada. La de una sesión sale de su session-owner, de <config>/sessions/<pid>
 vivo, de padres.tsv o de una carpeta projects propia ("nombre?"); sin nada de eso, "?".
 Idioma: `idioma` de la config manda; si no, LC_ALL, LC_MESSAGES o LANG (es* → español, otro valor → inglés); sin ninguno, español.
 """
-import codecs, fcntl, json, os, re, shlex, subprocess, sys, tempfile, time
+import codecs, fcntl, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Protocol
 
 try:
     import tomllib

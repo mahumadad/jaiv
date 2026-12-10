@@ -43,7 +43,9 @@ tests patch it there.
 | `src/jaiv/arbol.py` | `estado_worker()` and `render()`, the text behind `jaiv arbol` |
 | `src/jaiv/avisos.py` | `notificar()`, `comando_saltar()`, window titles |
 | `src/jaiv/comun.py` | layout constants, thresholds, themes, context windows, `miles()`, `dur()`, `sparkline()` |
-| `src/jaiv/fuentes/claude.py` | `Seguidor`: reads one transcript incrementally and keeps its live state |
+| `src/jaiv/eventos.py` | `Evento` and `Relacion` (the data contract: names, ids, counters and states, never text) and `id_evento()` |
+| `src/jaiv/fuentes/base.py` | `RefSesion` and the `Fuente` protocol: how a provider lists its sessions |
+| `src/jaiv/fuentes/claude.py` | `Seguidor`: reads one transcript incrementally, keeps its live state and queues its events (`drenar_eventos()`); `FuenteClaude`: finds the transcripts |
 | `src/jaiv/ui.py` | drawing primitives: `ancho()`, `ajustar()`, `recortar()`, `est_ui()` |
 | `src/jaiv/estados.py` | `clasificar()`, `desde_transcript()`, `segun_proceso()`: from a session to its visible state |
 | `src/jaiv/tarjetas.py` | `tarjeta()`, filters, orders, views, `severidad()` |
@@ -64,10 +66,11 @@ tests patch it there.
 Every cycle (`REFRESCO_S`) the live panel runs `Panel.recolectar()`:
 
 1. `setup()` and `cuentas()` give the accounts (from `config.toml` or auto-detected) and their config folders.
-2. It lists the transcripts modified within the window (`*.jsonl` and `subagents/agent-*.jsonl` under each account's
-   `projects/`), plus any older one whose headless worker process is still running.
+2. Each available source in `Panel.fuentes` (only `FuenteClaude` for now) lists its transcripts modified within the window
+   (`*.jsonl` and `subagents/agent-*.jsonl` under each account's `projects/`), plus any older one whose headless worker
+   process is still running. A source whose folder does not exist is skipped, not an error.
 3. For each one, a `Seguidor` reads the new bytes and updates its state (phase, context, tokens, model, last action,
-   subagents, failures).
+   subagents, failures). It also queues `Evento`s (`drenar_eventos()` hands them over); nothing reads them yet.
 4. `Identidad` decides the account; `proceso_vivo()` and `vigente()` decide whether a live `claude` process really belongs
    to the session; `eventos_hook()` and `necesita_de()` add what the hooks reported.
 5. `clasificar()` turns that into a visible state and a group (needs you, working, waiting for input, finished, idle).

@@ -30,9 +30,11 @@ iniciada. La de una sesión sale de su session-owner, de <config>/sessions/<pid>
 vivo, de padres.tsv o de una carpeta projects propia ("nombre?"); sin nada de eso, "?".
 Idioma: `idioma` de la config manda; si no, LC_ALL, LC_MESSAGES o LANG (es* → español, otro valor → inglés); sin ninguno, español.
 """
-import codecs, fcntl, json, os, re, shlex, subprocess, sys, tempfile, time
+import codecs, fcntl, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Protocol
 
 try:
     import tomllib
@@ -2298,8 +2300,82 @@ def anota_ventana(modelo, pre):
         pass  # sin dónde escribir se pierde lo aprendido, no el panel
 
 
+@dataclass(frozen=True)
+class Evento:
+    """Un hecho de una sesión. Solo trae nombres, contadores, horas y estados: nunca el texto de un mensaje, un argumento
+    ni una salida. event_id sale de una clave natural, así que leer dos veces lo mismo da los mismos ids."""
+    event_id: str
+    ts: float            # epoch del evento según la fuente
+    provider: str
+    account: str | None
+    session_id: str
+    event_type: str      # session_start prompt response tool_call tool_result turn_end interrupted api_error compaction waiting_input final_state
+    tool: str | None = None      # nombre de la herramienta; nunca sus argumentos
+    call_id: str | None = None   # une tool_call con tool_result
+    status: str | None = None    # ok | error | denied | interrupted | pending; en final_state, el estado del worker (terminado | pregunta | bloqueado)
+    model: str | None = None
+    tok_in: int | None = None
+    tok_cache_read: int | None = None
+    tok_cache_write: int | None = None
+    tok_out: int | None = None
+    ctx: int | None = None       # contexto usado tras la respuesta
+    dur_ms: int | None = None
+    category: str | None = None  # edit | read | shell | web | agent | other
+
+
+@dataclass(frozen=True)
+class Relacion:
+    """El padre de una sesión y de dónde se sabe. origin: native | registry | env | process | agent_view."""
+    provider: str
+    child_session_id: str
+    parent_provider: str
+    parent_session_id: str
+    origin: str
+    confidence: str      # high | medium | low
+
+
+def id_evento(*partes):
+    """sha256 (truncado) de la clave natural de un evento: proveedor, sesión y lo que lo distingue dentro de ella."""
+    return hashlib.sha256("|".join(map(str, partes)).encode()).hexdigest()[:32]
+@dataclass(frozen=True)
+class RefSesion:
+    """Una sesión que una fuente encontró, antes de leerla."""
+    provider: str            # "anthropic"
+    account: str | None      # nombre de la [[cuenta]]; None si la fuente no lo sabe
+    session_id: str
+    locator: str             # ruta del transcript
+    mtime: float
+
+
+class Fuente(Protocol):
+    provider: str
+
+    def disponible(self) -> bool:
+        """¿Hay algo que leer? Sin carpeta ni base es False; nunca una excepción."""
+
+    def descubrir(self, desde_ts: float, vivos=()) -> list[RefSesion]:
+        """Las sesiones tocadas después de desde_ts y, aunque no, las de `vivos` (ids con un proceso vivo)."""
+
+    def seguidor(self, ref: RefSesion):
+        """El estado vivo de una sesión: el contrato que lee Panel."""
+
+    def relaciones(self) -> list:
+        """Padre-hijo que el propio proveedor declara."""
+
+    def uso(self, account: str) -> dict | None:
+        """Los límites del plan, si la fuente los trae."""
+CATEGORIAS = {"Read": "read", "Glob": "read", "Grep": "read", "Bash": "shell", "WebFetch": "web", "WebSearch": "web",
+              "Agent": "agent", "Task": "agent"}
+ESTADOS_WORKER = ("terminado", "pregunta", "bloqueado")  # lo único que de un StructuredOutput llega a un evento
+
+
+def categoria_de(herramienta):
+    return "edit" if herramienta in EDITA else CATEGORIAS.get(herramienta, "other")
+
+
 class Seguidor:
     """Lee un transcript de forma incremental (solo lo nuevo en cada vuelta) y deduce su fase."""
+    proveedor = "anthropic"
 
     def __init__(self, ruta):
         self.ruta, self.offset, self.resto = ruta, 0, b""
@@ -2349,6 +2425,10 @@ class Seguidor:
         self.n_usos, self.compact_ts = 0, []                 # respuestas con usage; cuándo se compactó
         self.t_trabajo, self.t_pregunta, self.t_permiso, self._esp_turno, self._turno_contado, self._esp_fin = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         self.n_preguntas, self.n_denegados, self.fallos_tool = 0, 0, collections.Counter()
+        self._por_entregar = {}   # event_id → Evento aún sin drenar; una respuesta que sigue creciendo reemplaza a la anterior
+        self._linea, self._uid = 0, ""  # dónde empieza la línea que se lee y cómo se llama su entrada en los eventos (uuid u offset)
+        self._iniciada = False    # ya emitió session_start
+        self._final_ids = set()   # tool_use_id de StructuredOutput: su resultado no es un tool_result
 
     def umbral(self, nombre):
         return umbral(nombre, self.cuenta_u)
@@ -2369,7 +2449,9 @@ class Seguidor:
             self.offset = fh.tell()
         lineas = datos.split(b"\n")
         self.resto = lineas.pop()
+        pos = self.offset - len(datos)  # dónde empieza la primera línea completa
         for ln in lineas:
+            self._linea, pos = pos, pos + len(ln) + 1
             try:
                 self._entrada(json.loads(ln), mapa)
             except (ValueError, AttributeError, TypeError):
@@ -2384,6 +2466,30 @@ class Seguidor:
                 self._por_id.pop(next(iter(self._por_id)))
         return n
 
+    def _emite(self, tipo, ts, bloque="", **campos):
+        """Anota un evento de la entrada que se lee. La clave natural es su uuid (o su posición en el archivo si no lo trae) y el
+        bloque dentro de ella; nunca lleva texto: solo nombres, ids, contadores y estados."""
+        eid = id_evento(self.proveedor, self.ruta.stem, self._uid, tipo, bloque)
+        self._por_entregar[eid] = Evento(eid, ts or self.mtime, self.proveedor, None, self.ruta.stem, tipo, **campos)
+
+    def _respuesta(self, ts, msg, contadores):
+        """Una respuesta llega en varias líneas con el mismo message.id: queda un response con los contadores mayores."""
+        eid = id_evento(self.proveedor, self.ruta.stem, msg.get("id") or self._uid, "response")
+        antes = self._por_entregar.get(eid)
+        n = tuple(max(a, b or 0) for a, b in zip(contadores, (antes.tok_in, antes.tok_cache_read, antes.tok_cache_write, antes.tok_out))) \
+            if antes else contadores
+        modelo = msg.get("model")
+        self._por_entregar[eid] = Evento(eid, antes.ts if antes else ts or self.mtime, self.proveedor, None, self.ruta.stem, "response",
+                                         model=modelo if isinstance(modelo, str) and not modelo.startswith("<") else None,
+                                         tok_in=n[0], tok_cache_read=n[1], tok_cache_write=n[2], tok_out=n[3], ctx=sum(n[:3]))
+
+    def drenar_eventos(self):
+        """Los eventos desde la última vez, en orden, con la cuenta que el panel fijó a esta sesión; la lista queda vacía."""
+        cuenta = self.cuenta_u or None
+        eventos = [replace(e, account=cuenta) for e in self._por_entregar.values()]
+        self._por_entregar.clear()
+        return eventos
+
     @property
     def eventos(self):
         return [(n["ts"], n["tipo"], n["texto"]) for n in self.nodos]
@@ -2394,6 +2500,7 @@ class Seguidor:
             if hash(uid) in self._uuids:
                 return
             self._uuids.add(hash(uid))
+        self._uid = uid if isinstance(uid, str) else f"@{self._linea}"
         tipo_e = e.get("type")
         ts = ts_epoch(e.get("timestamp"))
         if ts and not self.inicio:
@@ -2423,9 +2530,11 @@ class Seguidor:
             if sub == "api_error":
                 self.api_reintentos += 1
                 self.fase = "api_error"
+                self._emite("api_error", ts, status="error")
                 self._nodo(ts, "!", t("est.api"))
             elif sub == "compact_boundary":
                 self.compactaciones += 1
+                self._emite("compaction", ts)
                 self.compact_ts.append(ts or self.mtime)
                 self.ctx_fin.clear()  # el contexto vuelve a empezar: el ritmo de antes ya no sirve
                 self.ctx_hist.clear()
@@ -2442,6 +2551,9 @@ class Seguidor:
             self._terminadas(e.get("content"))
         if tipo_e not in ("user", "assistant"):
             return
+        if not self._iniciada:
+            self._iniciada = True
+            self._emite("session_start", ts)
         self.cwd = e.get("cwd") or self.cwd
         self.cwd_inicial = self.cwd_inicial or self.cwd
         self.entry = e.get("entrypoint") or self.entry
@@ -2453,7 +2565,7 @@ class Seguidor:
             self._terminadas(content)
             if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
                 ids = set()
-                for b in content:
+                for i, b in enumerate(content):
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         ids.add(b.get("tool_use_id"))
                         info = self.pend_info.get(b.get("tool_use_id"))
@@ -2467,6 +2579,11 @@ class Seguidor:
                         if info and ts:
                             self._espera_de(info, ts)
                         n = self._por_id.get(b.get("tool_use_id"))
+                        if b.get("tool_use_id") not in self._final_ids:
+                            estado = "denied" if b.get("is_error") and DENEGADO.search(crudo) else "error" if b.get("is_error") else "ok"
+                            self._emite("tool_result", ts, i, tool=info[0] if info else None, call_id=b.get("tool_use_id"), status=estado,
+                                        dur_ms=int((ts - n["t0"]) * 1000) if ts and n and n.get("t0") and ts >= n["t0"] else None,
+                                        category=categoria_de(info[0]) if info else None)
                         if n:
                             n["fin"], n["error"] = ts or time.time(), bool(b.get("is_error"))
                             n["medido"] = bool(ts and n.get("t0"))
@@ -2510,6 +2627,7 @@ class Seguidor:
             if txt.startswith("[Request interrupted"):
                 self.fase, self.t_fin = "interrumpida", 0.0
                 self._nodo(ts, "⏹", "interrumpida")
+                self._emite("interrupted", ts, status="interrupted")
                 return
             if self.t_fin and ts and 0 < ts - self.t_fin <= ESPERA_HUMANA_MAX_S:
                 self.espera_humana += ts - self.t_fin
@@ -2518,6 +2636,7 @@ class Seguidor:
             self.input = self.input or corto(txt, 300)
             self.primer = self.primer or txt[:2000]
             self.prompts.append((ts or self.mtime, txt[:8000]))
+            self._emite("prompt", ts)
             self.comp["prompts"] += len(txt.encode())
             self.fase, self.t_turno, self._esp_turno = "pensando", ts or time.time(), 0.0
             self.racha = 0  # repetir una herramienta porque lo pediste de nuevo no es un loop
@@ -2539,6 +2658,7 @@ class Seguidor:
             self._tok_msg = (msg.get("id"), tuple(max(n, v) for n, v in zip(nuevo, visto)))
             for k, d in zip(self.tok, sube):
                 self.tok[k] += d
+            self._respuesta(ts, msg, self._tok_msg[1])
             self.out = self.tok["out"]
             if ts and any(sube):
                 self.tok_franja[int(ts // TOK_FRANJA_S)] += sum(sube)
@@ -2547,7 +2667,7 @@ class Seguidor:
                 while ts - self.ctx_hist[0][0] > ventana_mayor("ventana_ctx_s"):  # lo que no entra en ninguna ventana no se guarda
                     self.ctx_hist.popleft()
         cierre = False
-        for b in content if isinstance(content, list) else ():
+        for i, b in enumerate(content if isinstance(content, list) else ()):
             if b.get("type") == "text" and (b.get("text") or "").strip() not in ("", RUIDO):
                 self.texto = corto(b["text"], 300)
                 self.texto_entero = b["text"].strip()[:8000]
@@ -2562,6 +2682,9 @@ class Seguidor:
                     self.razon_oculta += 1  # Claude Code guarda solo la firma cifrada
             elif b.get("type") == "tool_use" and b.get("name") == "StructuredOutput":
                 cierre = True  # respuesta final de un headless (delegate): no es trabajo pendiente
+                self._final_ids.add(b.get("id"))
+                estado = b["input"].get("estado") if isinstance(b.get("input"), dict) else None
+                self._emite("final_state", ts, i, status=estado if estado in ESTADOS_WORKER else None)
                 self._nodo(ts, "✓", t("nodo.final"))["k"] = self.n_finales  # orden absoluto, no el de la cola
                 self.n_finales += 1
             elif b.get("type") == "tool_use":
@@ -2601,9 +2724,13 @@ class Seguidor:
                 paso["t0"], paso["comando"] = ts, "command" in inp  # t0: 0 si el transcript no trae la hora
                 maximo = inp.get("timeout")  # declarar un máximo largo no prueba que espere: lo prueba haber tardado
                 paso["declara"] = paso["comando"] and isinstance(maximo, (int, float)) and maximo > SONDEO_S * 1000
+                self._emite("tool_call", ts, i, tool=nombre, call_id=b.get("id"), category=categoria_de(nombre))
+                if nombre in ("AskUserQuestion", "ExitPlanMode"):
+                    self._emite("waiting_input", ts, i, tool=nombre, call_id=b.get("id"), status="pending")
         stop = msg.get("stop_reason")
         if e.get("isApiErrorMessage"):  # el turno murió: lo que estuviera pendiente ya no llega
             self.api_fallos += 1
+            self._emite("api_error", ts, status="error")
             self.pendientes.clear()
             self.pend_cmd.clear()
             self.pend_info.clear()
@@ -2641,6 +2768,8 @@ class Seguidor:
         return any(sondea) and all(s or n["fin"] is None for s, n in zip(sondea, racha))
 
     def _cierra_turno(self, ts):
+        if self.fase != "fin":  # el fin llega dos veces (respuesta y turn_duration): un solo turn_end
+            self._emite("turn_end", ts, dur_ms=int((ts - self.t_turno) * 1000) if ts and self.t_turno and ts >= self.t_turno else None)
         self.fase, self.t_fin = "fin", ts or self.t_fin
         self._cuenta_turno(ts)
 
@@ -2770,6 +2899,50 @@ class Seguidor:
     def frac_ctx(self):
         return self.ctx / self.ventana_ctx
 
+
+def es_subagente(ref):
+    return Path(ref.locator).parent.name == "subagents"
+
+
+class FuenteClaude:
+    """Las sesiones de Claude Code: <config>/projects/*/<id>.jsonl y, de cada una, sus subagentes (<id>/subagents/agent-*.jsonl)."""
+    provider = "anthropic"
+
+    def disponible(self):
+        return any(p.is_dir() for p in proyectos())
+
+    def descubrir(self, desde_ts, vivos=()):
+        """Los transcripts escritos después de desde_ts y, aunque lleven más sin escribir (un worker esperando un CI), los de las
+        sesiones de `vivos`: ids con un claude vivo."""
+        refs = []
+        for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir()):
+            if not d.is_dir():
+                continue
+            for patron in ("*.jsonl", "*/subagents/agent-*.jsonl"):
+                for f in d.glob(patron):
+                    try:
+                        mtime = f.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mtime > desde_ts:
+                        refs.append(RefSesion(self.provider, None, f.stem, str(f), mtime))
+        ya = {r.session_id for r in refs}
+        for sid in set(vivos) - ya:
+            for f in (f for p in proyectos() for f in p.glob(f"*/{sid}.jsonl")):
+                try:
+                    refs.append(RefSesion(self.provider, None, f.stem, str(f), f.stat().st_mtime))
+                except OSError:
+                    continue
+        return refs
+
+    def seguidor(self, ref):
+        return Seguidor(Path(ref.locator))
+
+    def relaciones(self):
+        return []
+
+    def uso(self, account):
+        return None  # los límites del plan los lee Uso con /usage
 
 def ancho(s):
     return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
@@ -4117,6 +4290,7 @@ class Panel:
         self.nace = {}  # sid → su lugar en el orden de lanzamiento, que no cambia mientras el panel está abierto
         self.hist_costo = collections.deque()  # (t, {sid: $}) de la ventana del gasto por hora (ventana_costo_s)
         self.setup = setup()
+        self.fuentes = [FuenteClaude()]  # de dónde salen las sesiones
         self.uso, self.memoria, self.agentes = Uso(self.setup), Memoria(self.setup), Agentes()
         self.prs = EstadoPR()
         self.maquinas, self.maq_armadas = Maquinas(self.setup), set()  # máquinas ya vistas: lo que traen al llegar no se avisa
@@ -4178,14 +4352,15 @@ class Panel:
         self.zoom, self.zoom_guardado = self.zoom_guardado, None
         return True
 
-    def seguidor(self, ruta, mapa):
+    def seguidor(self, ref, mapa):
+        ruta = Path(ref.locator)
         s = self.seg.get(ruta)
         if s is None:
-            s = self.seg[ruta] = Seguidor(ruta)
+            s = self.seg[ruta] = next(f for f in self.fuentes if f.provider == ref.provider).seguidor(ref)
         s.actualizar(mapa)
         return s
 
-    def _ilegible(self, f, sid, error, padre=None):
+    def _ilegible(self, f, sid, error, padre=None, proveedor=Seguidor.proveedor):
         """Lo que no se pudo interpretar se muestra como tal; el resto del panel sigue."""
         self.seg.pop(f, None)  # en la próxima vuelta se relee entero
         s = Seguidor(f)
@@ -4194,7 +4369,8 @@ class Panel:
         except OSError:
             pass
         return dict(sid=sid, s=s, cuenta="?", est="ilegible", grupo=4, alarmas=[], tipo="?", subs=0,
-                    desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="")
+                    desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="",
+                    proveedor=proveedor)
 
     def recargar_setup(self):
         """La config se relee cada minuto. Lo que ya leyó el panel sigue a su cuenta aunque cambie de nombre."""
@@ -4239,26 +4415,16 @@ class Panel:
         for _, padre, hijo, rol, carpeta in self.filas_padres:
             if rol != "reply":
                 padres[hijo] = (padre, rol, carpeta)
-        sesiones, subagentes_ = [], []
         # alejar el zoom de carriles trae también a los que terminaron antes; en 30 min manda -m
         ventana = max(self.ventana, (DIA if self.dia else ZOOMS[self.zoom])[0] * 60) if self.zoom or self.dia else self.ventana
-        for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir()):
-            if not d.is_dir():
-                continue
-            for patron, destino in (("*.jsonl", sesiones), ("*/subagents/agent-*.jsonl", subagentes_)):
-                for f in d.glob(patron):
-                    try:
-                        if ahora - f.stat().st_mtime < ventana:
-                            destino.append(f)
-                    except OSError:
-                        pass
         # un worker headless puede pasar más que la ventana sin escribir (esperando un CI): si su
         # proceso sigue vivo, se muestra igual
-        ya = {f.stem for f in sesiones}
-        for sid in set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos)) - ya:
-            sesiones.extend(f for p in proyectos() for f in p.glob(f"*/{sid}.jsonl"))
+        vivos = set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos))
+        refs = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - ventana, vivos)]
+        sesiones, subagentes_ = [r for r in refs if not es_subagente(r)], [r for r in refs if es_subagente(r)]
         vivos_por_sesion, subs_mtime, subs = {}, {}, []
-        for f in subagentes_:
+        for ref in subagentes_:
+            f = Path(ref.locator)
             try:
                 meta = json.loads(f.with_name(f.name.replace(".jsonl", ".meta.json")).read_text())
             except (OSError, ValueError):
@@ -4272,15 +4438,15 @@ class Panel:
                 subs_mtime[padre] = max(f.stat().st_mtime, subs_mtime.get(padre, 0))
             except OSError:
                 pass
-            subs.append((f, meta, padre))
-        claudes = pids_de_claude({f.stem: archivos[f.stem] for f in sesiones if f.stem in archivos})
+            subs.append((ref, meta, padre))
+        claudes = pids_de_claude({r.session_id: archivos[r.session_id] for r in sesiones if r.session_id in archivos})
         items, lanzado, quien = [], {}, Identidad(procesos, self.setup["cuentas"], filas)
         for ts, _, hijo, _, _ in self.filas_padres:
             lanzado[hijo] = max(ts, lanzado.get(hijo, 0))
-        for f in sesiones:
-            sid = f.stem
+        for ref in sesiones:
+            f, sid = Path(ref.locator), ref.session_id
             try:
-                s = self.seguidor(f, mapa)
+                s = self.seguidor(ref, mapa)
                 cuenta = quien.de(sid, s)
                 s.cuenta_u = cuenta.rstrip("?")
                 worker = sid in padres
@@ -4311,13 +4477,14 @@ class Panel:
                     and not corriendo(sid, procesos) else ""
                 items.append(dict(sid=sid, s=s, cuenta=cuenta, est=est, grupo=grupo, alarmas=alarmas,
                                   tipo=tipo, subs=vivos_por_sesion.get(sid, 0), desc="", padre=padre,
-                                  worker=worker, dir=carpeta, final=final, nombre=nombre))
+                                  worker=worker, dir=carpeta, final=final, nombre=nombre, proveedor=ref.provider))
             except Exception as error:  # un archivo raro no puede tumbar el panel (ni volver a tumbarlo al reabrir)
-                items.append(self._ilegible(f, sid, error))
+                items.append(self._ilegible(f, sid, error, proveedor=ref.provider))
         por_sid = {it["sid"]: it for it in items}
-        for f, meta, padre in subs:
+        for ref, meta, padre in subs:
+            f = Path(ref.locator)
             try:
-                s = self.seguidor(f, mapa)
+                s = self.seguidor(ref, mapa)
                 if meta.get("model"):
                     s.modelo = meta["model"].replace("claude-", "")
                 dueño = por_sid.get(padre)
@@ -4330,9 +4497,10 @@ class Panel:
                     est, grupo = "terminando", (0 if alarmas else 1)
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
-                                  subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final=""))
+                                  subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final="",
+                                  proveedor=ref.provider))
             except Exception as error:
-                items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre))
+                items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre, ref.provider))
         vivos = set(SID_ARGS.findall(procesos))
         for it in items:  # extra: está en pantalla solo por el zoom
             it["extra"] = ahora - it["s"].mtime >= self.ventana and it["sid"] not in vivos
@@ -4954,24 +5122,17 @@ class Panel:
         None = sin límite. Cada 60 s se vuelve a reconocer qué archivos hay."""
         ahora = time.time()
         if ahora - self._lista24[0] >= 60:
-            archivos = []
-            for d in (d for p in proyectos() if p.is_dir() for d in p.iterdir() if d.is_dir()):
-                for patron in ("*.jsonl", "*/subagents/agent-*.jsonl"):
-                    for f in d.glob(patron):
-                        try:
-                            if ahora - f.stat().st_mtime < 86400:
-                                archivos.append(f)
-                        except OSError:
-                            pass
+            archivos = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - 86400)]
             self._lista24, self._visto24 = (ahora, archivos), set()
             self._ident24 = Identidad(en_curso(), self.setup["cuentas"], filas_registro())
             self._mapa24 = cuentas(self.setup["cuentas"])
         fin = None if presupuesto is None else time.perf_counter() + presupuesto
-        for f in self._lista24[1]:
+        for ref in self._lista24[1]:
+            f = Path(ref.locator)
             if f in self._visto24:
                 continue
             try:
-                self.seguidor(f, self._mapa24)
+                self.seguidor(ref, self._mapa24)
             except Exception:  # un archivo raro no tumba la vista
                 pass
             self._visto24.add(f)
@@ -6350,7 +6511,7 @@ def snapshot(p):
                  "familia": it["raiz"] if it["fam"] else None, "worker": it["worker"],
                  "corriendo": bool(it["worker"] and corriendo(it["sid"], procesos)), "pregunta": p.por_responder(it),
                  "final": it["final"], "accion": it["s"].accion, "actividad": it["s"].mtime, "inicio": it["s"].inicio or None,
-                 "modelo": it["s"].modelo, "ctx": it["s"].ctx, "costo": it["s"].costo if COSTO_MOSTRAR else None, "prs": it["s"].prs, "modo": it["s"].modo}
+                 "proveedor": it["proveedor"], "modelo": it["s"].modelo, "ctx": it["s"].ctx, "costo": it["s"].costo if COSTO_MOSTRAR else None, "prs": it["s"].prs, "modo": it["s"].modo}
                 for it in p.items if "maquina" not in it]
     return {"version": SNAPSHOT_VERSION, "ts": time.time(),
             "cuentas": [{"nombre": x["nombre"], "uso": uso.get(x["nombre"])} for x in p.setup["cuentas"]], "sesiones": sesiones}

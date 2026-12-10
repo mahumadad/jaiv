@@ -24,6 +24,8 @@ MODULOS = [
     "arbol.py",
     "avisos.py",
     "comun.py",
+    "eventos.py",
+    "fuentes/base.py",
     "fuentes/claude.py",
     "ui.py",
     "estados.py",

@@ -313,7 +313,8 @@ Each session: `id`, `nombre` (title), `cwd`, `rama`, `cuenta`, `tipo`, `estado`,
 2 waits for input, 3 finished, 4 idle), `alarmas` (list), `padre` (id or `null`), `familia` (root id or `null`),
 `worker` (bool), `corriendo` (bool, a worker with a live process), `pregunta` (full pending question or `null`),
 `final`, `accion`, `actividad` (epoch of the last write), `inicio` (epoch or `null`), `modelo`, `ctx` (tokens),
-`costo` (API price or `null`), `prs` (list of PR numbers), `modo`. Keys may be added in version 1; none are removed.
+`costo` (API price or `null`), `prs` (list of PR numbers), `modo`, `proveedor` (who runs the session: `"anthropic"` for Claude Code).
+Keys may be added in version 1; none are removed.
 
 With the machines feature, `ssh` is the second thing that leaves your machine.
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `--json` sessions carry `proveedor` (`"anthropic"`).
+- Internal: the panel finds sessions through a list of sources, and each session follower queues events (no text, no
+  arguments) for a future history store.
+
+### Fixed
+- A config file that exists but cannot be read (permissions) now turns the actions off, like a broken one.
+
 ## 0.2.0 — 2026-12-09
 
 ### Changed

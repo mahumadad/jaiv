@@ -110,7 +110,7 @@ def snapshot(p):
                  "familia": it["raiz"] if it["fam"] else None, "worker": it["worker"],
                  "corriendo": bool(it["worker"] and corriendo(it["sid"], procesos)), "pregunta": p.por_responder(it),
                  "final": it["final"], "accion": it["s"].accion, "actividad": it["s"].mtime, "inicio": it["s"].inicio or None,
-                 "modelo": it["s"].modelo, "ctx": it["s"].ctx, "costo": it["s"].costo if COSTO_MOSTRAR else None, "prs": it["s"].prs, "modo": it["s"].modo}
+                 "proveedor": it["proveedor"], "modelo": it["s"].modelo, "ctx": it["s"].ctx, "costo": it["s"].costo if COSTO_MOSTRAR else None, "prs": it["s"].prs, "modo": it["s"].modo}
                 for it in p.items if "maquina" not in it]
     return {"version": SNAPSHOT_VERSION, "ts": time.time(),
             "cuentas": [{"nombre": x["nombre"], "uso": uso.get(x["nombre"])} for x in p.setup["cuentas"]], "sesiones": sesiones}
