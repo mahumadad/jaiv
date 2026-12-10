@@ -39,7 +39,7 @@ try:
 except ImportError:  # Python < 3.11: la config va en config.json
     tomllib = None
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 HOME = Path.home()
 CONFIG = HOME / ".config/jaiv/config.toml"
 # None: salen de las cuentas. Las variables fijan una sola carpeta.

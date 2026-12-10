@@ -1,0 +1,35 @@
+# Changelog
+
+## 0.2.0 — 2026-12-09
+
+### Changed
+- License is now MIT (was GPL-3.0).
+- The source lives in `src/jaiv/`; the single-file `jaiv` is generated from it with `tools/amalgamar.py`
+  and is byte-identical to what the modules contain. See `ARCHITECTURE.md`.
+- The card grid keeps launch order by default, so a card no longer jumps when its state changes
+  (`o` still cycles through state, cost, context and other orders).
+
+### Added
+- English UI with language selection.
+- Remote machines over ssh.
+- Orchestration metrics: context velocity, friction, wall time.
+- `--version`, bash and zsh completions, and a man page.
+- Lanes: a now marker, night shading and remembered zoom.
+- Accounts header with provider mark, name and plan (read from `oauthAccount.planDisplayName`).
+- `[costo] mostrar = false` hides every money figure, for subscription users.
+- Read-only mode: `--solo-lectura` or `[acciones] activas = false`.
+- CI on Linux and macOS, accessible screenshots, the `padres.tsv` spec.
+
+### Fixed
+- The needs-you tray trusts Claude Code's own session status, avoiding false alarms.
+- The cost-per-hour rate is computed per session and is never negative.
+
+### Security
+- Only the account name is kept from process environments, never raw values.
+- State folder is 0700 and its files 0600.
+- Stopping a worker checks its start time as well as its pid.
+- A config that fails to parse turns worker actions off.
+
+## 0.1.0
+
+- First public version.
