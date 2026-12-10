@@ -743,6 +743,13 @@ class ContratoDelSeguidor(Base):
         self.assertEqual(medidos, [("claude-opus-5-5", 3, 0, 5000, 45, 5003), ("claude-opus-5-5", 4, 5000, 300, 60, 5304),
                                    ("claude-opus-5-5", 4, 5300, 100, 30, 5404), ("claude-opus-5-5", 5, 5400, 80, 40, 5485)])
 
+    def test_una_linea_repetida_con_contadores_menores_no_baja_los_de_la_respuesta_aunque_otra_se_haya_colado_en_medio(self):
+        s = self.seguir("s1", [user("x", ts=iso(T)), con_uso("m1", iso(T + 1), inp=3, cr=100, cc=5000, out=45),
+                               con_uso("m2", iso(T + 2), inp=1, out=5), con_uso("m1", iso(T + 3), inp=2, cr=100, cc=4000, out=20)])
+        respuestas = {e.event_id: e for e in s.drenar_eventos() if e.event_type == "response"}
+        self.assertEqual(sorted((e.tok_in, e.tok_cache_read, e.tok_cache_write, e.tok_out, e.ctx) for e in respuestas.values()),
+                         [(1, 0, 0, 5, 1), (3, 100, 5000, 45, 5103)])
+
     def test_la_respuesta_que_sigue_creciendo_despues_de_drenar_vuelve_con_el_mismo_id_y_los_contadores_mayores(self):
         f = self.sesion("s1", [user("x", ts=iso(T)), con_uso("m1", iso(T + 1), inp=3, cc=5000, out=20)])
         s = m.Seguidor(f)
@@ -824,6 +831,17 @@ class ContratoDelSeguidor(Base):
             ("prompt", None, None, None), ("final_state", None, None, None), ("turn_end", None, None, None)])
         self.assertEqual([e for e in eventos if CENTINELA_TEXTO in repr(e)], [])
 
+    def test_un_permiso_denegado_es_denied_y_cualquier_otro_error_es_error(self):
+        s = self.seguir("s1", [user("x"), tool("t1", "Bash", {"command": "rm x"}),
+                               resultado_con("t1", "The user doesn't want to proceed with this tool use. The tool use was rejected.", error=True),
+                               tool("t2", "Bash", {"command": "false"}), resultado_con("t2", "exit 1", error=True)])
+        self.assertEqual([e.status for e in s.drenar_eventos() if e.event_type == "tool_result"], ["denied", "error"])
+
+    def test_pedir_que_apruebes_el_plan_tambien_es_esperar_tu_respuesta(self):
+        s = self.seguir("s1", [user("x"), tool("p1", "ExitPlanMode", {"plan": "SENTINELA-plan"})])
+        self.assertEqual(self.secuencia([e for e in s.drenar_eventos() if e.event_type == "waiting_input"]),
+                         [("waiting_input", "ExitPlanMode", "p1", "pending")])
+
     def test_cada_herramienta_cae_en_su_categoria(self):
         nombres = {"Read": "read", "Glob": "read", "Grep": "read", "Edit": "edit", "Write": "edit", "MultiEdit": "edit",
                    "NotebookEdit": "edit", "Bash": "shell", "WebFetch": "web", "WebSearch": "web", "Agent": "agent", "Task": "agent",
@@ -904,7 +922,7 @@ class FuentesDeSesiones(Base):
         self.carpeta_con_los_cinco_casos()
         raiz, headless, interrumpida = (self.SESIONES[n] for n in ("interactiva", "headless", "interrumpida"))
         (self.runs / "padres.tsv").write_text(
-            f"{hace(100)}\t{raiz}\t{headless}\timplementar\t/r\n{hace(90)}\t{raiz}\t{headless}\treply\t/r\n"
+            f"{hace(100)}\t{raiz}\t{headless}\timplementar\t/r\n{hace(90)}\t{interrumpida}\t{headless}\treply\t/r\n"
             f"{hace(80)}\tsin-padre\t{interrumpida}\timplementar\t/r\n")  # un reply no es una relación, sin-padre no es nadie
         fuente = m.FuenteClaude()
         fuente.descubrir(time.time() - 600)
@@ -5358,14 +5376,14 @@ class IdentidadDeCuenta(ConCuentas):
         entorno = lambda sid: f"HOME={self.home} CLAUDE_CONFIG_DIR={self.s_dir} CLAUDE_CODE_SESSION_ID={sid} TERM=x"
         procesos = [(5001, 1, f"claude -p tarea --session-id {RAIZ}", entorno("otra")),  # con archivo de sesión: se pregunta por su pid
                     (5002, 1, f"claude -p tarea --resume {HIJO}", entorno(RAIZ)),  # sin él: la cuenta y el padre salen de su entorno
-                    (5003, 1, "/usr/bin/sleep 600", "HOME=/h")]
+                    (5003, 1, "/usr/bin/sleep 600", "HOME=/h")]  # su pid quedó en el archivo de HIJO2: un pid reciclado no es un claude
         carpeta, log = self.tmp / "ps-que-cuenta", self.tmp / "llamadas-a-ps"
         carpeta.mkdir()
         salidas = {"-axo args": [a for _, _, a, _ in procesos],
                    "-axww -o pid=,ppid=,args=": [f"{p} {pp} {a}" for p, pp, a, _ in procesos],
                    "-axEww -o pid=,args=": [f"{p} {a} {e}" for p, _, a, e in procesos],
                    "-axEww -o args=": [f"{a} {e}" for _, _, a, e in procesos],
-                   "-ww -o pid=,args= -p 5001": [f"5001 {procesos[0][2]}"]}
+                   "-ww -o pid=,args= -p 5001,5003": [f"5001 {procesos[0][2]}", f"5003 {procesos[2][2]}"]}
         casos = ""
         for i, (pedido, lineas) in enumerate(salidas.items()):
             (carpeta / f"{i}.txt").write_text("".join(ln + "\n" for ln in lineas))
@@ -5377,13 +5395,20 @@ class IdentidadDeCuenta(ConCuentas):
         self.sesion(RAIZ, [user("orquesta")])
         self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
         escribir_sesion_real(self.s_dir / "sessions" / "5001.json", RAIZ, 5001)
+        self.sesion(HIJO2, [user("otra")])
+        escribir_sesion_real(self.s_dir / "sessions" / "5003.json", HIJO2, 5003)
         panel = m.Panel(30)
         log.write_text("")  # el panel puede mirar ps al abrir: aquí solo cuenta el refresco
         items = {it["sid"]: it for it in panel.recolectar()}
         llamadas = log.read_text().splitlines()
         self.assertLessEqual(len(llamadas), 2, llamadas)
-        self.assertEqual((items[RAIZ]["cuenta"], items[HIJO]["cuenta"], items[HIJO]["padre"], items[HIJO]["padre_origen"], items[RAIZ]["s"].vivo),
-                         ("delegate", "delegate", RAIZ, "env", True))
+        self.assertEqual((items[RAIZ]["cuenta"], items[HIJO]["cuenta"], items[HIJO]["padre"], items[HIJO]["padre_origen"]),
+                         ("delegate", "delegate", RAIZ, "env"))
+        self.assertEqual((items[RAIZ]["s"].vivo, items[HIJO2]["s"].vivo), (True, False))
+        self.assertIsNone(m.Foto.actual)  # la foto es de un refresco: el siguiente pide la suya
+        log.write_text("")
+        panel.recolectar()
+        self.assertTrue(1 <= len(log.read_text().splitlines()) <= 2)
 
     def test_el_valor_de_una_variable_de_nombre_raro_tras_claude_config_dir_no_se_retiene(self):
         token = f"npm_config_//reg.example/:_authToken={self.CENTINELA}"  # no es un identificador: el corte por «NOMBRE=» no la ve
@@ -7990,6 +8015,15 @@ class PadreDeProceso(Maquina):
         self.esperar(HIJO)
         it = self.items()[HIJO]
         self.assertEqual((it["padre"], it["worker"]), (HIJO2, True))
+
+    def test_si_padres_tsv_y_el_proceso_dicen_el_mismo_padre_el_origen_es_el_registro(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        (self.runs / "padres.tsv").write_text(f"{hace(100)}\t{RAIZ}\t{HIJO}\timplementar\t/r\n")
+        self.lanzar("padre.py", HIJO, HIJO2, "--resume", RAIZ)
+        self.esperar("espera.py")
+        it = self.items()[HIJO]
+        self.assertEqual((it["padre"], it["padre_origen"]), (RAIZ, "registry"))
 
     def test_sin_ancestro_ni_entorno_no_se_inventa_un_padre(self):
         self.sesion(RAIZ, [user("orquesta")])
