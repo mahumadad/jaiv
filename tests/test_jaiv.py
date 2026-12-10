@@ -82,6 +82,9 @@ CON_ZSH = unittest.skipUnless(shutil.which("zsh"), "sin zsh")
 PATH_DE_DELEGATE = f"{os.environ['PATH']}:/opt/homebrew/bin"  # el que usa la prueba de delegate
 CON_DELEGATE = unittest.skipUnless(all(shutil.which(x, path=PATH_DE_DELEGATE) for x in ("zsh", "jq", "uuidgen")), "delegate necesita zsh, jq y uuidgen")
 
+TRANSCRIPTS = REPO / "tests" / "fixtures" / "transcripts"  # sintéticos, con el formato de los transcripts de Claude Code
+T = 1767607200.0  # 2026-01-05T10:00:00Z: la hora de la primera línea de cada fixture
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -133,6 +136,34 @@ class Base(unittest.TestCase):
         s = m.Seguidor(self.sesion(sid, entradas, edad_s))
         s.actualizar({})
         return s
+
+    def fixture(self, nombre, subagente=False):
+        """Copia el fixture a la carpeta de proyectos con su última hora como mtime; devuelve (seguidor ya leído, ruta)."""
+        if subagente:
+            f = self.proj / "99999999-9999-4999-8999-999999999999" / "subagents" / "agent-a1b2c3.jsonl"
+            f.parent.mkdir(parents=True)
+        else:
+            f = self.proj / f"{nombre}.jsonl"
+        shutil.copy(TRANSCRIPTS / f"{nombre}.jsonl", f)
+        fin = max(m.ts_epoch(json.loads(ln)["timestamp"]) for ln in f.read_text().splitlines() if '"timestamp"' in ln)
+        os.utime(f, (fin, fin))
+        s = m.Seguidor(f)
+        s.actualizar({})
+        return s, f
+
+    SESIONES = {"interactiva": "11111111-1111-4111-8111-111111111111", "headless": "22222222-2222-4222-8222-222222222222",
+                "interrumpida": "33333333-3333-4333-8333-333333333333", "compactada": "44444444-4444-4444-8444-444444444444"}
+
+    def carpeta_con_los_cinco_casos(self):
+        """Los cuatro transcripts y el subagente de la interactiva, recién escritos."""
+        for nombre, sid in self.SESIONES.items():
+            shutil.copy(TRANSCRIPTS / f"{nombre}.jsonl", self.proj / f"{sid}.jsonl")
+        subs = self.proj / self.SESIONES["interactiva"] / "subagents"
+        subs.mkdir(parents=True)
+        shutil.copy(TRANSCRIPTS / "subagente.jsonl", subs / "agent-a1b2c3.jsonl")
+        shutil.copy(TRANSCRIPTS / "subagente.meta.json", subs / "agent-a1b2c3.meta.json")
+        for f in self.proj.rglob("*.jsonl"):
+            os.utime(f, (time.time() - 120,) * 2)
 
     def estado(self, s, sid="s1", worker=False, subs=0):
         return m.clasificar(s, sid, worker, m.en_curso(), subs, time.time())
@@ -346,6 +377,318 @@ class Lectura(Base):
                               {"type": "system", "subtype": "turn_duration", "timestamp": iso(base + 3 * 3600 + 530), "durationMs": 20},
                               user("c", ts=iso(base + 3 * 3600 + 530 + 60))])
         self.assertEqual((s.espera_humana, s.n_esperas), (60, 1))  # 3 h pasan de 2 h; el aviso no cuenta como pedido
+
+
+# Lo que Panel, snapshot() y las vistas leen de un Seguidor: los valores que casi todos los fixtures comparten; cada caso
+# declara los que cambian. Los decimales van redondeados a 4 y las listas como tuplas.
+CONTRATO_BASE = {
+    "api_fallos": 0,
+    "api_reintentos": 0,
+    "archivos": {},
+    "bg": {},
+    "casi_loop": 0,
+    "compactaciones": 0,
+    "costo": None,
+    "cuenta_u": None,
+    "cwd": "/work/app",
+    "cwd_inicial": "/work/app",
+    "effort": "",
+    "entry": "cli",
+    "espera_humana": 0.0,
+    "fallos": (),
+    "fallos_tool": {},
+    "fase": "fin",
+    "friccion": 0,
+    "inicio": T,
+    "loop": 0,
+    "loop_txt": "",
+    "mas": 0,
+    "menos": 0,
+    "modelo": "opus-5-5",
+    "modo": "",
+    "n_denegados": 0,
+    "n_esperas": 0,
+    "n_fallos": 0,
+    "n_finales": 0,
+    "n_preguntas": 0,
+    "n_tools": 1,
+    "nacio": T,
+    "pend_cmd": {},
+    "pend_info": {},
+    "pendientes": {},
+    "pr_repo": {},
+    "pr_ts": {},
+    "pr_url": {},
+    "pregunta": "",
+    "prs": (),
+    "racha": 1,
+    "rama": "feature/parser",
+    "razon": (),
+    "razon_oculta": 0,
+    "recrea_cache": False,
+    "ritmo_ctx": None,
+    "sondeo": 0,
+    "t_tool": T + 2,
+    "t_tools": (T + 2,),
+    "t_turno": T,
+    "titulo": "",
+    "ventana_ctx": 1000000,
+    "ventana_declarada": False,
+    "vivo": False,
+    "bg_vivas": 0,
+    "compact_por_hora": 0,
+    "despierta": None,
+    "thrashing": False,
+    "vel_ctx": None,
+    "umbral_loop": 3,
+}
+
+REDONDO = lambda v: round(v, 4) if isinstance(v, float) else tuple(map(REDONDO, v)) if isinstance(v, (tuple, list)) else v
+
+
+class ContratoDelSeguidor(Base):
+    """Lo que el resto del programa lee de un Seguidor, medido sobre transcripts sintéticos con el formato real de Claude Code."""
+
+    ATRIBUTOS = ("accion api_fallos api_reintentos archivos bg casi_loop comp compactaciones costo ctx cuenta_u cwd cwd_inicial "
+                 "effort entry espera_humana fallos fallos_tool fase friccion frac_ctx inicio input loop loop_txt mas menos modelo "
+                 "modo mtime n_denegados n_esperas n_fallos n_finales n_preguntas n_tools n_usos nacio nodos out pend_cmd pend_info "
+                 "pendientes pr_repo pr_ts pr_url pregunta primer prompts prs racha rama ratio_cache razon razon_oculta recientes "
+                 "recrea_cache ritmo_ctx sondeo t_fin t_tool t_tools t_turno texto texto_entero titulo tok ultima ult_info "
+                 "ventana_ctx ventana_declarada vivo").split()
+
+    def contrato(self, s, ahora):
+        """Todos los atributos del contrato, con los métodos ya evaluados en `ahora`."""
+        d = {k: getattr(s, k) for k in self.ATRIBUTOS}
+        d |= {"bg_vivas": s.bg_vivas(ahora), "compact_por_hora": s.compact_por_hora(ahora), "despierta": s.despierta(ahora),
+              "thrashing": s.thrashing(ahora), "tokens_desde": s.tokens_desde(0), "vel_ctx": s.vel_ctx(ahora),
+              "tiempos": s.tiempos(ahora), "umbral_loop": s.umbral("loop_min")}
+        for k in ("tok", "archivos", "fallos_tool", "comp", "pr_repo", "pr_url", "pr_ts", "bg", "pend_info", "pendientes", "pend_cmd"):
+            d[k] = dict(d[k])
+        for k in ("fallos", "recientes", "razon", "prompts", "t_tools"):
+            d[k] = list(d[k])
+        d["nodos"] = [(n["tipo"], n["texto"], n["error"], n["fin"] is not None) for n in d["nodos"]]
+        return {k: REDONDO(v) for k, v in d.items()}
+
+    def comparar(self, s, ahora, esperado):
+        self.assertEqual(self.contrato(s, ahora), {k: REDONDO(v) for k, v in {**CONTRATO_BASE, **esperado}.items()})
+
+    def test_sesion_interactiva_con_lectura_edicion_con_error_y_respuesta(self):
+        s, f = self.fixture("interactiva")
+        self.comparar(s, f.stat().st_mtime + 10, {
+            "accion": "Bash: Run the tests",
+            "archivos": {"/work/app/src/parser.py": 1},
+            "comp": {"herramientas": 44, "lecturas": 34, "prompts": 35, "respuestas": 43},
+            "costo": 0.42,
+            "ctx": 5485,
+            "fallos": ((T + 7, "Edit: /work/app/src/parser.py"),),
+            "fallos_tool": {"Edit": 1},
+            "friccion": 1,
+            "frac_ctx": 0.0055,
+            "inicio": T - 5,
+            "input": "SENTINELA-prompt: arregla el parser",
+            "mas": 12,
+            "menos": 3,
+            "modo": "default",
+            "mtime": T + 18,
+            "n_fallos": 1,
+            "n_tools": 3,
+            "n_usos": 4,
+            "nodos": (("»", "SENTINELA-prompt: arregla el parser", False, False), ("∴", "SENTINELA-razon: veo el archivo", False, False),
+ ("$", "Read: /work/app/src/parser.py", False, True), ("$", "Edit: /work/app/src/parser.py", True, True),
+ ("$", "Bash: Run the tests", False, True), ("«", "SENTINELA-respuesta: listo, los tests pasan", False, False),
+ ("⇪", "abrió PR #7", False, False)),
+            "out": 175,
+            "pr_repo": {7: "app"},
+            "pr_ts": {7: T + 18},
+            "pr_url": {7: "https://github.com/acme/app/pull/7"},
+            "primer": "SENTINELA-prompt: arregla el parser",
+            "prompts": ((T, "SENTINELA-prompt: arregla el parser"),),
+            "prs": (7,),
+            "ratio_cache": 0.7413,
+            "razon": ((T + 2, "SENTINELA-razon: veo el archivo"),),
+            "recientes": ("Read", "Edit", "Bash"),
+            "t_fin": T + 17,
+            "t_tool": T + 9,
+            "t_tools": (T + 3, T + 6, T + 9),
+            "texto": "SENTINELA-respuesta: listo, los tests pasan",
+            "texto_entero": "SENTINELA-respuesta: listo, los tests pasan",
+            "titulo": "Arreglar el parser",
+            "tok": {"cc": 5480, "cr": 15700, "in": 16, "out": 175},
+            "ultima": "Bash: pytest -q",
+            "ult_info": ("Bash", {"command": "pytest -q", "description": "Run the tests"}, T + 9),
+            "tokens_desde": 21371,
+            "tiempos": (16.0, 0.0, 0.0),
+        })
+
+    def test_sesion_headless_con_salida_estructurada(self):
+        s, f = self.fixture("headless")
+        self.comparar(s, f.stat().st_mtime + 10, {
+            "accion": "Bash: pytest -q",
+            "comp": {"herramientas": 47, "prompts": 42},
+            "ctx": 4064,
+            "entry": "sdk-cli",
+            "frac_ctx": 0.0041,
+            "input": "SENTINELA-brief: corre los tests y reporta",
+            "mtime": T + 8,
+            "n_finales": 1,
+            "n_usos": 2,
+            "nodos": (("»", "SENTINELA-brief: corre los tests y reporta", False, False), ("$", "Bash: pytest -q", False, True),
+ ("✓", "respuesta final", False, False)),
+            "out": 60,
+            "primer": "SENTINELA-brief: corre los tests y reporta",
+            "prompts": ((T, "SENTINELA-brief: corre los tests y reporta"),),
+            "ratio_cache": 0.4963,
+            "recientes": ("Bash",),
+            "t_fin": T + 7,
+            "texto": "",
+            "texto_entero": "",
+            "tok": {"cc": 4060, "cr": 4000, "in": 7, "out": 60},
+            "ultima": "Bash: pytest -q",
+            "ult_info": ("Bash", {"command": "pytest -q"}, T + 2),
+            "tokens_desde": 8127,
+            "tiempos": (7.0, 0.0, 0.0),
+        })
+
+    def test_subagente_leido_desde_su_carpeta_subagents(self):
+        s, f = self.fixture("subagente", subagente=True)
+        self.comparar(s, f.stat().st_mtime + 10, {
+            "accion": 'Grep: parse\\(',
+            "comp": {"herramientas": 23, "prompts": 27, "respuestas": 16},
+            "ctx": 2103,
+            "frac_ctx": 0.0021,
+            "input": "Busca dónde se usa parse()",
+            "mtime": T + 5,
+            "n_usos": 2,
+            "nodos": (("»", "Busca dónde se usa parse()", False, False), ("$", "Grep: parse\\(", False, True), ("«", "Se usa en cli.py", False, False)),
+            "out": 27,
+            "primer": "Busca dónde se usa parse()",
+            "prompts": ((T, "Busca dónde se usa parse()"),),
+            "ratio_cache": 0.4878,
+            "recientes": ("Grep",),
+            "t_fin": T + 5,
+            "texto": "Se usa en cli.py",
+            "texto_entero": "Se usa en cli.py",
+            "tok": {"cc": 2100, "cr": 2000, "in": 6, "out": 27},
+            "ultima": 'Grep: parse\\(',
+            "ult_info": ("Grep", {"pattern": "parse\\("}, T + 2),
+            "tokens_desde": 4133,
+            "tiempos": (5.0, 0.0, 0.0),
+        })
+
+    def test_sesion_interrumpida_por_el_usuario(self):
+        s, f = self.fixture("interrumpida")
+        self.comparar(s, f.stat().st_mtime + 10, {
+            "accion": "Bash: make all",
+            "comp": {"prompts": 32},
+            "ctx": 3003,
+            "fase": "interrumpida",
+            "frac_ctx": 0.003,
+            "input": "SENTINELA-prompt: corre el build",
+            "mtime": T + 9,
+            "n_usos": 1,
+            "nodos": (("»", "SENTINELA-prompt: corre el build", False, False), ("$", "Bash: make all", False, False),
+ ("⏹", "interrumpida", False, False)),
+            "out": 20,
+            "primer": "SENTINELA-prompt: corre el build",
+            "prompts": ((T, "SENTINELA-prompt: corre el build"),),
+            "ratio_cache": 0.0,
+            "recientes": ("Bash",),
+            "t_fin": 0.0,
+            "texto": "",
+            "texto_entero": "",
+            "tok": {"cc": 3000, "cr": 0, "in": 3, "out": 20},
+            "ultima": "Bash: make all",
+            "ult_info": ("Bash", {"command": "make all"}, T + 2),
+            "tokens_desde": 3023,
+            "tiempos": (9.0, 0.0, 0.0),
+        })
+
+    def test_sesion_con_compactacion(self):
+        s, f = self.fixture("compactada")
+        self.comparar(s, f.stat().st_mtime + 10, {
+            "accion": "",
+            "comp": {"prompts": 9, "respuestas": 23, "resumen": 58},
+            "compactaciones": 1,
+            "ctx": 20010,
+            "espera_humana": 76.0,
+            "frac_ctx": 0.1053,
+            "input": "Revisa todo el repo",
+            "mtime": T + 82,
+            "n_esperas": 2,
+            "n_tools": 0,
+            "n_usos": 3,
+            "nodos": (("»", "Revisa todo el repo", False, False), ("«", "Empiezo", False, False), ("»", "Sigue con los módulos", False, False),
+ ("«", "Voy por la mitad", False, False), ("~", "compactó el contexto", False, False), ("»", "Continúa", False, False),
+ ("«", "Retomo desde el resumen", False, False)),
+            "out": 2000,
+            "primer": "Revisa todo el repo",
+            "prompts": ((T, "Revisa todo el repo"), (T + 60, "Sigue con los módulos"), (T + 80, "Continúa")),
+            "racha": 0,
+            "ratio_cache": 0.7,
+            "recientes": (),
+            "t_fin": T + 82,
+            "t_tool": 0.0,
+            "t_tools": (),
+            "t_turno": T + 80,
+            "texto": "Retomo desde el resumen",
+            "texto_entero": "Retomo desde el resumen",
+            "tok": {"cc": 108000, "cr": 252000, "in": 30, "out": 2000},
+            "ultima": "",
+            "ult_info": None,
+            "ventana_ctx": 190000,
+            "compact_por_hora": 1,
+            "tokens_desde": 362030,
+            "tiempos": (6.0, 76.0, 0.0),
+        })
+
+
+    def test_panel_arma_una_fila_por_sesion_y_por_subagente_con_lo_que_lee_de_cada_seguidor(self):
+        self.carpeta_con_los_cinco_casos()
+        items = {it["sid"]: it for it in m.Panel(30).recolectar()}
+        raiz = self.SESIONES["interactiva"]
+        campos = ("est", "grupo", "tipo", "subs", "padre", "worker", "alarmas", "dir", "final", "cuenta", "extra", "fam", "fam_n", "prof", "raiz")
+        esperado = {
+            raiz: ("espera 1 subagente", 1, "terminal", 1, None, False, [], "/work/app", "", "?", False, raiz, 2, 0, raiz),
+            self.SESIONES["headless"]: ("terminado", 3, "headless", 0, None, False, [], "/work/app", "", "?", False, None, 1, 0, self.SESIONES["headless"]),
+            self.SESIONES["interrumpida"]: ("interrumpida (Esc)", 2, "terminal", 0, None, False, [], "/work/app", "", "?", False, None, 1, 0,
+                                            self.SESIONES["interrumpida"]),
+            self.SESIONES["compactada"]: ("en reposo", 4, "terminal", 0, None, False, [], "/work/app", "", "?", False, None, 1, 0,
+                                          self.SESIONES["compactada"]),
+            "a1b2c3": ("terminando", 1, "⤷ Explore", 0, raiz, False, [], "", "", "?", False, raiz, 2, 1, raiz),
+        }
+        self.assertEqual({sid: tuple(it[c_] for c_ in campos) for sid, it in items.items()}, esperado)
+        for sid, it in items.items():
+            with self.subTest(sid=sid):
+                self.assertIsInstance(it["s"], m.Seguidor)
+                self.assertEqual((it["s"].cwd, it["s"].rama), ("/work/app", "feature/parser"))
+
+    def test_snapshot_publica_los_campos_del_esquema_de_cada_sesion(self):
+        self.carpeta_con_los_cinco_casos()
+        panel = m.Panel(30)
+        panel.recolectar()
+        snap = m.snapshot(panel)
+        self.assertEqual((snap["version"], sorted(snap)), (1, ["cuentas", "sesiones", "ts", "version"]))
+        raiz = self.SESIONES["interactiva"]
+        campos = ("id nombre cwd rama cuenta tipo estado grupo alarmas padre familia worker corriendo pregunta final accion actividad "
+                  "inicio modelo ctx costo prs modo").split()
+        self.assertEqual(len(snap["sesiones"]), 5)
+        for sesion in snap["sesiones"]:
+            self.assertLessEqual(set(campos), set(sesion))
+        filas = {s["id"]: {k: s[k] for k in campos if k not in ("actividad", "inicio")} for s in snap["sesiones"]}
+        self.assertEqual(filas[raiz], {
+            "id": raiz, "nombre": "Arreglar el parser", "cwd": "/work/app", "rama": "feature/parser", "cuenta": "?", "tipo": "terminal",
+            "estado": "espera 1 subagente", "grupo": 1, "alarmas": [], "padre": None, "familia": raiz, "worker": False, "corriendo": False,
+            "pregunta": None, "final": "", "accion": "Bash: Run the tests", "modelo": "opus-5-5", "ctx": 5485, "costo": 0.42, "prs": [7],
+            "modo": "default"})
+        self.assertEqual(filas["a1b2c3"], {
+            "id": "a1b2c3", "nombre": "Buscar usos de parse", "cwd": "/work/app", "rama": "feature/parser", "cuenta": "?", "tipo": "⤷ Explore",
+            "estado": "terminando", "grupo": 1, "alarmas": [], "padre": raiz, "familia": raiz, "worker": False, "corriendo": False,
+            "pregunta": None, "final": "", "accion": "Grep: parse\\(", "modelo": "opus-5-5", "ctx": 2103, "costo": None, "prs": [],
+            "modo": "default"})
+        self.assertEqual({sid: (s["tipo"], s["estado"], s["ctx"]) for sid, s in filas.items() if sid != raiz and sid != "a1b2c3"},
+                         {self.SESIONES["headless"]: ("headless", "terminado", 4064),
+                          self.SESIONES["interrumpida"]: ("terminal", "interrumpida (Esc)", 3003),
+                          self.SESIONES["compactada"]: ("terminal", "en reposo", 20010)})
 
 
 class Recoleccion(Base):
