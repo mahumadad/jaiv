@@ -37,6 +37,11 @@ class Relacion:
     confidence: str      # high | medium | low
 
 
+# de dónde se supo quién es el padre y cuánto se confía: lo declarado (carpeta subagents/, padres.tsv) es seguro; el entorno y la
+# vista de agentes, probables; el árbol de procesos, lo último (un claude ancestro no siempre es quien lo lanzó)
+CONFIANZA = {"native": "high", "registry": "high", "agent_view": "medium", "env": "medium", "process": "low"}
+
+
 def id_evento(*partes):
     """sha256 (truncado) de la clave natural de un evento: proveedor, sesión y lo que lo distingue dentro de ella."""
     return hashlib.sha256("|".join(map(str, partes)).encode()).hexdigest()[:32]

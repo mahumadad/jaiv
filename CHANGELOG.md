@@ -3,7 +3,10 @@
 ## Unreleased
 
 ### Added
-- `--json` sessions carry `proveedor` (`"anthropic"`).
+- `--json` sessions carry `proveedor` (`"anthropic"`) and `padre_origen` (where the parent link came from).
+- The families view marks a parent link that is only a guess (environment or process tree) with `≈`.
+- The session detail shows the Claude Code version that wrote the transcript, and `jaiv doctor` the newest one seen next
+  to the newest one jAIv was tested with.
 - Internal: the panel finds sessions through a list of sources, and each session follower queues events (no text, no
   arguments) for a future history store.
 

@@ -9,7 +9,8 @@ from jaiv.identidad import (
     Identidad, archivos_de_sesion, filas_registro, pids_de_claude, proceso_vivo, ruta_run, vigente,
 )
 from jaiv.transcripts import corto, en_curso, limpio, termina_en_pregunta
-from jaiv.procesos import corriendo, padres_por_proceso, procesos_vivos
+from jaiv.procesos import corriendo, padres_con_origen, procesos_vivos
+from jaiv.eventos import CONFIANZA, Relacion
 from jaiv.arbol import COLOR, edad, estado_turno, render
 from jaiv.avisos import SALTAR_MAX_S, notificar, ruta_saltar
 from jaiv.comun import (
@@ -147,7 +148,14 @@ class Panel:
             pass
         return dict(sid=sid, s=s, cuenta="?", est="ilegible", grupo=4, alarmas=[], tipo="?", subs=0,
                     desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="",
-                    proveedor=proveedor)
+                    proveedor=proveedor, padre_origen=None)
+
+    @staticmethod
+    def origen_del_padre(relaciones, padre):
+        """De dónde se supo que `padre` lanzó a esta sesión: el origen más seguro entre las relaciones que lo dicen; None si ninguna."""
+        rango = {"high": 2, "medium": 1, "low": 0}
+        propias = [r for r in relaciones if r.parent_session_id == padre]
+        return max(propias, key=lambda r: rango[r.confidence]).origin if propias else None
 
     def recargar_setup(self):
         """La config se relee cada minuto. Lo que ya leyó el panel sigue a su cuenta aunque cambie de nombre."""
@@ -185,7 +193,7 @@ class Panel:
             self.recargar_setup()
         ahora, mapa, procesos = time.time(), cuentas(self.setup["cuentas"]), en_curso()
         padres, filas = {}, filas_registro()
-        inferidos = padres_por_proceso(procesos_vivos(), self.setup["cuentas"])  # sin padres.tsv: por proceso
+        inferidos = padres_con_origen(procesos_vivos(), self.setup["cuentas"])  # sin padres.tsv: por proceso o por entorno
         vista, eventos, archivos = self.agentes.datos, eventos_hook(), archivos_de_sesion(self.setup["cuentas"])
         carpetas, guardas = {x["nombre"]: x["dir"] for x in self.setup["cuentas"]}, {}
         self.filas_padres = [f[:5] for f in filas]
@@ -199,6 +207,12 @@ class Panel:
         vivos = set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos))
         refs = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - ventana, vivos)]
         sesiones, subagentes_ = [r for r in refs if not es_subagente(r)], [r for r in refs if es_subagente(r)]
+        relaciones = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.relaciones()]
+        relaciones += [Relacion(Seguidor.proveedor, hijo, Seguidor.proveedor, padre, origen, CONFIANZA[origen])
+                       for hijo, (padre, origen) in inferidos.items()]
+        por_hijo = collections.defaultdict(list)
+        for r in relaciones:
+            por_hijo[r.child_session_id].append(r)
         vivos_por_sesion, subs_mtime, subs = {}, {}, []
         for ref in subagentes_:
             f = Path(ref.locator)
@@ -248,13 +262,14 @@ class Panel:
                     padre, rol, carpeta = padres[sid]
                     tipo = f"worker {rol}"
                 else:
-                    padre, carpeta = inferidos.get(sid), s.cwd
+                    padre, carpeta = inferidos[sid][0] if sid in inferidos else None, s.cwd
                     tipo = {"claude-desktop": "escritorio", "cli": "terminal", "sdk-cli": "headless"}.get(s.entry, s.entry or "?")
                 final = respuesta_worker(sid) if worker and grupo in (0, 3) and est != "turno sin resultado" \
                     and not corriendo(sid, procesos) else ""
                 items.append(dict(sid=sid, s=s, cuenta=cuenta, est=est, grupo=grupo, alarmas=alarmas,
                                   tipo=tipo, subs=vivos_por_sesion.get(sid, 0), desc="", padre=padre,
-                                  worker=worker, dir=carpeta, final=final, nombre=nombre, proveedor=ref.provider))
+                                  worker=worker, dir=carpeta, final=final, nombre=nombre, proveedor=ref.provider,
+                                  padre_origen=self.origen_del_padre(por_hijo[sid], padre)))
             except Exception as error:  # un archivo raro no puede tumbar el panel (ni volver a tumbarlo al reabrir)
                 items.append(self._ilegible(f, sid, error, proveedor=ref.provider))
         por_sid = {it["sid"]: it for it in items}
@@ -275,7 +290,7 @@ class Panel:
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
                                   subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final="",
-                                  proveedor=ref.provider))
+                                  proveedor=ref.provider, padre_origen=self.origen_del_padre(por_hijo[ref.session_id], padre)))
             except Exception as error:
                 items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre, ref.provider))
         vivos = set(SID_ARGS.findall(procesos))
@@ -1161,8 +1176,10 @@ class Panel:
             ancho_c = min(w, W - SANGRIA * nivel)
             por_fila = max(1, (W - SANGRIA * nivel + 1) // (ancho_c + 1))
             grupos = []
+            seguridad = lambda it: CONFIANZA.get(it.get("padre_origen"), "high")  # cada fila, con una sola: su conector la dice
             for it in hermanos:  # quien tiene hijos va solo en su fila, para que queden debajo de él
-                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys():
+                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys() \
+                        and seguridad(it) == seguridad(grupos[-1][-1]):
                     grupos[-1].append(it)
                 else:
                     grupos.append([it])
@@ -1226,7 +1243,8 @@ class Panel:
                 pref = "".join(" │   " if v else " " * SANGRIA for v in ramas[:-1])
                 if ramas:
                     if k == h // 2:
-                        pref += " ├─▶ " if ramas[-1] else " └─▶ "
+                        flecha = "─▶" if CONFIANZA.get(orden[celdas[0]].get("padre_origen"), "high") == "high" else "≈▶"  # ≈: no es seguro
+                        pref += (" ├" if ramas[-1] else " └") + flecha + " "
                     else:
                         pref += " │   " if k < h // 2 or ramas[-1] else " " * SANGRIA
                 out.append((c(col_fam, pref) if pref else "") + " ".join(card[k] for card in cards))
@@ -1423,6 +1441,8 @@ class Panel:
         lugar += ([it["cuenta"]] if self.varias() else []) + [it["sid"][:8], t("det.archivos", n=len(s.archivos)), t("det.fallos", n=s.n_fallos)]
         if s.prs:
             lugar.append("PR " + " ".join(f"#{n}" for n in s.prs))
+        if s.version:
+            lugar.append(f"claude {s.version}")
         if s.n_esperas:
             lugar.append(t("det.esperandote", x=dur(s.espera_humana), n=s.n_esperas, veces=t("det.vez" if s.n_esperas == 1 else "det.veces")))
         estado = ajustar(estado, W).rstrip()

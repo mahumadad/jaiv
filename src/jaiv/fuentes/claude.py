@@ -4,9 +4,9 @@ import collections, json, re, time
 from dataclasses import replace
 from pathlib import Path
 from jaiv.textos import t
-from jaiv.eventos import Evento, id_evento
+from jaiv.eventos import CONFIANZA, Evento, Relacion, id_evento
 from jaiv.fuentes.base import RefSesion
-from jaiv.identidad import proyectos
+from jaiv.identidad import filas_registro, proyectos
 from jaiv.transcripts import BG_MAX_S, BG_QUIETO_S, corto, resumen_herramienta, texto_crudo, texto_usuario
 from jaiv.comun import (
     BG_LANZADA, CACHE_MIN_USOS, DENEGADO, DESPIERTAN, EDITA, ESPERA_HUMANA_MAX_S, ESPERA_LARGA, FRICCION_DENEGADO,
@@ -30,6 +30,7 @@ class Seguidor:
     def __init__(self, ruta):
         self.ruta, self.offset, self.resto = ruta, 0, b""
         self.cuenta, self.modelo, self.cwd, self.entry, self.rama = None, "?", "", "", ""
+        self.version = ""  # la de Claude Code que escribió el transcript
         self.cwd_inicial = ""  # donde empezó la sesión: de ahí sale su proyecto, aunque luego baje a una subcarpeta
         self.input, self.texto, self.ultima, self.titulo = "", "", "", ""
         self.n_tools, self.racha, self.prev, self.loop_txt = 0, 0, None, ""
@@ -207,6 +208,7 @@ class Seguidor:
         self.cwd = e.get("cwd") or self.cwd
         self.cwd_inicial = self.cwd_inicial or self.cwd
         self.entry = e.get("entrypoint") or self.entry
+        self.version = e.get("version") or self.version
         self.rama = e.get("gitBranch") or self.rama
         self.modo = e.get("permissionMode") or self.modo
         msg = e.get("message") or {}
@@ -561,6 +563,9 @@ class FuenteClaude:
     def disponible(self):
         return any(p.is_dir() for p in proyectos())
 
+    def __init__(self):
+        self._subagentes = []  # los subagentes de la última descubrir: de ahí salen sus relaciones nativas
+
     def descubrir(self, desde_ts, vivos=()):
         """Los transcripts escritos después de desde_ts y, aunque lleven más sin escribir (un worker esperando un CI), los de las
         sesiones de `vivos`: ids con un claude vivo."""
@@ -583,13 +588,20 @@ class FuenteClaude:
                     refs.append(RefSesion(self.provider, None, f.stem, str(f), f.stat().st_mtime))
                 except OSError:
                     continue
+        self._subagentes = [r for r in refs if es_subagente(r)]
         return refs
 
     def seguidor(self, ref):
         return Seguidor(Path(ref.locator))
 
     def relaciones(self):
-        return []
+        """Quién lanzó a quién según Claude Code (la carpeta de subagentes de cada sesión) y según el lanzador (padres.tsv), de la
+        última descubrir. Un reply no cambia de quién cuelga un worker y sin-padre no es una sesión."""
+        registro = {hijo: padre for _, padre, hijo, rol, *_ in filas_registro() if rol != "reply"}
+        return [Relacion(self.provider, r.session_id, self.provider, Path(r.locator).parent.parent.name, "native", CONFIANZA["native"])
+                for r in self._subagentes] + \
+               [Relacion(self.provider, hijo, self.provider, padre, "registry", CONFIANZA["registry"])
+                for hijo, padre in registro.items() if padre != "sin-padre"]
 
     def uso(self, account):
         return None  # los límites del plan los lee Uso con /usage

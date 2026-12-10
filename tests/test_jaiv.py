@@ -900,6 +900,21 @@ class FuentesDeSesiones(Base):
         self.assertEqual(len(p.recolectar()), 5)
         self.assertEqual(Ausente.consultas, 0)
 
+    def test_la_fuente_declara_sus_relaciones_nativas_y_las_del_registro_con_confianza_alta(self):
+        self.carpeta_con_los_cinco_casos()
+        raiz, headless, interrumpida = (self.SESIONES[n] for n in ("interactiva", "headless", "interrumpida"))
+        (self.runs / "padres.tsv").write_text(
+            f"{hace(100)}\t{raiz}\t{headless}\timplementar\t/r\n{hace(90)}\t{raiz}\t{headless}\treply\t/r\n"
+            f"{hace(80)}\tsin-padre\t{interrumpida}\timplementar\t/r\n")  # un reply no es una relación, sin-padre no es nadie
+        fuente = m.FuenteClaude()
+        fuente.descubrir(time.time() - 600)
+        self.assertEqual(sorted(fuente.relaciones(), key=lambda r: r.child_session_id), [
+            m.Relacion("anthropic", headless, "anthropic", raiz, "registry", "high"),
+            m.Relacion("anthropic", "agent-a1b2c3", "anthropic", raiz, "native", "high")])
+
+    def test_cada_origen_de_una_relacion_tiene_su_confianza(self):
+        self.assertEqual(m.CONFIANZA, {"native": "high", "registry": "high", "agent_view": "medium", "env": "medium", "process": "low"})
+
     def test_cada_item_y_cada_sesion_del_json_trae_su_proveedor(self):
         self.carpeta_con_los_cinco_casos()
         p = m.Panel(30)
@@ -909,6 +924,14 @@ class FuentesDeSesiones(Base):
         sesiones = m.snapshot(p)["sesiones"]
         self.assertEqual((len(sesiones), {s["proveedor"] for s in sesiones}), (5, {"anthropic"}))
         self.assertEqual(m.snapshot(p)["version"], 1)  # aditivo: el esquema no cambia de versión
+
+    def test_el_subagente_cuelga_de_su_sesion_con_origen_native_y_el_resto_sin_padre_no_tiene_origen(self):
+        self.carpeta_con_los_cinco_casos()
+        p = m.Panel(30)
+        items = {it["sid"]: it for it in p.recolectar()}
+        self.assertEqual({sid: it["padre_origen"] for sid, it in items.items()},
+                         {"a1b2c3": "native", **{sid: None for sid in self.SESIONES.values()}})
+        self.assertEqual({s["id"]: s["padre_origen"] for s in m.snapshot(p)["sesiones"]}, {sid: it["padre_origen"] for sid, it in items.items()})
 
     def test_un_archivo_ilegible_tambien_trae_su_proveedor(self):
         self.sesion(RAIZ, [user("x")])
@@ -1213,6 +1236,12 @@ class Bandeja(Base):
     def test_sin_esperas_el_detalle_no_dice_nada(self):
         _, txt = self.detalle_de([user("a"), tool("t1", "Read")])
         self.assertNotIn("esperándote", txt)
+
+    def test_el_detalle_dice_con_que_version_de_claude_code_corre_la_sesion(self):
+        _, txt = self.detalle_de([{**user("a"), "version": "2.1.200"}, tool("t1", "Read")])
+        self.assertIn("claude 2.1.200", txt)
+        _, txt = self.detalle_de([user("a"), tool("t1", "Read")])  # un transcript sin versión no inventa una
+        self.assertNotIn("claude 2", txt)
 
     def test_la_tarjeta_dice_desde_cuando_te_espera(self):
         q = {"questions": [{"question": "¿Despliego?", "options": [{"label": "Sí"}]}]}
@@ -6675,6 +6704,14 @@ class DoctorYDegradaciones(Maquina):
             self.assertIn(pieza, txt)
         self.assertFalse(m.CONFIG.exists())
 
+    def test_doctor_dice_la_version_de_claude_code_mas_nueva_que_vio_y_hasta_cual_esta_probado(self):
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, rf"Claude Code +visto —, probado hasta {re.escape(m.CLAUDE_PROBADO)}")  # sin sesiones leídas
+        self.sesion(RAIZ, [{**user("x"), "version": "2.1.99"}])
+        self.sesion(HIJO, [{**user("y"), "version": "2.1.340"}])  # la más nueva por número, no por orden alfabético
+        txt, _, _ = self.main(["doctor"])
+        self.assertRegex(txt, rf"Claude Code +visto 2\.1\.340, probado hasta {re.escape(m.CLAUDE_PROBADO)}")
+
     def test_doctor_dice_si_las_acciones_estan_activas_o_en_solo_lectura(self):
         txt, _, _ = self.main(["doctor"])
         self.assertRegex(txt, r"acciones \(r, x, b\) +✓ activas")
@@ -7244,6 +7281,16 @@ class FamiliasArbol(Base):
         """Lo que hay a la izquierda de la tarjeta en su fila del medio."""
         x, y, h = caja
         return lineas[y + h // 2][:x - 1]
+
+    def test_una_relacion_medium_o_low_se_dibuja_con_tilde_y_una_high_no_y_no_comparten_fila(self):
+        sid = lambda edad: f"{edad:08x}-1111-0000-0000-000000000000"  # armar() las crea por edad: orq 1, A 2, P 3, E 4
+        m.procesos_vivos = lambda: {100: (1, f"claude --session-id {RAIZ}", None), 101: (100, f"claude --session-id {sid(3)}", None),
+                                    102: (1, f"claude --session-id {sid(4)}", RAIZ)}  # P cuelga por el árbol de procesos, E por su entorno
+        p = self.armar(workers=[("A", "orq")], solos=["P", "E"])  # A cuelga de padres.tsv
+        self.assertEqual({it["sid"]: it["padre_origen"] for it in p.items}, {RAIZ: None, sid(2): "registry", sid(3): "process", sid(4): "env"})
+        lineas, cajas = self.dibujar(p)
+        self.assertEqual({n: self.rama(lineas, cajas[n]) for n in "APE"}, {"A": " └─▶ ", "P": " ├≈▶ ", "E": " ├≈▶ "})
+        self.assertEqual(len({cajas[n][1] for n in "APE"}), 3)  # tres filas: la seguridad de cada una se ve en su conector
 
     def test_dos_hijos_cuelgan_del_padre_sin_encadenarse(self):
         lineas, cajas = self.dibujar(self.armar([("A", "orq"), ("B", "orq")]))
@@ -7874,6 +7921,34 @@ class PadreDeProceso(Maquina):
         (pid, _), = self.propios()
         self.viva(self.s_dir, HIJO, pid=pid)
         self.assertEqual(self.items()[HIJO]["padre"], RAIZ)
+
+    def test_el_origen_del_padre_dice_de_donde_se_supo_y_viaja_en_el_json(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("padre.py", HIJO, HIJO2, "--resume", RAIZ)
+        self.esperar("espera.py")
+        p = m.Panel(30)
+        items = {it["sid"]: it for it in p.recolectar()}
+        self.assertEqual((items[HIJO]["padre"], items[HIJO]["padre_origen"], items[RAIZ]["padre_origen"]), (RAIZ, "process", None))
+        self.assertEqual({s["id"]: s["padre_origen"] for s in m.snapshot(p)["sesiones"]}, {HIJO: "process", RAIZ: None})
+
+    @SOLO_MACOS_PS_E
+    def test_el_padre_que_sale_del_entorno_tiene_origen_env(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        self.lanzar("espera.py", "--resume", HIJO, CLAUDE_CODE_SESSION_ID=RAIZ)
+        self.esperar(HIJO)
+        self.assertEqual(self.items()[HIJO]["padre_origen"], "env")
+
+    def test_el_padre_de_padres_tsv_tiene_origen_registry_aunque_el_proceso_diga_otro(self):
+        self.sesion(RAIZ, [user("orquesta")])
+        self.sesion(HIJO2, [user("otro orquestador")])
+        self.sesion(HIJO, [user("trabaja", entry="sdk-cli")])
+        (self.runs / "padres.tsv").write_text(f"{hace(100)}\t{HIJO2}\t{HIJO}\timplementar\t/r\n")
+        self.lanzar("padre.py", HIJO, HIJO2, "--resume", RAIZ)
+        self.esperar("espera.py")
+        it = self.items()[HIJO]
+        self.assertEqual((it["padre"], it["padre_origen"]), (HIJO2, "registry"))
 
     def test_padres_tsv_gana_sobre_el_proceso(self):
         self.sesion(RAIZ, [user("orquesta")])

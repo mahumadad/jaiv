@@ -313,7 +313,8 @@ Each session: `id`, `nombre` (title), `cwd`, `rama`, `cuenta`, `tipo`, `estado`,
 2 waits for input, 3 finished, 4 idle), `alarmas` (list), `padre` (id or `null`), `familia` (root id or `null`),
 `worker` (bool), `corriendo` (bool, a worker with a live process), `pregunta` (full pending question or `null`),
 `final`, `accion`, `actividad` (epoch of the last write), `inicio` (epoch or `null`), `modelo`, `ctx` (tokens),
-`costo` (API price or `null`), `prs` (list of PR numbers), `modo`, `proveedor` (who runs the session: `"anthropic"` for Claude Code).
+`costo` (API price or `null`), `prs` (list of PR numbers), `modo`, `proveedor` (who runs the session: `"anthropic"` for Claude Code), `padre_origen` (how `padre` was learned:
+`native`, `registry`, `env` or `process`; `null` without a parent).
 Keys may be added in version 1; none are removed.
 
 With the machines feature, `ssh` is the second thing that leaves your machine.
@@ -354,7 +355,9 @@ Everything is also clickable with the mouse (if your terminal reports it).
   Bash inherits its parent's id). The child's own id comes from `--session-id` / `--resume` in its arguments or, if it
   has neither, from `<config_dir>/sessions/<pid>.json`. These children are drawn in their parent's family, but they are
   not "workers": there is no `runs/` result to read, so their state comes from the transcript like any other session.
-  It only works while the child process is alive.
+  It only works while the child process is alive. These links are guesses, so the families view draws their branch with `≈`
+  instead of `─` (`├≈▶`), and `--json` says where each parent came from in `padre_origen`: `native` (subagent folder) and
+  `registry` (`padres.tsv`) are certain; `env` is probable; `process` is the weakest.
 - **Headless workers with results** need a launcher that leaves a trace in `<config_dir>/runs/padres.tsv`. If a row
   exists for a child, it wins over the process-based guess. The result of each turn goes to
   `runs/<worker session id>.jsonl` as the JSON that `claude -p --output-format json` prints; its

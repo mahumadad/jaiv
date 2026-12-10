@@ -154,6 +154,7 @@ TEXTOS = {
         "doc.resumen_apagado": 'apagado (sin [resumen] cuenta)',
         "doc.resumen_ok": '✓ cuenta {x} (haiku, sin herramientas)',
         "doc.sin_guard": '⚠ bypass sin guard',
+        "doc.claude_visto": 'visto {x}, probado hasta {y}',
         "doc.hook": 'hook de avisos',
         "doc.hook_no": 'no activado (marca «te necesita» al instante)',
         "doc.hook_como": '    para activarlo, agrega esto al settings.json de tu cuenta (jAIv no lo instala; `jaiv` debe estar en el PATH):',
@@ -702,6 +703,7 @@ TEXTOS = {
         "doc.resumen_apagado": 'off (no [resumen] cuenta)',
         "doc.resumen_ok": '✓ account {x} (haiku, no tools)',
         "doc.sin_guard": '⚠ bypass without guard',
+        "doc.claude_visto": 'seen {x}, tested up to {y}',
         "doc.hook": 'alerts hook',
         "doc.hook_no": 'not enabled (flags «needs you» instantly)',
         "doc.hook_como": "    to enable it, add this to your account's settings.json (jAIv does not install it; `jaiv` must be on the PATH):",
@@ -1860,8 +1862,14 @@ def sesion_de_pid(pid, lista):
 
 
 def padres_por_proceso(procesos, lista):
-    """hijo → padre (ids de sesión) de los claude vivos, sin padres.tsv: el claude ancestro más cercano en el árbol de
-    procesos y, si no hay, el CLAUDE_CODE_SESSION_ID de su entorno (lo hereda del Bash de la sesión que lo lanza)."""
+    """hijo → padre (ids de sesión) de los claude vivos, sin padres.tsv; ver padres_con_origen."""
+    return {hijo: padre for hijo, (padre, _) in padres_con_origen(procesos, lista).items()}
+
+
+def padres_con_origen(procesos, lista):
+    """hijo → (padre, origen) de los claude vivos, sin padres.tsv: el claude ancestro más cercano en el árbol de procesos
+    (origen "process") y, si no hay, el CLAUDE_CODE_SESSION_ID de su entorno (lo hereda del Bash de la sesión que lo lanza;
+    origen "env")."""
     claudes = {pid: v for pid, v in procesos.items() if CLAUDE_ARGS.match(v[1])}
     sids = {}
 
@@ -1880,9 +1888,11 @@ def padres_por_proceso(procesos, lista):
             if ppid in claudes and sid(ppid) not in (None, hijo):
                 padre = sid(ppid)
             ppid = procesos[ppid][0]
-        padre = padre or (entorno if entorno != hijo else None)
+        origen = "process"
+        if not padre and entorno != hijo:
+            padre, origen = entorno, "env"
         if padre:
-            padres[hijo] = padre
+            padres[hijo] = (padre, origen)
     return padres
 
 
@@ -2195,6 +2205,7 @@ MODO_CORTO = {"bypassPermissions": "bypass", "acceptEdits": "acceptEdits", "plan
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 RUIDO = "No response requested."  # respuesta de relleno del harness: no es un paso
 BLOQUES = "▁▂▃▄▅▆▇█"
+CLAUDE_PROBADO = "2.1.337"  # la versión de Claude Code más nueva contra la que se comprobaron los formatos que lee jAIv
 EDITA = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # estado visual → (glifo, color, peso). Cada estado lo dice con las tres cosas, así que el glifo basta sin color (NO_COLOR) o sin
 # distinguir colores, y dos estados nunca comparten glifo. Peso: "1" negrita, "2" atenuado, "" normal. «trabajando» es el spinner.
@@ -2334,6 +2345,11 @@ class Relacion:
     confidence: str      # high | medium | low
 
 
+# de dónde se supo quién es el padre y cuánto se confía: lo declarado (carpeta subagents/, padres.tsv) es seguro; el entorno y la
+# vista de agentes, probables; el árbol de procesos, lo último (un claude ancestro no siempre es quien lo lanzó)
+CONFIANZA = {"native": "high", "registry": "high", "agent_view": "medium", "env": "medium", "process": "low"}
+
+
 def id_evento(*partes):
     """sha256 (truncado) de la clave natural de un evento: proveedor, sesión y lo que lo distingue dentro de ella."""
     return hashlib.sha256("|".join(map(str, partes)).encode()).hexdigest()[:32]
@@ -2380,6 +2396,7 @@ class Seguidor:
     def __init__(self, ruta):
         self.ruta, self.offset, self.resto = ruta, 0, b""
         self.cuenta, self.modelo, self.cwd, self.entry, self.rama = None, "?", "", "", ""
+        self.version = ""  # la de Claude Code que escribió el transcript
         self.cwd_inicial = ""  # donde empezó la sesión: de ahí sale su proyecto, aunque luego baje a una subcarpeta
         self.input, self.texto, self.ultima, self.titulo = "", "", "", ""
         self.n_tools, self.racha, self.prev, self.loop_txt = 0, 0, None, ""
@@ -2557,6 +2574,7 @@ class Seguidor:
         self.cwd = e.get("cwd") or self.cwd
         self.cwd_inicial = self.cwd_inicial or self.cwd
         self.entry = e.get("entrypoint") or self.entry
+        self.version = e.get("version") or self.version
         self.rama = e.get("gitBranch") or self.rama
         self.modo = e.get("permissionMode") or self.modo
         msg = e.get("message") or {}
@@ -2911,6 +2929,9 @@ class FuenteClaude:
     def disponible(self):
         return any(p.is_dir() for p in proyectos())
 
+    def __init__(self):
+        self._subagentes = []  # los subagentes de la última descubrir: de ahí salen sus relaciones nativas
+
     def descubrir(self, desde_ts, vivos=()):
         """Los transcripts escritos después de desde_ts y, aunque lleven más sin escribir (un worker esperando un CI), los de las
         sesiones de `vivos`: ids con un claude vivo."""
@@ -2933,13 +2954,20 @@ class FuenteClaude:
                     refs.append(RefSesion(self.provider, None, f.stem, str(f), f.stat().st_mtime))
                 except OSError:
                     continue
+        self._subagentes = [r for r in refs if es_subagente(r)]
         return refs
 
     def seguidor(self, ref):
         return Seguidor(Path(ref.locator))
 
     def relaciones(self):
-        return []
+        """Quién lanzó a quién según Claude Code (la carpeta de subagentes de cada sesión) y según el lanzador (padres.tsv), de la
+        última descubrir. Un reply no cambia de quién cuelga un worker y sin-padre no es una sesión."""
+        registro = {hijo: padre for _, padre, hijo, rol, *_ in filas_registro() if rol != "reply"}
+        return [Relacion(self.provider, r.session_id, self.provider, Path(r.locator).parent.parent.name, "native", CONFIANZA["native"])
+                for r in self._subagentes] + \
+               [Relacion(self.provider, hijo, self.provider, padre, "registry", CONFIANZA["registry"])
+                for hijo, padre in registro.items() if padre != "sin-padre"]
 
     def uso(self, account):
         return None  # los límites del plan los lee Uso con /usage
@@ -4370,7 +4398,14 @@ class Panel:
             pass
         return dict(sid=sid, s=s, cuenta="?", est="ilegible", grupo=4, alarmas=[], tipo="?", subs=0,
                     desc=t("ilegible", tipo=type(error).__name__, error=error), padre=padre, worker=False, dir="", final="",
-                    proveedor=proveedor)
+                    proveedor=proveedor, padre_origen=None)
+
+    @staticmethod
+    def origen_del_padre(relaciones, padre):
+        """De dónde se supo que `padre` lanzó a esta sesión: el origen más seguro entre las relaciones que lo dicen; None si ninguna."""
+        rango = {"high": 2, "medium": 1, "low": 0}
+        propias = [r for r in relaciones if r.parent_session_id == padre]
+        return max(propias, key=lambda r: rango[r.confidence]).origin if propias else None
 
     def recargar_setup(self):
         """La config se relee cada minuto. Lo que ya leyó el panel sigue a su cuenta aunque cambie de nombre."""
@@ -4408,7 +4443,7 @@ class Panel:
             self.recargar_setup()
         ahora, mapa, procesos = time.time(), cuentas(self.setup["cuentas"]), en_curso()
         padres, filas = {}, filas_registro()
-        inferidos = padres_por_proceso(procesos_vivos(), self.setup["cuentas"])  # sin padres.tsv: por proceso
+        inferidos = padres_con_origen(procesos_vivos(), self.setup["cuentas"])  # sin padres.tsv: por proceso o por entorno
         vista, eventos, archivos = self.agentes.datos, eventos_hook(), archivos_de_sesion(self.setup["cuentas"])
         carpetas, guardas = {x["nombre"]: x["dir"] for x in self.setup["cuentas"]}, {}
         self.filas_padres = [f[:5] for f in filas]
@@ -4422,6 +4457,12 @@ class Panel:
         vivos = set(re.findall(r"--(?:session-id|resume) ([0-9a-f-]{36})", procesos))
         refs = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.descubrir(ahora - ventana, vivos)]
         sesiones, subagentes_ = [r for r in refs if not es_subagente(r)], [r for r in refs if es_subagente(r)]
+        relaciones = [r for fuente in self.fuentes if fuente.disponible() for r in fuente.relaciones()]
+        relaciones += [Relacion(Seguidor.proveedor, hijo, Seguidor.proveedor, padre, origen, CONFIANZA[origen])
+                       for hijo, (padre, origen) in inferidos.items()]
+        por_hijo = collections.defaultdict(list)
+        for r in relaciones:
+            por_hijo[r.child_session_id].append(r)
         vivos_por_sesion, subs_mtime, subs = {}, {}, []
         for ref in subagentes_:
             f = Path(ref.locator)
@@ -4471,13 +4512,14 @@ class Panel:
                     padre, rol, carpeta = padres[sid]
                     tipo = f"worker {rol}"
                 else:
-                    padre, carpeta = inferidos.get(sid), s.cwd
+                    padre, carpeta = inferidos[sid][0] if sid in inferidos else None, s.cwd
                     tipo = {"claude-desktop": "escritorio", "cli": "terminal", "sdk-cli": "headless"}.get(s.entry, s.entry or "?")
                 final = respuesta_worker(sid) if worker and grupo in (0, 3) and est != "turno sin resultado" \
                     and not corriendo(sid, procesos) else ""
                 items.append(dict(sid=sid, s=s, cuenta=cuenta, est=est, grupo=grupo, alarmas=alarmas,
                                   tipo=tipo, subs=vivos_por_sesion.get(sid, 0), desc="", padre=padre,
-                                  worker=worker, dir=carpeta, final=final, nombre=nombre, proveedor=ref.provider))
+                                  worker=worker, dir=carpeta, final=final, nombre=nombre, proveedor=ref.provider,
+                                  padre_origen=self.origen_del_padre(por_hijo[sid], padre)))
             except Exception as error:  # un archivo raro no puede tumbar el panel (ni volver a tumbarlo al reabrir)
                 items.append(self._ilegible(f, sid, error, proveedor=ref.provider))
         por_sid = {it["sid"]: it for it in items}
@@ -4498,7 +4540,7 @@ class Panel:
                 items.append(dict(sid=f.stem.removeprefix("agent-"), s=s, cuenta=dueño["cuenta"] if dueño else "?",
                                   est=est, grupo=grupo, alarmas=alarmas, tipo=f"⤷ {meta.get('agentType', t('tipo.subagente'))}",
                                   subs=0, desc=meta.get("description", ""), padre=padre, worker=False, dir="", final="",
-                                  proveedor=ref.provider))
+                                  proveedor=ref.provider, padre_origen=self.origen_del_padre(por_hijo[ref.session_id], padre)))
             except Exception as error:
                 items.append(self._ilegible(f, f.stem.removeprefix("agent-"), error, padre, ref.provider))
         vivos = set(SID_ARGS.findall(procesos))
@@ -5384,8 +5426,10 @@ class Panel:
             ancho_c = min(w, W - SANGRIA * nivel)
             por_fila = max(1, (W - SANGRIA * nivel + 1) // (ancho_c + 1))
             grupos = []
+            seguridad = lambda it: CONFIANZA.get(it.get("padre_origen"), "high")  # cada fila, con una sola: su conector la dice
             for it in hermanos:  # quien tiene hijos va solo en su fila, para que queden debajo de él
-                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys():
+                if grupos and len(grupos[-1]) < por_fila and not {it["sid"], grupos[-1][-1]["sid"]} & hijos.keys() \
+                        and seguridad(it) == seguridad(grupos[-1][-1]):
                     grupos[-1].append(it)
                 else:
                     grupos.append([it])
@@ -5449,7 +5493,8 @@ class Panel:
                 pref = "".join(" │   " if v else " " * SANGRIA for v in ramas[:-1])
                 if ramas:
                     if k == h // 2:
-                        pref += " ├─▶ " if ramas[-1] else " └─▶ "
+                        flecha = "─▶" if CONFIANZA.get(orden[celdas[0]].get("padre_origen"), "high") == "high" else "≈▶"  # ≈: no es seguro
+                        pref += (" ├" if ramas[-1] else " └") + flecha + " "
                     else:
                         pref += " │   " if k < h // 2 or ramas[-1] else " " * SANGRIA
                 out.append((c(col_fam, pref) if pref else "") + " ".join(card[k] for card in cards))
@@ -5646,6 +5691,8 @@ class Panel:
         lugar += ([it["cuenta"]] if self.varias() else []) + [it["sid"][:8], t("det.archivos", n=len(s.archivos)), t("det.fallos", n=s.n_fallos)]
         if s.prs:
             lugar.append("PR " + " ".join(f"#{n}" for n in s.prs))
+        if s.version:
+            lugar.append(f"claude {s.version}")
         if s.n_esperas:
             lugar.append(t("det.esperandote", x=dur(s.espera_humana), n=s.n_esperas, veces=t("det.vez" if s.n_esperas == 1 else "det.veces")))
         estado = ajustar(estado, W).rstrip()
@@ -6507,7 +6554,7 @@ def snapshot(p):
     uso = {n: {"ts": d["ts"], "limites": [{"nombre": n_, "pct": pct, "reinicia": reset} for n_, pct, reset in d["limites"]],
                "extra": d.get("extra", "")} for n, d in p.uso.datos.items() if d["limites"]}
     sesiones = [{"id": it["sid"], "nombre": titulo_de(it), "cwd": it["s"].cwd, "rama": it["s"].rama, "cuenta": it["cuenta"],
-                 "tipo": it["tipo"], "estado": it["est"], "grupo": it["grupo"], "alarmas": it["alarmas"], "padre": it["padre"],
+                 "tipo": it["tipo"], "estado": it["est"], "grupo": it["grupo"], "alarmas": it["alarmas"], "padre": it["padre"], "padre_origen": it["padre_origen"],
                  "familia": it["raiz"] if it["fam"] else None, "worker": it["worker"],
                  "corriendo": bool(it["worker"] and corriendo(it["sid"], procesos)), "pregunta": p.por_responder(it),
                  "final": it["final"], "accion": it["s"].accion, "actividad": it["s"].mtime, "inicio": it["s"].inicio or None,
@@ -7177,9 +7224,13 @@ def doctor(primer=False):
     problema = next((a for a in conf["avisos"] if a.startswith("[resumen]")), None)
     fila(t("doc.resumen"), t("doc.resumen_apagado") if not r["cuenta"] or not r["activo"] else f"✗ {problema}" if problema
          else t("doc.resumen_ok", x=r["cuenta"]))
-    sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in p.recolectar() if "bypass sin guard" in it["alarmas"]]
+    items = p.recolectar()
+    sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in items if "bypass sin guard" in it["alarmas"]]
     if sin_guard:
         fila(t("doc.sin_guard"), ", ".join(sin_guard))
+    versiones = {v for it in items if re.fullmatch(r"\d+(\.\d+)*", v := it["s"].version)}
+    visto = max(versiones, key=lambda v: tuple(map(int, v.split(".")))) if versiones else "—"
+    fila("Claude Code", t("doc.claude_visto", x=visto, y=CLAUDE_PROBADO))
     activo = next((f for x in conf["cuentas"] for f in settings_de(x["dir"]) if declara_hook(f, "Notification", "jaiv hook")), None)
     fila(t("doc.hook"), f"✓ {corta_home(activo)}" if activo else t("doc.hook_no"))
     if not activo:

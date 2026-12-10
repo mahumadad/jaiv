@@ -71,6 +71,7 @@ MODO_CORTO = {"bypassPermissions": "bypass", "acceptEdits": "acceptEdits", "plan
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 RUIDO = "No response requested."  # respuesta de relleno del harness: no es un paso
 BLOQUES = "▁▂▃▄▅▆▇█"
+CLAUDE_PROBADO = "2.1.337"  # la versión de Claude Code más nueva contra la que se comprobaron los formatos que lee jAIv
 EDITA = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # estado visual → (glifo, color, peso). Cada estado lo dice con las tres cosas, así que el glifo basta sin color (NO_COLOR) o sin
 # distinguir colores, y dos estados nunca comparten glifo. Peso: "1" negrita, "2" atenuado, "" normal. «trabajando» es el spinner.

@@ -106,7 +106,7 @@ def snapshot(p):
     uso = {n: {"ts": d["ts"], "limites": [{"nombre": n_, "pct": pct, "reinicia": reset} for n_, pct, reset in d["limites"]],
                "extra": d.get("extra", "")} for n, d in p.uso.datos.items() if d["limites"]}
     sesiones = [{"id": it["sid"], "nombre": titulo_de(it), "cwd": it["s"].cwd, "rama": it["s"].rama, "cuenta": it["cuenta"],
-                 "tipo": it["tipo"], "estado": it["est"], "grupo": it["grupo"], "alarmas": it["alarmas"], "padre": it["padre"],
+                 "tipo": it["tipo"], "estado": it["est"], "grupo": it["grupo"], "alarmas": it["alarmas"], "padre": it["padre"], "padre_origen": it["padre_origen"],
                  "familia": it["raiz"] if it["fam"] else None, "worker": it["worker"],
                  "corriendo": bool(it["worker"] and corriendo(it["sid"], procesos)), "pregunta": p.por_responder(it),
                  "final": it["final"], "accion": it["s"].accion, "actividad": it["s"].mtime, "inicio": it["s"].inicio or None,

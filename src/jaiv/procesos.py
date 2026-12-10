@@ -65,8 +65,14 @@ def sesion_de_pid(pid, lista):
 
 
 def padres_por_proceso(procesos, lista):
-    """hijo → padre (ids de sesión) de los claude vivos, sin padres.tsv: el claude ancestro más cercano en el árbol de
-    procesos y, si no hay, el CLAUDE_CODE_SESSION_ID de su entorno (lo hereda del Bash de la sesión que lo lanza)."""
+    """hijo → padre (ids de sesión) de los claude vivos, sin padres.tsv; ver padres_con_origen."""
+    return {hijo: padre for hijo, (padre, _) in padres_con_origen(procesos, lista).items()}
+
+
+def padres_con_origen(procesos, lista):
+    """hijo → (padre, origen) de los claude vivos, sin padres.tsv: el claude ancestro más cercano en el árbol de procesos
+    (origen "process") y, si no hay, el CLAUDE_CODE_SESSION_ID de su entorno (lo hereda del Bash de la sesión que lo lanza;
+    origen "env")."""
     claudes = {pid: v for pid, v in procesos.items() if CLAUDE_ARGS.match(v[1])}
     sids = {}
 
@@ -85,9 +91,11 @@ def padres_por_proceso(procesos, lista):
             if ppid in claudes and sid(ppid) not in (None, hijo):
                 padre = sid(ppid)
             ppid = procesos[ppid][0]
-        padre = padre or (entorno if entorno != hijo else None)
+        origen = "process"
+        if not padre and entorno != hijo:
+            padre, origen = entorno, "env"
         if padre:
-            padres[hijo] = padre
+            padres[hijo] = (padre, origen)
     return padres
 
 

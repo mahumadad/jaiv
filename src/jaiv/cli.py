@@ -1,6 +1,6 @@
 # jaiv:solo-fuente
 # punto de entrada: panel(), hook(), doctor(), main()
-import codecs, fcntl, json, os, select, shutil, sys, termios, time, tty
+import codecs, fcntl, json, os, re, select, shutil, sys, termios, time, tty
 from jaiv import HOME, TTY, __version__, tomllib
 from jaiv.textos import t
 from jaiv.config import (
@@ -10,7 +10,7 @@ from jaiv.config import (
 from jaiv.identidad import filas_registro, registros
 from jaiv.arbol import ALERTA, render
 from jaiv.avisos import notificar, titulo_pestana, titulo_ventana
-from jaiv.comun import REFRESCO_S, TICK_S
+from jaiv.comun import CLAUDE_PROBADO, REFRESCO_S, TICK_S
 from jaiv.tarjetas import VISTAS
 from jaiv.uso import ESTADO
 from jaiv.prs import GH, MEMINFO, PR_UNA_MAX_S
@@ -198,9 +198,13 @@ def doctor(primer=False):
     problema = next((a for a in conf["avisos"] if a.startswith("[resumen]")), None)
     fila(t("doc.resumen"), t("doc.resumen_apagado") if not r["cuenta"] or not r["activo"] else f"✗ {problema}" if problema
          else t("doc.resumen_ok", x=r["cuenta"]))
-    sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in p.recolectar() if "bypass sin guard" in it["alarmas"]]
+    items = p.recolectar()
+    sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in items if "bypass sin guard" in it["alarmas"]]
     if sin_guard:
         fila(t("doc.sin_guard"), ", ".join(sin_guard))
+    versiones = {v for it in items if re.fullmatch(r"\d+(\.\d+)*", v := it["s"].version)}
+    visto = max(versiones, key=lambda v: tuple(map(int, v.split(".")))) if versiones else "—"
+    fila("Claude Code", t("doc.claude_visto", x=visto, y=CLAUDE_PROBADO))
     activo = next((f for x in conf["cuentas"] for f in settings_de(x["dir"]) if declara_hook(f, "Notification", "jaiv hook")), None)
     fila(t("doc.hook"), f"✓ {corta_home(activo)}" if activo else t("doc.hook_no"))
     if not activo:
