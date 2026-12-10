@@ -2,7 +2,7 @@
 
 Usan transcripts armados en carpetas temporales: no leen tus sesiones reales ni ejecutan /usage.
 """
-import contextlib, fcntl, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, uuid
+import contextlib, fcntl, importlib.util, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -10211,6 +10211,103 @@ class CapturasYDocumentacion(Base):
         ignoradas = self.bloque_tsv("tsv ignored")
         self.assertGreaterEqual(len(ignoradas), 3)
         self.assertEqual(self.leidas(ignoradas), [])
+
+
+class Amalgama(unittest.TestCase):
+    """tools/amalgamar.py: `jaiv` se genera de src/jaiv/ y no se edita a mano."""
+    AMALGAMAR = REPO / "tools/amalgamar.py"
+
+    def amalgamador(self):
+        spec = importlib.util.spec_from_file_location("amalgamar", self.AMALGAMAR)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def correr(self, raiz, *args):
+        return subprocess.run([sys.executable, "-I", str(raiz / "tools/amalgamar.py"), *args],
+                              capture_output=True, text=True, cwd=raiz)
+
+    def copia(self):
+        raiz = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, raiz)
+        shutil.copytree(REPO / "src", raiz / "src")
+        (raiz / "tools").mkdir()
+        shutil.copy(self.AMALGAMAR, raiz / "tools/amalgamar.py")
+        shutil.copy(REPO / "jaiv", raiz / "jaiv")
+        return raiz
+
+    def test_la_amalgama_esta_al_dia(self):
+        r = self.correr(REPO, "--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_check_sale_1_si_jaiv_difiere_de_la_fuente(self):
+        raiz = self.copia()
+        (raiz / "jaiv").write_text((raiz / "jaiv").read_text() + "# editado a mano\n")
+        r = self.correr(raiz, "--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_sin_argumentos_regenera_jaiv_desde_la_fuente(self):
+        raiz = self.copia()
+        (raiz / "jaiv").write_text("roto\n")
+        r = self.correr(raiz)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((raiz / "jaiv").read_bytes(), (REPO / "jaiv").read_bytes())
+        self.assertEqual((raiz / "jaiv").stat().st_mode, (REPO / "jaiv").stat().st_mode)
+
+    def test_la_amalgama_empieza_con_el_shebang_y_el_docstring(self):
+        texto_ = self.amalgamador().amalgamar()
+        self.assertTrue(texto_.startswith("#!/usr/bin/env -S python3 -I\n"))
+        self.assertTrue(m.__doc__.strip().startswith("jAIv"))
+        self.assertEqual(m.TEXTOS["es"]["ayuda"], m.__doc__.strip())
+
+    def test_cada_modulo_de_la_lista_existe_y_ninguno_de_src_queda_fuera(self):
+        am = self.amalgamador()
+        src = REPO / "src/jaiv"
+        self.assertEqual(len(am.MODULOS), len(set(am.MODULOS)))
+        for nombre in am.MODULOS:
+            self.assertTrue((src / nombre).is_file(), nombre)
+        en_disco = {str(p.relative_to(src)) for p in src.rglob("*.py")}
+        self.assertEqual(en_disco - set(am.MODULOS), set(), "un módulo de src/jaiv/ no está en MODULOS: no se amalgamaría")
+
+    def test_la_amalgama_no_deja_imports_del_paquete_ni_marcas_de_solo_fuente(self):
+        texto_ = self.amalgamador().amalgamar()
+        self.assertEqual(re.findall(r"^\s*(?:from jaiv[. ]|import jaiv\b).*$", texto_, re.M), [])
+        self.assertNotIn("jaiv:solo-fuente", texto_)
+        self.assertNotIn("jaiv:fin", texto_)
+
+    def test_quita_los_bloques_solo_fuente_y_deja_el_resto_tal_cual(self):
+        raiz = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, raiz)
+        (raiz / "src/jaiv").mkdir(parents=True)
+        (raiz / "src/jaiv/a.py").write_text("A = 1\n")
+        (raiz / "src/jaiv/b.py").write_text("# jaiv:solo-fuente\nfrom jaiv.a import A\n# jaiv:fin\nB = A + 1\n")
+        self.assertEqual(self.amalgamador().amalgamar(raiz, ["a.py", "b.py"]), "A = 1\nB = A + 1\n")
+
+    def test_un_bloque_solo_fuente_sin_cerrar_es_un_error(self):
+        raiz = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, raiz)
+        (raiz / "src/jaiv").mkdir(parents=True)
+        (raiz / "src/jaiv/a.py").write_text("# jaiv:solo-fuente\nfrom jaiv.b import B\nA = B\n")
+        with self.assertRaises(SystemExit):
+            self.amalgamador().amalgamar(raiz, ["a.py"])
+
+    def test_la_ci_comprueba_la_amalgama_y_git_marca_jaiv_como_generado(self):
+        self.assertIn("tools/amalgamar.py --check", (REPO / ".github/workflows/tests.yml").read_text())
+        self.assertIn("jaiv linguist-generated=true", (REPO / ".gitattributes").read_text().split("\n"))
+
+    def test_architecture_md_nombra_solo_funciones_y_clases_que_existen(self):
+        doc = (REPO / "ARCHITECTURE.md").read_text()
+        fuente = (REPO / "jaiv").read_text()
+        funciones = set(re.findall(r"`([a-z_][a-z0-9_]*)\(\)`", doc))
+        clases = set(re.findall(r"`([A-Z][a-z][A-Za-z]+)`", doc))
+        self.assertGreaterEqual(len(funciones), 10)
+        self.assertGreaterEqual(len(clases), 5)
+        for f in sorted(funciones):
+            self.assertRegex(fuente, rf"(?m)^\s*def {f}\(", f)
+        for c in sorted(clases):
+            self.assertRegex(fuente, rf"(?m)^class {c}\b", c)
+        for nombre in re.findall(r"`src/jaiv/([a-z_/]+\.py)`", doc):
+            self.assertTrue((REPO / "src/jaiv" / nombre).is_file(), nombre)
 
 
 if __name__ == "__main__":

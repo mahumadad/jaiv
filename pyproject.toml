@@ -1,0 +1,15 @@
+# Solo la config de ruff: jaiv no se empaqueta con esto (la amalgama `jaiv` es el producto).
+[tool.ruff]
+target-version = "py311"
+extend-exclude = [".base"]
+
+[tool.ruff.lint]
+# Solo pyflakes (nombres sin definir, imports sin usar): sirve para vigilar los imports entre módulos. Sin reglas de estilo.
+select = ["F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Estos dos módulos hacen los imports de stdlib que usa el resto de la amalgama (un solo espacio de nombres).
+"src/jaiv/__init__.py" = ["F401"]
+"src/jaiv/comun.py" = ["F401"]
+# Dos variables sin usar que ya estaban en el código; quitarlas es otro cambio.
+"src/jaiv/panel.py" = ["F841"]

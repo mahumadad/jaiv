@@ -23,3 +23,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run the tests
         run: python -m unittest discover -s tests
+
+  fuente:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check that jaiv is up to date with src/jaiv
+        run: python3 tools/amalgamar.py --check
+      - name: Lint the source
+        run: |
+          python -m pip install ruff
+          ruff check src/
