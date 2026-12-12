@@ -1435,6 +1435,12 @@ class Uso(unittest.TestCase):
         self.assertEqual(d["limites"], [("semana", 100, "Dec 9 10:59pm"), ("Fable", 27, "Dec 9 8:59am")])
         self.assertIn("10419 requests", d["extra"])
 
+    def test_lee_el_limite_semanal_con_el_dia_de_la_semana_intercalado(self):
+        # Claude Code (dic-2026) agrega «· day N of 7» antes del reinicio; sin esto el panel solo mostraba Fable
+        salida = ("Current week (all models): 36% used · day 3 of 7 · resets Dec 16 at 11pm (America/Santiago)\n"
+                  "Current week (Fable): 0% used · resets Dec 16 at 11pm (America/Santiago)\n")
+        self.assertEqual(m.Uso._leer(salida, 0)["limites"], [("semana", 36, "Dec 16 11pm"), ("Fable", 0, "Dec 16 11pm")])
+
     def test_avisos_al_90_y_100(self):
         u = m.Uso()
         u.datos["principal"] = m.Uso._leer(self.SALIDA, 0)

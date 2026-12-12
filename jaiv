@@ -3465,7 +3465,7 @@ ESTADO = HOME / ".local/state/jaiv"  # lo único que jAIv escribe (carpeta 0700,
 USO_HISTORIA_MAX_B = 1_000_000  # uso.tsv pasa a uso.tsv.1 al llegar a este tamaño
 RITMO_S = 6 * 3600    # la proyección usa el ritmo de las últimas 6 h de la ventana del límite
 RITMO_MIN_S = 900     # con lecturas más juntas que esto, un punto de diferencia daría un ritmo absurdo
-USO_RE = re.compile(r"^Current ([^:]+): (\d+)% used(?: · resets (.+?))?(?: \([^)]*\))?$")
+USO_RE = re.compile(r"^Current ([^:]+): (\d+)% used(?: · (?!resets )[^·]*?)*(?: · resets (.+?))?(?: \([^)]*\))?$")
 
 
 class Uso:
