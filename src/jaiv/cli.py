@@ -18,6 +18,7 @@ from jaiv.agentes import EVENTOS_MAX_B, HOOK_EVENTOS
 from jaiv.maquinas import probar_maquina
 from jaiv.hooks import declara_hook, settings_de
 from jaiv.panel import Panel
+from jaiv.historial import historial_cmd, resumen_doctor
 from jaiv.acciones import MOUSE_OFF, MOUSE_ON, PORTAPAPELES, SI, detener_cmd, responder_cmd, snapshot
 from jaiv.entrada import MOUSE_PARTIDO, entrada
 # jaiv:fin
@@ -55,6 +56,7 @@ def panel(argv):
         p.prs.cerrar()
         p.maquinas.cerrar()
         return
+    p.ingiere = True  # solo el panel interactivo guarda en el historial
     fd = sys.stdin.fileno()
     viejo = termios.tcgetattr(fd)
     tty.setcbreak(fd)
@@ -106,6 +108,8 @@ def panel(argv):
         p.prs.cerrar()
         p.maquinas.cerrar()
         p.resumenes.cerrar()
+        if p.historial:
+            p.historial.cerrar()
         termios.tcsetattr(fd, termios.TCSADRAIN, viejo)
         sys.stdout.write(MOUSE_OFF + "\033]0;\007\033]2;\007\033[?25h\033[2J\033[H")
 
@@ -198,6 +202,7 @@ def doctor(primer=False):
     problema = next((a for a in conf["avisos"] if a.startswith("[resumen]")), None)
     fila(t("doc.resumen"), t("doc.resumen_apagado") if not r["cuenta"] or not r["activo"] else f"✗ {problema}" if problema
          else t("doc.resumen_ok", x=r["cuenta"]))
+    fila(t("doc.historial"), resumen_doctor(conf["historial"]))
     items = p.recolectar()
     sin_guard = [f"{it['sid'][:8]} ({it['cuenta']})" for it in items if "bypass sin guard" in it["alarmas"]]
     if sin_guard:
@@ -258,6 +263,8 @@ def main(argv):
     if argv[:1] == ["hook"]:
         hook()
         return
+    if argv[:1] == ["historial"]:
+        return historial_cmd(argv[1:])
     if argv[:1] == ["doctor"]:
         try:
             doctor()

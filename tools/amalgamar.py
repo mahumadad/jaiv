@@ -37,6 +37,7 @@ MODULOS = [
     "agentes.py",
     "maquinas.py",
     "hooks.py",
+    "historial.py",
     "panel.py",
     "acciones.py",
     "entrada.py",

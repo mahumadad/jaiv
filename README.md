@@ -157,6 +157,7 @@ jaiv --json           this machine's sessions as JSON (version 1, see "Remote ma
 jaiv responder <id> <text>   what the r key does on a worker, without asking (used over ssh)
 jaiv detener <id>     what the x key does on a worker, without asking (used over ssh)
 jaiv arbol [-w] [h]   orchestrator → workers → subagents tree for the last h hours (default 24)
+jaiv historial        the local history of your sessions, if you turn it on (see "History")
 jaiv doctor           what jAIv detects on this machine; offers to save a config.toml
 jaiv hook             for a Claude Code hook (Notification, Stop): appends the event it gets on stdin (see below)
 jaiv --version        print the version
@@ -209,6 +210,10 @@ tema = "oscuro"                  # oscuro (default), claro or contraste
 
 [acciones]
 activas = true                   # false (or `jaiv --solo-lectura`): read-only, see "Read-only mode" below
+
+[historial]
+activo = false                   # true: keep metadata of your sessions in ~/.local/state/jaiv/historial.sqlite3 (see "History")
+dias = 90                        # days of events kept
 
 [costo]
 mostrar = true                   # false: no dollar amount anywhere (header, cards, detail, accounts, --json, --una); tokens stay
@@ -439,6 +444,47 @@ check their pages for what they do today.
   «bypass sin guard» on its card, in the health line and in `jaiv doctor`. jAIv only reads those files, and it says
   nothing when it cannot tell which account the session belongs to.
 
+## History
+
+Off by default (`activo = false`). With `[historial] activo = true` the panel also keeps a local history of what your sessions do, in
+`~/.local/state/jaiv/historial.sqlite3` (SQLite; mode 0600, in a 0700 folder, with its `-wal`, `-shm` and `historial.lock`
+files). It is the same data the panel already reads from the transcripts, normalized and kept after Claude Code deletes
+them (it removes its own after 30 days by default): `dias = 90` (the default) keeps three months and older events are purged when the
+database is opened and, while the panel stays open, once a day (at most once a day between all jAIv). `jaiv historial --indexar` applies it too when it opens the database (so a cron job that only indexes still purges) and, as a
+command-line open, compacts the file after a purge that dropped more than a quarter of the events; the panel never does, so its
+refresh does not freeze: free pages are reused by new events, and `--borrar` always compacts (it warns if something is reading the
+history and the file could not be compacted).
+
+**What it stores.** Ids and times, provider, account, the folder where each session started, model, CLI version, role,
+tool names and their category (read, edit, shell, web, agent), event type and state (ok, error, denied, interrupted),
+token counts, context size, durations, the percentages `/usage` reports for your plan, and who delegated to whom with how
+sure jAIv is of it. It **never** stores the text of a prompt, an answer or the reasoning, a tool argument or output, a command, the path of an edited file,
+a URL, the title of a session or the environment of any process; a test checks the bytes of the three files for them.
+Size: about 450 KB per 1,000 events, indexes included (measured on 150,000 events of real transcripts). A heavy day is tens of
+thousands of events, so with intense use expect on the order of 1 GB at 90 days; lower `dias` if that is too much.
+Nothing leaves your machine: it opens no network connection.
+
+Only one jAIv writes at a time (a non-blocking lock on `historial.lock`, taken for each write and not for the life of the panel,
+so `--indexar` works while a panel is open: the panel skips its turn and keeps its events queued). `jaiv historial` (queries),
+`jaiv doctor` and the read-only `--una` and `--json` open the file read-only: they never create it, migrate it or repair its
+permissions (`doctor` only warns if they are not 0600/0700). A database written by a newer jAIv is opened read-only and
+`jaiv doctor` says so.
+
+```
+jaiv historial                         sessions of the last 30 days: duration, model, tokens, tools, failures, final state
+jaiv historial --desde 2026-12-01 --proyecto ~/dev/app --proveedor anthropic --cuenta work
+jaiv historial --comparar modelo       by modelo, rol or proveedor, over --dias N days (default 30): tokens per session,
+                                       duration, tool failure rate, % finished vs blocked, cache ratio
+jaiv historial --arbol <id>            delegation tree of a session (an id prefix is enough), with origin and confidence
+jaiv historial --uso                   plan usage per account over time
+jaiv historial --indexar               read every transcript (read-only) into the history, resuming from a cursor per file
+jaiv historial --reconstruir           rename the database to historial.sqlite3.old and index everything again
+jaiv historial --borrar --antes 2026-06-01    delete older events and compact the file; --borrar --todo deletes the database, its
+                                       -wal and -shm files and the .old ones that --reconstruir leaves
+```
+
+Add `--json` to any of them for JSON. Deleting the file by hand is always safe. WAL does not work on network folders.
+
 ## Privacy
 
 jAIv only reads local files and opens no network connection of its own. The exceptions are the ssh you configure under `[[maquina]]` (see "Remote machines") and, if `gh` is installed, `gh pr view` for the PRs your agents opened (at most once a minute per PR, never for merged or closed ones; without `gh` nothing is asked); without them nothing is contacted.
@@ -456,7 +502,8 @@ jAIv only reads local files and opens no network connection of its own. The exce
   above); that one is not turned off by `--sin-uso`.
 - It writes only to `~/.local/state/jaiv`, a folder only you can read (mode 0700, files 0600; an older folder that was open is
   fixed the next time jAIv writes there) (last usage reading, usage history, account history, observed context windows,
-  your pins, names, groups, folded groups and lanes zoom in `panel.json`, the one-line summaries in `resumen.json`, a first-run marker)
+  your pins, names, groups, folded groups and lanes zoom in `panel.json`, the one-line summaries in `resumen.json`, a first-run marker; and, only if you
+  turn on `[historial]`, `historial.sqlite3` with metadata of your sessions and never their text, see "History")
   and, if you say yes, `~/.config/jaiv/config.toml`. If you activate `jaiv hook`, that command also appends to
   `~/.local/state/jaiv/eventos.jsonl` (about 100 bytes per event); at 1 MB it moves to `eventos.jsonl.1`, replacing the previous
   one, so the pair never passes about 2 MB (delete them whenever you like; the panel reads only the last 64 KB).

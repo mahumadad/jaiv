@@ -12,6 +12,7 @@ _jaiv() {
     'arbol:orchestrator, workers and subagents tree'
     'doctor:show what jaiv detects on this machine'
     'hook:record a Claude Code hook event read from stdin'
+    'historial:query the local event history'
   )
   _arguments -C \
     '(- *)'{-h,--help}'[show the help]' \
@@ -33,6 +34,23 @@ _jaiv() {
     args)
       case $words[1] in
         arbol) _arguments '-w[live view]' '*:hours: ' ;;
+        historial)
+          _arguments \
+            '--desde[sessions since this date]:date (YYYY-MM-DD): ' \
+            '--proyecto[only this project folder]:folder:_files -/' \
+            '--proveedor[only this provider]:provider: ' \
+            '--cuenta[only this account]:account: ' \
+            '--comparar[compare sessions]:by:(modelo rol proveedor)' \
+            '--dias[days to compare]:days: ' \
+            '--arbol[delegation tree of a session]:session id: ' \
+            '--uso[plan usage over time]' \
+            '--indexar[read all transcripts into the history]' \
+            '--reconstruir[rebuild the history from the transcripts]' \
+            '--borrar[delete history, with --antes or --todo]' \
+            '--antes[delete what is older than this date]:date (YYYY-MM-DD): ' \
+            '--todo[delete the whole history]' \
+            '--json[print JSON]'
+          ;;
       esac
       ;;
   esac

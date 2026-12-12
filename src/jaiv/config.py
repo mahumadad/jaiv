@@ -2,7 +2,7 @@
 # config.toml, cuentas descubiertas, setup() y la escritura de ESTADO
 import json, os, re, shlex, shutil, subprocess, time
 from pathlib import Path
-from jaiv import CONFIG, HOME, MAQUINA_CADA_S, PALETA, RESPONDER, RUNS, SOLO_LECTURA, tomllib
+from jaiv import CONFIG, HISTORIAL_DIAS, HOME, MAQUINA_CADA_S, PALETA, RESPONDER, RUNS, SOLO_LECTURA, tomllib
 from jaiv.textos import IDIOMAS, t
 from jaiv.comun import TEMAS, UMBRALES_DEF
 from jaiv.tarjetas import LETRAS, PROVEEDOR_BASE
@@ -210,6 +210,7 @@ def validar_config(d):
         seccion("delegador").get("responder"), seccion("memoria").get("cola")
     cuenta_r, activo_r, tema = seccion("resumen").get("cuenta"), seccion("resumen").get("activo"), seccion("panel").get("tema")
     mostrar_costo, acciones_activas = seccion("costo").get("mostrar"), seccion("acciones").get("activas")
+    hist_activo, hist_dias = seccion("historial").get("activo"), seccion("historial").get("dias")
     for ok, que in ((cada is None or isinstance(cada, (int, float)) and not isinstance(cada, bool), t("cfg.uso_cada")),
                     (registro is None or texto_(registro), t("cfg.registro")),
                     (responder is None or lista_(responder), t("cfg.responder")),
@@ -219,7 +220,10 @@ def validar_config(d):
                     (tema is None or texto_(tema), t("cfg.tema_texto")),
                     (mostrar_costo is None or isinstance(mostrar_costo, bool), t("cfg.costo_mostrar")),
                     (isinstance(d.get("acciones", {}), dict) and (acciones_activas is None or isinstance(acciones_activas, bool)),
-                     t("cfg.acciones_activas"))):
+                     t("cfg.acciones_activas")),
+                    (hist_activo is None or isinstance(hist_activo, bool), t("cfg.historial_activo")),
+                    (hist_dias is None or isinstance(hist_dias, int) and not isinstance(hist_dias, bool) and hist_dias > 0,
+                     t("cfg.historial_dias"))):
         if not ok:
             raise ValueError(que)
 
@@ -252,6 +256,12 @@ def ventanas_validas(tabla):
         else:
             avisos.append(t("cfg.ventana_invalida", k=k))
     return buenas, avisos
+
+
+def historial_de(conf):
+    """[historial] de una config ya validada: apagado y 90 días de retención si no dice otra cosa."""
+    h = conf.get("historial") if isinstance(conf.get("historial"), dict) else {}
+    return {"activo": h.get("activo", False), "dias": h.get("dias", HISTORIAL_DIAS)}
 
 
 def fijar_idioma(conf):
@@ -329,7 +339,7 @@ def setup():
     return {"ts": time.time(), "cuentas": lista, "maquinas": maquinas, "error": error, "avisos": avisos_config,
             "resumen": {"cuenta": resumen.get("cuenta"), "activo": resumen.get("activo", True)},
             "delegador": bool(RUNS or registros_), "responder": deleg.get("responder") or RESPONDER,
-            "acciones": bool(seccion("acciones").get("activas", True)) and not SOLO_LECTURA,
+            "acciones": bool(seccion("acciones").get("activas", True)) and not SOLO_LECTURA, "historial": historial_de(conf),
             "uso_activo": uso.get("activo", True), "uso_cada": uso.get("cada_s") or USO_CADA_S,
             "avisos_activo": avisos.get("activo", True), "sonido": avisos.get("sonido", True),
             "mem_activo": memoria.get("activo", True), "mem_cola": cola,

@@ -2,7 +2,7 @@
 # Panel: vistas e interacción
 import collections, json, os, re, subprocess, termios, time
 from pathlib import Path
-from jaiv import COSTO_MOSTRAR, HOME, SETUP_CADA_S, c
+from jaiv import COSTO_MOSTRAR, HOME, SETUP_CADA_S, c, sqlite3
 from jaiv.textos import idioma, t
 from jaiv.config import abrir_estado, asegurar_estado, corta_home, cuentas, escribir_estado, setup
 from jaiv.identidad import (
@@ -19,6 +19,7 @@ from jaiv.comun import (
     minutos_txt, sparkline, umbral, ventana_txt,
 )
 from jaiv.fuentes.claude import FuenteClaude, Seguidor, es_subagente
+from jaiv.historial import INGESTA_TOPE, Historial, fila_sesion, limites_nuevos, normalizar, rol_de
 from jaiv.ui import ANSI, ajustar, alarma_ui, ancho, envolver, est_ui, lim_ui, motivo_ui, pr_ui, recortar, tipo_ui
 from jaiv.estados import (
     ATENCION, GRUPO_COLOR, clasificar, estado_visual, glifo_de, motivos, pide_permiso, respuesta_worker,
@@ -93,6 +94,8 @@ class Panel:
         self.rapida, self.armado = False, None  # vista rápida (Espacio) abierta; (sid, cuándo) de una x que espera su segunda pulsación
         self._cuadro = None  # el último cuadro pintado: si no cambió, no se repinta
         self.resumenes = Resumenes(self.setup)
+        self.ingiere, self.historial = False, None  # solo el panel interactivo ingiere en el historial (si la config lo activa); --una y --json, nunca
+        self._rel_vistas, self._uso_visto = set(), {}  # relaciones y lecturas del plan que el historial ya guardó
         self.cargar_preferencias()
 
     def cargar_preferencias(self):
@@ -353,7 +356,58 @@ class Panel:
                 viejo = True
             if viejo:
                 del self.seg[ruta]
+        self._ingerir(relaciones, {hijo: v[1] for hijo, v in padres.items()})
         return items
+
+    def _ingerir(self, relaciones, roles):
+        """Guarda en el historial lo que los seguidores acumularon desde la vuelta anterior, las relaciones y las lecturas del plan. El
+        candado se toma solo por esta vuelta (así `jaiv historial --indexar` corre con el panel abierto); si lo tiene otro o la base está
+        ocupada o falla, la vuelta se salta y los eventos vuelven a la cola de su seguidor. Guarda como mucho INGESTA_TOPE eventos por
+        vuelta: lo que sobra espera en su seguidor a la siguiente."""
+        h = self.historial
+        if not (self.ingiere and sqlite3 and self.setup["historial"]["activo"]):
+            if h:
+                h.cerrar()
+                self.historial = None
+            return
+        lotes, total = [], 0
+        try:
+            if h and h.modo and h.cambio_de_archivo():  # --borrar --todo o --reconstruir lo reemplazaron: se reabre, no se escribe en el inodo viejo
+                h.cerrar()
+                h = self.historial = None
+            if h is None or h.modo is None:
+                h = self.historial = Historial(self.setup["historial"]["dias"], compactar=False)
+                h.abrir()
+            if h.modo != "rw" or not h.tomar_candado():
+                return
+            h.purgar_si_toca()
+            for s in self.seg.values():
+                if total >= INGESTA_TOPE:
+                    break
+                eventos = s.drenar_eventos()
+                if eventos:
+                    total += len(eventos)
+                    cuenta = s.cuenta_u or None  # la que el panel muestra; sin ella, ninguna (no se adivina por la carpeta del archivo)
+                    lotes.append((s, cuenta, normalizar(s, eventos, cuenta)))
+            limites = limites_nuevos(self.uso.datos, self._uso_visto)
+            nuevas = set(relaciones) - self._rel_vistas
+            sesiones = [fila_sesion(s, cuenta, rol_de(s, roles), eventos) for s, cuenta, eventos in lotes]
+            if not (lotes or limites or nuevas):
+                return
+            if h.guardar([e for _, _, eventos in lotes for e in eventos], sesiones=sesiones, limites=limites,
+                         relaciones=relaciones if lotes or nuevas else ()):
+                self._rel_vistas |= nuevas
+                self._uso_visto.update({x["account"]: x["ts"] for x in limites})
+            else:
+                for s, _, eventos in lotes:
+                    s.devolver_eventos(eventos)
+        except (sqlite3.Error, OSError) as error:  # el historial nunca frena el refresco
+            for s, _, eventos in lotes:
+                s.devolver_eventos(eventos)
+            self.aviso = t("hist.error", error=error)
+        finally:
+            if self.historial:
+                self.historial.soltar_candado()
 
     def filtros(self):
         lista = self.setup["cuentas"]

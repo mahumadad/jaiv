@@ -2,7 +2,7 @@
 
 Usan transcripts armados en carpetas temporales: no leen tus sesiones reales ni ejecutan /usage.
 """
-import contextlib, dataclasses, fcntl, importlib.util, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, uuid
+import contextlib, dataclasses, fcntl, hashlib, importlib.util, io, json, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, time, types, unittest, uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -850,6 +850,19 @@ class ContratoDelSeguidor(Base):
         self.assertEqual((len(eventos), eventos[-1].call_id), (m.EVENTOS_MAX, f"t{m.EVENTOS_MAX + extra - 1}"))
         self.assertEqual(eventos[0].call_id, f"t{extra}")  # el más viejo que queda
         self.assertEqual(s.drenar_eventos(), [])
+
+    def test_leer_por_tramos_de_bytes_da_el_mismo_estado_y_los_mismos_eventos_que_de_una_vez(self):
+        for nombre in ("interactiva", "compactada"):
+            with self.subTest(nombre):
+                entero, f = self.fixture(nombre)
+                por_tramos = m.Seguidor(f)
+                while por_tramos.offset < f.stat().st_size:
+                    antes = por_tramos.offset
+                    por_tramos.actualizar({}, tope=100)
+                    self.assertLessEqual(por_tramos.offset - antes, 100)
+                ahora = f.stat().st_mtime + 10
+                self.assertEqual(self.contrato(por_tramos, ahora), self.contrato(entero, ahora))
+                self.assertEqual(por_tramos.drenar_eventos(), entero.drenar_eventos())
 
     def test_los_eventos_y_las_relaciones_no_llevan_diccionario_por_instancia(self):
         self.assertEqual((hasattr(m.Evento, "__slots__"), hasattr(m.Relacion, "__slots__")), (True, True))
@@ -10531,10 +10544,10 @@ class Idioma(Maquina):
 class PanelEnPty(Maquina):
     """El panel de verdad, en un pseudo-terminal y con un HOME de mentira: arranca, abre la vista rápida y sale limpio."""
 
-    def correr(self, teclas=(), segundos=1.6, args=(), **entorno):
+    def correr(self, teclas=(), segundos=1.6, args=(), config="", **entorno):
         import fcntl, pty, select, struct, termios
         (self.home / ".config/jaiv").mkdir(parents=True, exist_ok=True)
-        (self.home / ".config/jaiv/config.toml").write_text("")  # con config no hay primer arranque (que pregunta)
+        (self.home / ".config/jaiv/config.toml").write_text(config)  # con config no hay primer arranque (que pregunta)
         self.programa("ps")  # sin procesos: ni los claude de esta máquina, ni sus CLAUDE_CONFIG_DIR, entran en la prueba
         env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "es_CL.UTF-8",
                "LC_ALL": "es_CL.UTF-8", **entorno}
@@ -10621,6 +10634,20 @@ class PanelEnPty(Maquina):
         self.assertIn("? falta tu respuesta", antes)  # sin color, lo que te pide algo se sigue distinguiendo
 
 
+    def test_con_el_historial_activo_el_panel_de_verdad_ingiere_y_con_la_config_vacia_no_crea_nada(self):
+        self.poblar()
+        estado = self.home / ".local/state/jaiv"
+        self.correr(segundos=2.5)
+        self.assertEqual([p.name for p in estado.glob("historial*")], [])
+        _, _, codigo = self.correr(segundos=2.5, config="[historial]\nactivo = true\n")
+        self.assertEqual(codigo, 0)
+        con = sqlite3.connect(f"file:{estado / 'historial.sqlite3'}?mode=ro", uri=True)
+        self.assertEqual(con.execute("SELECT count(*) FROM events WHERE event_type = 'prompt'").fetchone(), (2,))
+        self.assertEqual(con.execute("SELECT count(*) FROM sessions").fetchone(), (2,))
+        con.close()
+        self.assertEqual({p.name: stat.S_IMODE(p.stat().st_mode) for p in estado.glob("historial*")},
+                         {"historial.sqlite3": 0o600, "historial.lock": 0o600})  # al salir no quedan -wal ni -shm
+
     def test_el_zoom_de_carriles_sobrevive_a_otro_arranque_sin_ensanchar_las_tarjetas(self):
         self.sesion("c" * 8 + "-0000-0000-0000-000000000000", [{"type": "ai-title", "aiTitle": "Revisión antigua"}, user("z"), texto("hecho")], edad_s=3000)
         _, primera, _ = self.correr(["l", "-"])
@@ -10630,6 +10657,1082 @@ class PanelEnPty(Maquina):
         self.assertIn("ventana 2 h", segunda)
         self.assertIn("Revisión antigua", segunda)
         self.assertEqual(codigo, 0)
+
+
+class AlmacenSQLite(Maquina):
+    """El almacén de eventos (historial.sqlite3): SQLite de verdad en un HOME de mentira; nada toca tu ~/.local/state."""
+    BASE = "historial.sqlite3"
+    COLUMNAS = {
+        "sessions": "provider session_id account project kind role cli_version first_model started_ts last_ts final_state",
+        "events": "event_id ts provider account session_id event_type tool call_id status category model tok_in tok_cache_read "
+                  "tok_cache_write tok_out ctx dur_ms",
+        "relations": "provider child_session_id parent_provider parent_session_id origin confidence first_seen last_seen",
+        "usage_limits": "ts provider account window used_pct resets_at",
+        "cursors": "source_key dev ino size offset head_sha updated_ts",
+    }
+    # nada de esto puede aparecer en un byte de la base: está en los fixtures como prompt, razonamiento, argumento, salida o título
+    PROHIBIDO = ("SENTINELA", "parser.py", "pytest", "old_string", "passed", "Arreglar el parser", "Buscar usos", "acme/app")
+
+    def setUp(self):
+        super().setUp()
+        m.ESTADO = self.home / ".local/state/jaiv"
+        m.CONFIG = self.home / ".config/jaiv/config.toml"
+        self.programa("ps")  # sin procesos: ni los claude ni las carpetas de esta máquina entran en la prueba
+        self.activar()
+
+    def activar(self, activo=True, dias=36500):
+        m.CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        m.CONFIG.write_text(f"[historial]\nactivo = {str(activo).lower()}\ndias = {dias}\n")
+
+    @property
+    def base(self):
+        return m.ESTADO / self.BASE
+
+    def entorno(self, **extra):
+        return {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LANG": "es_CL.UTF-8", **extra}
+
+    def cli(self, *args, **entorno):
+        return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=self.entorno(**entorno), timeout=120)
+
+    def historial(self, *args):
+        """`jaiv historial <args>` en este proceso: (código de salida, lo que imprimió)."""
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida), contextlib.redirect_stderr(salida):
+            codigo = m.historial_cmd(list(args))
+        return codigo, salida.getvalue()
+
+    def consulta(self, *args):
+        codigo, salida = self.historial(*args, "--json")
+        self.assertEqual(codigo, 0, salida)
+        return json.loads(salida)
+
+    def indexar(self, *args):
+        return self.consulta("--indexar", *args)
+
+    def filas(self, sql, *params):
+        con = sqlite3.connect(f"file:{self.base}?mode=ro", uri=True)
+        try:
+            return con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+
+    def volcado(self):
+        """Todo lo que importa de la base, sin horas de observación ni cursores."""
+        return {"events": self.filas("SELECT * FROM events ORDER BY event_id"),
+                "sessions": self.filas("SELECT * FROM sessions ORDER BY provider, session_id"),
+                "relations": self.filas("SELECT provider, child_session_id, parent_provider, parent_session_id, origin, confidence "
+                                        "FROM relations ORDER BY 1, 2, 5")}
+
+    @staticmethod
+    def evento(clave, **campos):
+        base = dict(ts=T, provider="anthropic", account="principal", session_id="s1", event_type="response")
+        return m.Evento(campos.pop("event_id", m.id_evento("prueba", clave)), **{**base, **campos})
+
+    @staticmethod
+    def sesion_fila(sid, **campos):
+        return {"provider": "anthropic", "session_id": sid, "project": "/work/app", "started_ts": T, "last_ts": T + 1, **campos}
+
+    def abrir(self, **kw):
+        h = m.Historial(**kw)
+        h.abrir()
+        self.addCleanup(h.cerrar)
+        return h
+
+    def con_los_cinco_casos(self):
+        self.carpeta_con_los_cinco_casos()
+        (self.runs / "padres.tsv").write_text(f"2026-01-05T10:00:00Z\t{RAIZ}\t{self.SESIONES['headless']}\timplementar\t/r\n")
+
+    # ── esquema, migraciones y versión ──
+
+    def test_el_esquema_se_crea_con_sus_tablas_columnas_indices_y_pragmas(self):
+        h = self.abrir()
+        self.assertEqual(h.modo, "rw")
+        ejecutar = lambda sql: h.con.execute(sql).fetchall()
+        self.assertEqual(ejecutar("PRAGMA user_version"), [(2,)])
+        self.assertEqual(ejecutar("PRAGMA journal_mode"), [("wal",)])
+        self.assertEqual((ejecutar("PRAGMA busy_timeout"), ejecutar("PRAGMA foreign_keys"), ejecutar("PRAGMA synchronous")),
+                         ([(2000,)], [(1,)], [(1,)]))
+        self.assertEqual({r[0] for r in ejecutar("SELECT name FROM sqlite_master WHERE type = 'table'")}, set(self.COLUMNAS))
+        self.assertEqual({r[0] for r in ejecutar("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")},
+                         {"events_session_ts", "events_ts", "events_cubriente"})
+        for tabla, columnas in self.COLUMNAS.items():
+            with self.subTest(tabla):
+                self.assertEqual([r[1] for r in ejecutar(f"PRAGMA table_info({tabla})")], columnas.split())
+        with self.assertRaises(sqlite3.IntegrityError):  # el origen y la confianza son un vocabulario cerrado
+            h.con.execute("INSERT INTO relations(provider, child_session_id, parent_provider, parent_session_id, origin, confidence) "
+                          "VALUES ('a', 'h', 'a', 'p', 'adivinado', 'high')")
+
+    def test_una_migracion_v1_a_v2_de_prueba_se_aplica_una_sola_vez(self):
+        self.abrir().guardar([self.evento("e1")])
+        migraciones = [*m.MIGRACIONES, "ALTER TABLE events ADD COLUMN extra TEXT"]
+        for vez in (1, 2):  # la segunda apertura no la repite: un ALTER repetido fallaría
+            with self.subTest(vez=vez), mock.patch.object(m, "MIGRACIONES", migraciones):
+                h = self.abrir()
+                self.assertEqual(h.modo, "rw")
+                self.assertEqual(h.con.execute("PRAGMA user_version").fetchall(), [(len(migraciones),)])
+                self.assertIn("extra", [r[1] for r in h.con.execute("PRAGMA table_info(events)")])
+                self.assertEqual(h.con.execute("SELECT count(*) FROM events").fetchall(), [(1,)])  # lo que había sigue ahí
+
+    def base_de_otra_version(self, version):
+        """Una base con el esquema v1 y la versión dicha, como la dejaría otro jAIv."""
+        m.ESTADO.mkdir(parents=True, mode=0o700, exist_ok=True)
+        con = sqlite3.connect(self.base)
+        con.executescript(m.MIGRACIONES[0])
+        con.execute(f"PRAGMA user_version = {version}")
+        con.execute("INSERT INTO sessions(provider, session_id, project, started_ts, last_ts) VALUES ('anthropic', 'nueva', '/p', strftime('%s', 'now'), strftime('%s', 'now'))")
+        con.commit()
+        con.close()
+
+    def test_una_base_de_un_jaiv_mas_nuevo_se_abre_solo_lectura_no_ingiere_y_avisa(self):
+        self.base_de_otra_version(99)
+        h = self.abrir()
+        self.assertEqual(h.modo, "ro")
+        self.assertIn("99", h.aviso)
+        self.assertFalse(h.guardar([self.evento("e1")]))
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(0,)])
+        self.assertEqual(self.filas("PRAGMA user_version"), [(99,)])  # ni se migra ni se baja
+        self.assertEqual([r["sesion"] for r in self.consulta()], ["nueva"])  # y se sigue pudiendo leer
+        p = m.Panel(30)
+        p.ingiere = True
+        self.carpeta_con_los_cinco_casos()
+        p.recolectar()  # el panel no ingiere en una base de otra versión
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(0,)])
+
+    def test_una_migracion_que_falla_no_borra_la_base_la_deja_en_solo_lectura_y_avisa(self):
+        self.abrir().guardar([self.evento("e1")])
+        with mock.patch.object(m, "MIGRACIONES", [*m.MIGRACIONES, "ALTER TABLE no_existe ADD COLUMN x TEXT"]):
+            h = self.abrir()
+            self.assertEqual(h.modo, "ro")
+            self.assertTrue(h.aviso)
+        self.assertEqual((self.filas("PRAGMA user_version"), self.filas("SELECT count(*) FROM events")), ([(len(m.MIGRACIONES),)], [(1,)]))
+
+    # ── permisos y privacidad ──
+
+    def test_base_wal_y_shm_son_0600_y_la_carpeta_0700_tambien_si_ya_existian_abiertas(self):
+        for abierta in (False, True):
+            with self.subTest(abierta=abierta):
+                m.ESTADO = self.tmp / f"estado-{abierta}"
+                if abierta:
+                    m.ESTADO.mkdir()
+                    m.ESTADO.chmod(0o755)
+                    self.base.touch()
+                    self.base.chmod(0o644)
+                h = self.abrir()
+                h.guardar([self.evento("e1")])
+                self.assertTrue(h.tomar_candado())
+                modos = {p.name: stat.S_IMODE(p.stat().st_mode) for p in m.ESTADO.iterdir()}
+                self.assertEqual(modos, {self.BASE: 0o600, self.BASE + "-wal": 0o600, self.BASE + "-shm": 0o600, "historial.lock": 0o600})
+                self.assertEqual(stat.S_IMODE(m.ESTADO.stat().st_mode), 0o700)
+                h.cerrar()
+
+    def test_centinela_ni_texto_ni_argumentos_ni_rutas_editadas_ni_entorno_llegan_a_ningun_byte_de_la_base(self):
+        self.con_los_cinco_casos()
+        valor_env = "SENTINELA-entorno-9f3a"
+        for camino in ("indexar", "vivo"):
+            with self.subTest(camino=camino):
+                shutil.rmtree(m.ESTADO, ignore_errors=True)
+                lector = self.abrir()  # una conexión abierta mantiene vivos el -wal y el -shm que los demás escriben
+                lector.con.execute("SELECT count(*) FROM events").fetchall()
+                if camino == "indexar":
+                    r = self.cli("historial", "--indexar", SENTINELA_ENV=valor_env)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                else:
+                    with mock.patch.dict(os.environ, {"SENTINELA_ENV": valor_env}):
+                        p = m.Panel(30)
+                        p.ingiere = True
+                        p.recolectar()
+                archivos = [m.ESTADO / n for n in (self.BASE, self.BASE + "-wal", self.BASE + "-shm")]
+                for a in archivos:
+                    self.assertTrue(a.exists(), a.name)
+                self.assertGreater(lector.con.execute("SELECT count(*) FROM events").fetchone()[0], 20)
+                for a in archivos:
+                    for prohibido in (*self.PROHIBIDO, valor_env):
+                        self.assertNotIn(prohibido.encode(), a.read_bytes(), f"{a.name}: {prohibido}")
+                lector.cerrar()
+
+    def test_lo_que_se_guarda_de_cada_sesion_es_metadato_y_el_proyecto_es_su_cwd_inicial(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        por_sesion = {r[0]: r for r in self.filas("SELECT session_id, project, kind, role, cli_version, first_model, final_state FROM sessions")}
+        self.assertEqual(set(por_sesion), {*self.SESIONES.values(), "a1b2c3"})  # el subagente sin «agent-»
+        self.assertEqual({r[1] for r in por_sesion.values()}, {"/work/app"})
+        self.assertEqual((por_sesion[self.SESIONES["interactiva"]][2], por_sesion[self.SESIONES["headless"]][2], por_sesion["a1b2c3"][2]),
+                         ("interactive", "headless", "subagent"))
+        self.assertEqual((por_sesion[self.SESIONES["headless"]][3], por_sesion["a1b2c3"][3]), ("implementar", "Explore"))
+        self.assertEqual(por_sesion[self.SESIONES["headless"]][6], "terminado")
+        self.assertEqual({r[5] for r in por_sesion.values()}, {"claude-opus-5-5"})
+
+    # ── idempotencia, UPSERT y cursores ──
+
+    def test_ingerir_dos_veces_el_mismo_transcript_deja_las_mismas_filas(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        antes = self.volcado()
+        self.assertGreater(len(antes["events"]), 20)
+        con = sqlite3.connect(self.base)
+        con.execute("DELETE FROM cursors")
+        con.commit()
+        con.close()
+        self.assertGreater(self.indexar()["archivos"], 0)  # sin cursores lo relee todo (y no hay eventos nuevos que contar)
+        self.assertEqual(self.volcado(), antes)
+
+    def test_un_event_id_que_vuelve_con_contadores_mayores_se_actualiza_con_el_maximo_y_nunca_baja(self):
+        h = self.abrir()
+        h.guardar([self.evento("r", tok_in=10, tok_out=5, ctx=100, ts=T + 5)])
+        h.guardar([self.evento("r", tok_in=7, tok_out=50, ctx=90, dur_ms=30, ts=T + 9)])
+        h.guardar([self.evento("r", tok_in=None, tok_cache_read=4)])
+        self.assertEqual(h.con.execute("SELECT tok_in, tok_out, ctx, dur_ms, tok_cache_read, ts, count(*) OVER () FROM events").fetchall(),
+                         [(10, 50, 100, 30, 4, T, 1)])
+
+    def test_la_cuenta_ya_conocida_de_un_evento_no_se_pierde_si_vuelve_sin_ella(self):
+        h = self.abrir()
+        h.guardar([self.evento("r", account="work")])
+        h.guardar([self.evento("r", account=None)])
+        self.assertEqual(h.con.execute("SELECT account FROM events").fetchall(), [("work",)])
+
+    def test_indexar_por_tramos_de_bytes_chicos_da_lo_mismo_que_de_una_vez(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        entero = self.volcado()
+        self.assertEqual(self.historial("--borrar", "--todo")[0], 0)
+        with mock.patch.object(m, "TRAMO_B", 300):
+            self.assertEqual(self.indexar()["perdidos"], 0)
+        self.assertEqual(self.volcado(), entero)  # ni un session_start repetido ni una respuesta partida de menos
+
+    def test_un_archivo_que_crece_solo_lee_lo_nuevo_y_uno_reemplazado_o_truncado_se_relee_sin_duplicar(self):
+        f = self.proj / "crece.jsonl"
+        lineas = (TRANSCRIPTS / "interactiva.jsonl").read_text().splitlines(keepends=True)
+        f.write_text("".join(lineas[:9]))
+        self.assertGreater(self.indexar()["eventos"], 0)
+        antes = self.filas("SELECT count(*) FROM events")[0][0]
+        self.assertEqual(self.indexar()["eventos"], 0)  # sin cambios no lee nada
+        with f.open("a") as fh:
+            fh.write("".join(lineas[9:11]))
+        leidos = self.indexar()["eventos"]
+        self.assertTrue(0 < leidos < antes)
+        self.assertEqual(self.filas("SELECT offset, size FROM cursors WHERE source_key LIKE '%crece.jsonl'"), [(f.stat().st_size,) * 2])
+        n = self.filas("SELECT count(*) FROM events")[0][0]
+        copia = self.tmp / "copia.jsonl"  # el mismo contenido en otro archivo (otro inodo) que ocupa su lugar
+        copia.write_text(f.read_text())
+        os.replace(copia, f)
+        self.assertEqual((self.indexar()["archivos"], self.filas("SELECT count(*) FROM events")), (1, [(n,)]))  # se releyó entero, sin eventos nuevos
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(n,)])  # y no duplicó nada
+        f.write_text("".join(lineas[:5]).replace("in000001", "xx000001"))  # más corto y con otro contenido: queda un evento nuevo
+        self.indexar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(n + 2,)])  # session_start y prompt con otro uuid; los viejos siguen
+        self.assertEqual(self.filas("SELECT offset FROM cursors WHERE source_key LIKE '%crece.jsonl'"), [(f.stat().st_size,)])
+        f.write_text(f.read_text().replace("xx000001", "yy000001"))  # mismo tamaño, otro contenido
+        self.indexar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(n + 4,)])
+
+    # ── concurrencia ──
+
+    CANDADO = ("import sys, types\n"
+               "m = types.ModuleType('jaiv'); exec(compile(open(sys.argv[1]).read(), sys.argv[1], 'exec'), m.__dict__)\n"
+               "h = m.Historial(); h.abrir(); assert h.tomar_candado()\n"
+               "h.con.execute('BEGIN IMMEDIATE')\n"
+               "print('listo', flush=True); sys.stdin.readline()\n")
+
+    def test_dos_procesos_ingiriendo_a_la_vez_uno_toma_el_candado_y_el_otro_no_escribe_ni_falla(self):
+        self.con_los_cinco_casos()
+        a = subprocess.Popen([sys.executable, "-I", "-c", self.CANDADO, SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, env=self.entorno())
+        self.addCleanup(a.kill)
+        self.assertEqual(a.stdout.readline().strip(), "listo")  # A tiene el candado y una transacción de escritura abierta
+        b = self.cli("historial", "--indexar")
+        self.assertEqual(b.returncode, 1)
+        self.assertIn(m.t("hist.ocupado"), b.stdout + b.stderr)
+        self.assertNotIn("locked", (b.stdout + b.stderr).lower())
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(0,)])  # B no escribió nada
+        lectura = self.cli("historial", "--json")  # leer sí se puede mientras otro escribe
+        self.assertEqual((lectura.returncode, lectura.stdout.strip(), lectura.stderr), (0, "[]", ""))
+        a.stdin.write("\n")
+        a.stdin.flush()
+        self.assertEqual(a.wait(timeout=20), 0)
+        c = self.cli("historial", "--indexar")
+        self.assertEqual(c.returncode, 0, c.stderr)
+        self.assertGreater(self.filas("SELECT count(*) FROM events")[0][0], 20)
+
+    def test_el_panel_sin_el_candado_no_drena_y_lo_que_queda_en_cola_se_guarda_cuando_lo_toma(self):
+        self.carpeta_con_los_cinco_casos()
+        otro = m.Historial()
+        otro.abrir()
+        self.addCleanup(otro.cerrar)
+        self.assertTrue(otro.tomar_candado())
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(0,)])
+        otro.soltar_candado()
+        p.recolectar()  # los seguidores conservaron sus eventos: nada se perdió por esperar
+        completo = self.filas("SELECT count(*) FROM events")[0][0]
+        self.assertGreater(completo, 20)
+        p.recolectar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(completo,)])
+
+    def test_una_base_ocupada_por_alguien_ajeno_salta_la_vuelta_sin_error_y_sin_perder_eventos(self):
+        self.carpeta_con_los_cinco_casos()
+        self.abrir()  # crea la base
+        ajeno = sqlite3.connect(self.base, isolation_level=None)
+        ajeno.execute("BEGIN IMMEDIATE")
+        p = m.Panel(30)
+        p.ingiere = True
+        with mock.patch.object(m, "BUSY_MS", 50):
+            p.recolectar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(0,)])
+        ajeno.execute("ROLLBACK")
+        ajeno.close()
+        p.recolectar()
+        self.assertGreater(self.filas("SELECT count(*) FROM events")[0][0], 20)
+
+    # ── ingesta en vivo y apagado ──
+
+    def test_el_panel_con_el_historial_activo_ingiere_y_lo_nuevo_de_un_transcript_llega_en_la_siguiente_vuelta(self):
+        f = self.proj / "viva.jsonl"
+        lineas = (TRANSCRIPTS / "interactiva.jsonl").read_text().splitlines(keepends=True)
+        lineas = [ln.replace("aaaaaaaa-0000-4000-8000-000000000001", UUID_P) for ln in lineas]  # su session-owner, que el panel sí resuelve
+        f.write_text(json.dumps(dueno(UUID_P)) + "\n" + "".join(lineas[:9]))
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        n = self.filas("SELECT count(*) FROM events")[0][0]
+        self.assertGreater(n, 5)
+        with f.open("a") as fh:
+            fh.write("".join(lineas[9:]))
+        p.recolectar()
+        self.assertGreater(self.filas("SELECT count(*) FROM events")[0][0], n)
+        self.assertEqual(self.filas("SELECT DISTINCT account FROM events"), [("principal",)])  # la que el panel le dio a la sesión
+
+    def test_con_el_historial_apagado_o_sin_config_no_se_crea_nada_ni_con_el_panel_ni_con_indexar(self):
+        self.carpeta_con_los_cinco_casos()
+        for config in ("apagado", "sin config"):
+            with self.subTest(config):
+                if config == "apagado":
+                    self.activar(False)
+                else:
+                    m.CONFIG.unlink()
+                p = m.Panel(30)
+                p.ingiere = True
+                p.recolectar()
+                self.assertEqual(self.historial("--indexar"), (1, m.t("hist.desactivado") + "\n"))
+                self.assertEqual(self.historial("--reconstruir")[0], 1)
+                self.assertEqual(self.historial("--json"), (0, "[]\n"))
+                self.assertEqual([x.name for x in m.ESTADO.glob("historial*")], [])
+
+    def test_una_y_json_no_crean_la_base_ni_el_candado_aunque_el_historial_este_activo(self):
+        self.carpeta_con_los_cinco_casos()
+        for args in (["--una", "--sin-uso"], ["--json", "--sin-uso"]):
+            with self.subTest(args=args):
+                r = self.cli(*args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertGreater(len(r.stdout), 50)
+                self.assertEqual([x.name for x in m.ESTADO.glob("historial*")], [])
+
+    def test_sin_sqlite_el_almacen_queda_apagado_y_doctor_lo_dice(self):
+        self.carpeta_con_los_cinco_casos()
+        with mock.patch.object(m, "sqlite3", None):
+            p = m.Panel(30)
+            p.ingiere = True
+            p.recolectar()
+            self.assertEqual(self.historial("--indexar"), (1, m.t("hist.sin_sqlite") + "\n"))
+            self.assertIn(m.t("doc.historial_sin_sqlite"), self.doctor())
+        self.assertEqual([x.name for x in m.ESTADO.glob("historial*")], [])
+
+    def test_la_config_valida_historial_y_con_un_valor_malo_el_almacen_queda_apagado(self):
+        buenos = {'[historial]\nactivo = true\ndias = 90': {"activo": True, "dias": 90}, '[historial]\nactivo = true': {"activo": True, "dias": 90},
+                  '': {"activo": False, "dias": 90}}
+        for texto_, esperado in buenos.items():
+            with self.subTest(texto_):
+                m.CONFIG.write_text(texto_)
+                self.assertEqual((m.leer_config()[1], m.setup()["historial"]), ("", esperado))
+        for texto_ in ('[historial]\nactivo = "si"', '[historial]\nactivo = true\ndias = 0', '[historial]\nactivo = true\ndias = "180"',
+                       '[historial]\nactivo = true\ndias = true'):
+            with self.subTest(texto_):
+                m.CONFIG.write_text(texto_)
+                self.assertNotEqual(m.leer_config()[1], "")
+                self.assertEqual(m.setup()["historial"], {"activo": False, "dias": 90})
+
+    # ── retención y borrado ──
+
+    def test_al_abrir_borra_lo_mas_viejo_que_dias_y_como_mucho_una_vez_al_dia(self):
+        ahora = time.time()
+        h = self.abrir(dias=30)
+        h.guardar([self.evento("viejo", ts=ahora - 40 * 86400, session_id="vieja"), self.evento("nuevo", ts=ahora - 86400, session_id="nueva")],
+                  sesiones=[self.sesion_fila("vieja"), self.sesion_fila("nueva")],
+                  limites=[{"ts": ahora - 40 * 86400, "provider": "anthropic", "account": "a", "window": "5h", "used_pct": 10.0},
+                           {"ts": ahora - 86400, "provider": "anthropic", "account": "a", "window": "5h", "used_pct": 20.0}])
+        h.cerrar()
+        h = self.abrir(dias=30)  # el mismo día: no vuelve a purgar
+        self.assertEqual(h.con.execute("SELECT count(*) FROM events").fetchall(), [(2,)])
+        h.cerrar()
+        with mock.patch.object(m.time, "time", return_value=ahora + 86400 + 60):
+            h = self.abrir(dias=30)
+        self.assertEqual(h.con.execute("SELECT session_id FROM events").fetchall(), [("nueva",)])
+        self.assertEqual(h.con.execute("SELECT session_id FROM sessions").fetchall(), [("nueva",)])
+        self.assertEqual(h.con.execute("SELECT used_pct FROM usage_limits").fetchall(), [(20.0,)])
+
+    def test_la_purga_compacta_el_archivo_solo_si_borro_mas_de_un_cuarto(self):
+        for borrar, compacta in ((260, True), (200, False)):  # de 1000 eventos
+            with self.subTest(borrar=borrar):
+                m.ESTADO = self.tmp / f"estado-{borrar}"
+                ahora = time.time()
+                h = self.abrir(dias=30)
+                h.guardar([self.evento("", event_id=f"e{i:04d}", ts=ahora - (40 * 86400 if i < borrar else 86400)) for i in range(1000)])
+                h.cerrar()
+                with mock.patch.object(m.time, "time", return_value=ahora + 86400 + 60):
+                    h = self.abrir(dias=30)
+                self.assertEqual(h.con.execute("SELECT count(*) FROM events").fetchall(), [(1000 - borrar,)])
+                libres = h.con.execute("PRAGMA freelist_count").fetchone()[0]
+                self.assertEqual(libres == 0, compacta, libres)
+
+    def test_borrar_antes_de_una_fecha_deja_lo_posterior_y_borrar_todo_quita_los_tres_archivos(self):
+        dia = lambda n: time.mktime((2026, 1, n, 12, 0, 0, 0, 0, -1))
+        h = self.abrir()
+        h.guardar([self.evento("a", ts=dia(5), session_id="solo-viejo"), self.evento("b", ts=dia(5), session_id="mixta"),
+                   self.evento("c", ts=dia(15), session_id="mixta")],
+                  sesiones=[self.sesion_fila("solo-viejo"), self.sesion_fila("mixta")],
+                  limites=[{"ts": dia(5), "provider": "anthropic", "account": "a", "window": "5h", "used_pct": 1.0},
+                           {"ts": dia(15), "provider": "anthropic", "account": "a", "window": "5h", "used_pct": 2.0}])
+        self.assertEqual(self.historial("--borrar")[0], 2)  # sin --antes ni --todo no borra nada
+        self.assertEqual(self.historial("--borrar", "--antes", "ayer")[0], 2)
+        self.assertEqual(h.con.execute("SELECT count(*) FROM events").fetchall(), [(3,)])
+        self.assertEqual(self.historial("--borrar", "--antes", "2026-01-10")[0], 0)
+        self.assertEqual(h.con.execute("SELECT session_id, count(*) FROM events GROUP BY 1").fetchall(), [("mixta", 1)])
+        self.assertEqual(h.con.execute("SELECT session_id FROM sessions").fetchall(), [("mixta",)])
+        self.assertEqual(h.con.execute("SELECT used_pct FROM usage_limits").fetchall(), [(2.0,)])
+        self.assertTrue((m.ESTADO / (self.BASE + "-wal")).exists())  # con la base abierta hay -wal y -shm
+        self.assertEqual(self.historial("--borrar", "--todo")[0], 0)
+        self.assertEqual(sorted(x.name for x in m.ESTADO.glob("historial*")), ["historial.lock"])
+
+    def test_reconstruir_con_un_transcript_borrado_avisa_cuantas_sesiones_se_pierden_y_deja_el_old(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        (self.proj / f"{self.SESIONES['headless']}.jsonl").unlink()
+        viejo = self.volcado()
+        r = self.consulta("--reconstruir")
+        self.assertEqual((r["perdidas"], r["perdidos"]), (1, 0))
+        old = Path(r["old"])
+        self.assertEqual(old, m.ESTADO / (self.BASE + ".old"))
+        self.assertEqual(stat.S_IMODE(old.stat().st_mode), 0o600)
+        self.assertEqual({s for s, *_ in self.filas("SELECT session_id FROM sessions")}, {*self.SESIONES.values(), "a1b2c3"} - {self.SESIONES["headless"]})
+        con = sqlite3.connect(old)
+        self.assertIn((self.SESIONES["headless"],), con.execute("SELECT session_id FROM sessions").fetchall())
+        self.assertEqual(con.execute("SELECT count(*) FROM events").fetchone()[0], len(viejo["events"]))
+        con.close()
+        codigo, salida = self.historial("--reconstruir")  # un .old que ya existe no se pisa en silencio
+        self.assertEqual(codigo, 1)
+        self.assertIn(str(old), salida)
+
+    # ── paridad y solo lectura ──
+
+    def vivo(self, f):
+        s = m.Seguidor(f)
+        s.actualizar({})
+        return s
+
+    def metricas_de_la_base(self, sid):
+        tok = self.filas("SELECT COALESCE(SUM(tok_in), 0), COALESCE(SUM(tok_cache_read), 0), COALESCE(SUM(tok_cache_write), 0), "
+                         "COALESCE(SUM(tok_out), 0) FROM events WHERE session_id = ? AND event_type = 'response'", sid)[0]
+        tools = self.filas("SELECT count(*) FROM events WHERE session_id = ? AND event_type = 'tool_call'", sid)[0][0]
+        fallos = self.filas("SELECT count(*) FROM events WHERE session_id = ? AND event_type = 'tool_result' "
+                            "AND status IN ('error', 'denied')", sid)[0][0]
+        return {"tok": tok, "tools": tools, "fallos": fallos}
+
+    def test_paridad_tokens_herramientas_y_fallos_de_la_base_son_los_del_estado_vivo(self):
+        self.con_los_cinco_casos()
+        rutas = {sid: self.proj / f"{sid}.jsonl" for sid in self.SESIONES.values()} | \
+                {"a1b2c3": self.proj / self.SESIONES["interactiva"] / "subagents" / "agent-a1b2c3.jsonl"}
+        for camino in ("indexar", "vivo"):
+            with self.subTest(camino=camino):
+                m.ESTADO = self.tmp / f"estado-{camino}"
+                if camino == "indexar":
+                    self.indexar()
+                else:
+                    p = m.Panel(30)
+                    p.ingiere = True
+                    p.recolectar()
+                for sid, ruta in rutas.items():
+                    s = self.vivo(ruta)
+                    self.assertEqual(self.metricas_de_la_base(sid),
+                                     {"tok": (s.tok["in"], s.tok["cr"], s.tok["cc"], s.tok["out"]), "tools": s.n_tools, "fallos": s.n_fallos}, sid)
+        self.assertEqual(self.metricas_de_la_base(self.SESIONES["interactiva"])["fallos"], 1)  # la comparación no es entre ceros
+
+    def arbol_de(self, raiz):
+        return {str(p.relative_to(raiz)): (hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None, p.stat().st_mtime_ns)
+                for p in sorted(raiz.rglob("*"))}
+
+    def test_indexar_no_toca_las_fuentes_ni_su_hash_ni_su_mtime(self):
+        self.con_los_cinco_casos()
+        fuentes = [self.p_dir, self.s_dir]
+        antes = [self.arbol_de(f) for f in fuentes]
+        self.assertGreater(len(antes[0]), 8)
+        self.indexar()
+        self.assertEqual([self.arbol_de(f) for f in fuentes], antes)
+
+    # ── consultas ──
+
+    def test_la_lista_de_sesiones_trae_duracion_modelo_tokens_estado_herramientas_y_fallos(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        filas = {r["sesion"]: r for r in self.consulta("--desde", "2026-01-01")}
+        self.assertEqual(set(filas), {*self.SESIONES.values(), "a1b2c3"})
+        i = filas[self.SESIONES["interactiva"]]
+        self.assertEqual({k: i[k] for k in ("proveedor", "proyecto", "tipo", "modelo", "herramientas", "fallos", "estado_final", "duracion_s")},
+                         {"proveedor": "anthropic", "proyecto": "/work/app", "tipo": "interactive", "modelo": "claude-opus-5-5",
+                          "herramientas": 3, "fallos": 1, "estado_final": None, "duracion_s": 16.0})
+        self.assertEqual(i["tokens"], {"in": 16, "cache_leida": 15700, "cache_escrita": 5480, "out": 175})
+        self.assertEqual(filas[self.SESIONES["headless"]]["estado_final"], "terminado")
+
+    def test_los_filtros_de_la_lista_desde_proyecto_proveedor_y_cuenta(self):
+        self.con_los_cinco_casos()
+        f = self.proj / f"{self.SESIONES['interactiva']}.jsonl"  # su session-owner, que el panel sí resuelve
+        f.write_text(f.read_text().replace("aaaaaaaa-0000-4000-8000-000000000001", UUID_P))
+        self.indexar()
+        cuantas = lambda *a: len(self.consulta(*(a if "--desde" in a else ("--desde", "2026-01-01", *a))))
+        self.assertEqual([len(self.consulta()), cuantas(), cuantas("--desde", "2026-01-06")], [0, 5, 0])  # sin --desde: los últimos 30 días
+        self.assertEqual([cuantas("--proyecto", "/work/app"), cuantas("--proyecto", "/work"), cuantas("--proyecto", "/work/ap"),
+                          cuantas("--proyecto", "/otro")], [5, 5, 0, 0])
+        self.assertEqual([cuantas("--proveedor", "anthropic"), cuantas("--proveedor", "codex")], [5, 0])
+        self.assertEqual([cuantas("--cuenta", "principal"), cuantas("--cuenta", "otra")], [2, 0])  # la interactiva y su subagente: de las demás no se sabe
+
+    def test_comparar_por_modelo_rol_y_proveedor_resume_tokens_duracion_fallos_estado_y_cache(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        vivos = [self.vivo(self.proj / f"{sid}.jsonl") for sid in self.SESIONES.values()] + \
+                [self.vivo(self.proj / self.SESIONES["interactiva"] / "subagents" / "agent-a1b2c3.jsonl")]
+        total = sum(sum(s.tok.values()) for s in vivos)
+        cr, cc = sum(s.tok["cr"] for s in vivos), sum(s.tok["cc"] for s in vivos)
+        resultados = sum(1 for s in vivos for e in s.drenar_eventos() if e.event_type == "tool_result")
+        fallos = sum(s.n_fallos for s in vivos)
+        (modelo,) = self.consulta("--comparar", "modelo", "--dias", "36500")
+        self.assertEqual((modelo["grupo"], modelo["sesiones"]), ("claude-opus-5-5", 5))
+        self.assertAlmostEqual(modelo["tokens_por_sesion"], total / 5, places=2)
+        self.assertAlmostEqual(modelo["tasa_fallos"], fallos / resultados, places=4)
+        self.assertAlmostEqual(modelo["ratio_cache"], cr / (cr + cc), places=4)
+        self.assertEqual((modelo["terminadas_pct"], modelo["bloqueadas_pct"]), (100.0, 0.0))  # solo el worker dice cómo terminó
+        roles = {g["grupo"]: g["sesiones"] for g in self.consulta("--comparar", "rol", "--dias", "36500")}
+        self.assertEqual(roles, {"implementar": 1, "Explore": 1, None: 3})
+        self.assertEqual([(g["grupo"], g["sesiones"]) for g in self.consulta("--comparar", "proveedor", "--dias", "36500")], [("anthropic", 5)])
+        self.assertEqual(self.consulta("--comparar", "modelo"), [])  # 30 días por defecto: los fixtures son de enero
+        self.assertEqual(self.historial("--comparar", "color")[0], 2)
+
+    def test_el_arbol_de_delegacion_muestra_origen_y_confianza_de_cada_arista_incluso_entre_proveedores(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        con = sqlite3.connect(self.base)
+        con.execute("INSERT INTO relations(provider, child_session_id, parent_provider, parent_session_id, origin, confidence) "
+                    "VALUES ('codex', 'nieto', 'anthropic', ?, 'process', 'low')", (self.SESIONES["headless"],))
+        con.commit()
+        con.close()
+        arbol = self.consulta("--arbol", self.SESIONES["interactiva"][:8])  # un prefijo basta
+        self.assertEqual((arbol["sesion"], arbol["origen"]), (self.SESIONES["interactiva"], None))
+        self.assertEqual([(h["sesion"], h["origen"], h["confianza"]) for h in arbol["hijos"]], [("a1b2c3", "native", "high")])
+        # el worker de padres.tsv cuelga de RAIZ, que no tiene transcript: el árbol sube hasta ahí
+        raiz = self.consulta("--arbol", self.SESIONES["headless"])
+        self.assertEqual((raiz["sesion"], raiz["hijos"][0]["sesion"], raiz["hijos"][0]["origen"]), (RAIZ, self.SESIONES["headless"], "registry"))
+        self.assertEqual([(n["proveedor"], n["sesion"], n["origen"], n["confianza"]) for n in raiz["hijos"][0]["hijos"]],
+                         [("codex", "nieto", "process", "low")])
+        codigo, texto_ = self.historial("--arbol", self.SESIONES["headless"])
+        self.assertEqual(codigo, 0)
+        self.assertRegex(texto_, r"nieto.*process.*low")
+        self.assertEqual(self.historial("--arbol", "no-existe")[0], 1)
+
+    def test_el_uso_del_plan_se_guarda_una_vez_por_lectura_y_se_consulta_en_el_tiempo(self):
+        p = m.Panel(30)
+        p.ingiere = True
+        p.uso.datos = {"principal": {"ts": T, "limites": [("5h", 40, "3pm"), ("semana", 10, "Mon")], "extra": ""}}
+        p.recolectar()
+        p.recolectar()
+        p.uso.datos["principal"] = {"ts": T + 300, "limites": [("5h", 55, "3pm")], "extra": ""}
+        p.recolectar()
+        self.assertEqual(self.filas("SELECT provider, account, window, ts, used_pct FROM usage_limits ORDER BY window, ts"),
+                         [("anthropic", "principal", "5h", T, 40.0), ("anthropic", "principal", "5h", T + 300, 55.0),
+                          ("anthropic", "principal", "semana", T, 10.0)])
+        por_ventana = {r["ventana"]: r for r in self.consulta("--uso")}
+        self.assertEqual({k: por_ventana["5h"][k] for k in ("cuenta", "lecturas", "ultima_pct", "maximo_pct")},
+                         {"cuenta": "principal", "lecturas": 2, "ultima_pct": 55.0, "maximo_pct": 55.0})
+
+    def test_las_consultas_salen_en_el_idioma_de_la_config_y_con_json_sin_adornos(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        for idioma in ("es", "en"):
+            with self.subTest(idioma=idioma):
+                m.CONFIG.write_text(f'idioma = "{idioma}"\n[historial]\nactivo = true\ndias = 36500\n')
+                m.fijar_idioma(m.leer_config()[0])
+                self.addCleanup(m.fijar_idioma, {})
+                codigo, texto_ = self.historial("--desde", "2026-01-01")
+                self.assertEqual(codigo, 0)
+                self.assertIn(m.TEXTOS[idioma]["hist.col_sesion"], texto_)
+                self.assertNotIn(m.TEXTOS["en" if idioma == "es" else "es"]["hist.col_sesion"], texto_)
+                self.assertIn(self.SESIONES["interactiva"][:8], texto_)
+        self.assertIsInstance(json.loads(self.historial("--json")[1]), list)
+
+    # ── doctor ──
+
+    def doctor(self):
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida), mock.patch.object(m.sys, "stdin", types.SimpleNamespace(isatty=lambda: False)):
+            m.doctor()
+        return sin_color(salida.getvalue())
+
+    def test_doctor_muestra_ruta_tamano_esquema_retencion_y_ultima_ingesta(self):
+        self.activar(dias=90)
+        self.con_los_cinco_casos()
+        self.indexar()
+        linea = next(ln for ln in self.doctor().splitlines() if ln.startswith("  " + m.t("doc.historial")))
+        self.assertRegex(linea, r"✓ \S*historial\.sqlite3 · \d+(\.\d+)? (B|KB|MB) · esquema v2 · retención 90 días · permisos 600/700 · última ingesta hace \d+")
+
+    def test_doctor_con_el_historial_apagado_lo_ofrece_y_con_una_base_nueva_avisa(self):
+        self.activar(False)
+        self.assertIn(m.t("doc.historial_apagado"), self.doctor())
+        self.assertEqual([x.name for x in m.ESTADO.glob("historial*")], [])
+        self.activar()
+        self.base_de_otra_version(99)
+        self.assertIn(m.t("hist.version_nueva", v=99), self.doctor())
+
+    # ── arreglos tras el checker: candado corto, cuenta, rendimiento, retención, borrado, solo lectura ──
+
+    @staticmethod
+    def iso(n):
+        return f"2026-01-05T10:{n // 60:02d}:{n % 60:02d}Z"
+
+    def transcript(self, sid, entradas, modo="w"):
+        f = self.proj / f"{sid}.jsonl"
+        with f.open(modo) as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in entradas))
+        return f
+
+    def test_con_el_panel_abierto_indexar_y_borrar_corren_y_el_panel_sigue_ingiriendo(self):
+        self.con_los_cinco_casos()
+        f = self.transcript("viva", [en(user("hola"), self.iso(0))])
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()  # el panel abre la base y la deja abierta
+        n = self.filas("SELECT count(*) FROM events")[0][0]
+        r = self.cli("historial", "--indexar")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.cli("historial", "--borrar", "--antes", "2000-01-01").returncode, 0)
+        with f.open("a") as fh:
+            fh.write(json.dumps(en(texto("listo"), self.iso(9))) + "\n")
+        p.recolectar()
+        self.assertGreater(self.filas("SELECT count(*) FROM events")[0][0], n)
+        self.assertEqual(p.aviso, "")
+        self.assertFalse(p.historial._candado)  # el candado dura lo que una vuelta, no la vida del panel
+
+    def test_con_indexar_en_curso_el_panel_salta_la_vuelta_sin_perder_eventos(self):
+        self.con_los_cinco_casos()
+        a = subprocess.Popen([sys.executable, "-I", "-c", self.CANDADO, SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, env=self.entorno())
+        self.addCleanup(a.kill)
+        self.assertEqual(a.stdout.readline().strip(), "listo")
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        self.assertEqual((self.filas("SELECT count(*) FROM events"), p.aviso), ([(0,)], ""))
+        a.stdin.write("\n")
+        a.stdin.flush()
+        self.assertEqual(a.wait(timeout=20), 0)
+        p.recolectar()
+        self.assertGreater(self.filas("SELECT count(*) FROM events")[0][0], 20)
+
+    def test_guardar_y_podar_sin_el_candado_no_escriben_si_lo_tiene_otro_y_lo_sueltan_al_terminar(self):
+        otro = self.abrir()
+        self.assertTrue(otro.tomar_candado())
+        h = self.abrir()
+        self.assertEqual((h.guardar([self.evento("e1")]), h.podar(time.time())), (False, None))
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(0,)])
+        otro.soltar_candado()
+        self.assertTrue(h.guardar([self.evento("e1")]))
+        self.assertIsNone(h._candado)  # lo tomó por una escritura y lo soltó
+        self.assertTrue(otro.tomar_candado())
+
+    def test_una_sesion_sin_cuenta_conocida_se_guarda_sin_cuenta_aunque_projects_este_enlazado_entre_cuentas(self):
+        self.transcript("sin-dueno", [en(user("hola"), self.iso(0)), en(texto("listo"), self.iso(3))])
+        self.transcript("con-dueno", [dueno(UUID_S), en(user("hola"), self.iso(0)), en(texto("listo"), self.iso(3))])
+        vistas = {it["sid"]: it["cuenta"] for it in m.Panel(30).recolectar()}
+        self.assertEqual((vistas["sin-dueno"], vistas["con-dueno"]), ("?", "delegate"))  # el panel tampoco sabe la primera
+        self.indexar()
+        self.assertEqual(self.filas("SELECT session_id, account FROM sessions ORDER BY 1"), [("con-dueno", "delegate"), ("sin-dueno", None)])
+        self.assertEqual(self.filas("SELECT DISTINCT account FROM events WHERE session_id = 'sin-dueno'"), [(None,)])
+
+    def test_la_cuenta_guardada_de_cada_sesion_es_la_que_muestra_el_panel(self):
+        self.con_los_cinco_casos()
+        self.transcript("otra", [dueno(UUID_S), en(user("hola"), self.iso(0))])
+        vistas = {it["sid"]: it["cuenta"].rstrip("?") or None for it in m.Panel(30).recolectar()}
+        self.indexar()
+        guardadas = dict(self.filas("SELECT session_id, account FROM sessions"))
+        self.assertEqual({sid: guardadas[sid] for sid in guardadas}, {sid: vistas[sid] for sid in guardadas})
+        self.assertIn("delegate", guardadas.values())
+
+    def test_la_base_nueva_trae_el_indice_cubriente_y_una_v1_se_migra_a_v2_sin_perder_nada(self):
+        self.base_de_otra_version(1)
+        self.assertEqual(self.filas("PRAGMA user_version"), [(1,)])
+        h = m.Historial()
+        h.abrir(purgar=False)  # la purga quitaría la sesión de prueba, que no tiene eventos
+        self.addCleanup(h.cerrar)
+        self.assertEqual(h.con.execute("PRAGMA user_version").fetchall(), [(len(m.MIGRACIONES),)])
+        self.assertEqual(len(m.MIGRACIONES), 2)
+        indices = {r[0] for r in h.con.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")}
+        self.assertEqual(indices, {"events_session_ts", "events_ts", "events_cubriente"})
+        self.assertEqual(h.con.execute("SELECT session_id FROM sessions").fetchall(), [("nueva",)])
+
+    def test_la_lista_y_comparar_leen_los_eventos_solo_desde_el_indice_cubriente(self):
+        h = self.abrir()
+        h.guardar([self.evento("a", ts=time.time())], sesiones=[self.sesion_fila("s1", started_ts=time.time())])
+        vistas = []
+        h.con.set_trace_callback(vistas.append)
+        m.lista_sesiones(h.con, None, None, None, None)
+        m.comparar(h.con, "modelo", 30)
+        h.con.set_trace_callback(None)
+        consultas = [s for s in vistas if s.startswith("SELECT") and "JOIN events" in s]
+        self.assertEqual(len(consultas), 2)
+        for sql in consultas:
+            plan = " ".join(str(r) for r in h.con.execute("EXPLAIN QUERY PLAN " + sql))
+            self.assertIn("COVERING INDEX events_cubriente", plan)
+
+    def test_la_lista_sin_desde_muestra_los_ultimos_30_dias_y_con_desde_lo_que_se_pida(self):
+        ahora = time.time()
+        h = self.abrir()
+        h.guardar([self.evento("a", ts=ahora - 3 * 86400, session_id="reciente"), self.evento("b", ts=ahora - 60 * 86400, session_id="vieja")],
+                  sesiones=[self.sesion_fila("reciente", started_ts=ahora - 3 * 86400), self.sesion_fila("vieja", started_ts=ahora - 60 * 86400)])
+        self.assertEqual([r["sesion"] for r in self.consulta()], ["reciente"])
+        self.assertEqual([r["sesion"] for r in self.consulta("--desde", "2000-01-01")], ["reciente", "vieja"])
+        for doc in ((REPO / "README.md").read_text(), (REPO / "man/jaiv.1").read_text()):
+            self.assertRegex(doc, r"30 (days|días)")
+
+    def test_con_el_panel_abierto_la_retencion_corre_cada_dia_y_no_compacta_en_la_vuelta_de_refresco(self):
+        ahora = time.time()
+        self.activar(dias=30)
+        self.con_los_cinco_casos()
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        con = sqlite3.connect(self.base)  # la mitad de los eventos pasa a ser de hace 90 días y el resto de ayer
+        con.execute("UPDATE events SET ts = CASE WHEN unicode(substr(event_id, 1, 1)) % 2 = 0 THEN ? ELSE ? END", (ahora - 90 * 86400, ahora - 86400))
+        con.commit()
+        con.close()
+        total = self.filas("SELECT count(*) FROM events")[0][0]
+        p.recolectar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(total,)])  # el mismo día no purga
+        with mock.patch.object(m.time, "time", return_value=ahora + 86400 + 60):
+            p.recolectar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events WHERE ts < ?", ahora - 30 * 86400), [(0,)])
+        self.assertLess(self.filas("SELECT count(*) FROM events")[0][0], total)
+        self.assertGreater(self.filas("PRAGMA freelist_count")[0][0], 0)  # sin VACUUM: borró más de un cuarto y el archivo no se compactó
+
+    def test_borrar_antes_compacta_siempre_y_no_deja_rastro_de_lo_borrado_en_ningun_archivo(self):
+        dia = lambda n: time.mktime((2026, 1, n, 12, 0, 0, 0, 0, -1))
+        h = self.abrir()
+        h.guardar([self.evento(f"b{i}", ts=dia(5), session_id="SESION-BORRADA-QQQ") for i in range(200)] +
+                  [self.evento(f"o{i}", ts=dia(20), session_id="otra") for i in range(2000)],
+                  sesiones=[self.sesion_fila("SESION-BORRADA-QQQ", project="/ruta/SECRETA-ZZZ", started_ts=dia(5)), self.sesion_fila("otra")])
+        h.cerrar()
+        r = self.cli("historial", "--borrar", "--antes", "2026-01-10")  # menos del 25 %: antes no compactaba
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(2000,)])
+        for a in m.ESTADO.glob("historial*"):
+            for rastro in (b"SESION-BORRADA-QQQ", b"SECRETA-ZZZ"):
+                self.assertNotIn(rastro, a.read_bytes(), a.name)
+        self.assertEqual(self.filas("PRAGMA freelist_count"), [(0,)])
+
+    def test_borrar_todo_quita_tambien_el_old_que_dejo_reconstruir_con_su_wal_y_shm(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        self.assertEqual(self.historial("--reconstruir")[0], 0)
+        viejo = m.ESTADO / (self.BASE + ".old")
+        self.assertTrue(viejo.exists())
+        for sufijo in ("-wal", "-shm"):
+            (m.ESTADO / (self.BASE + ".old" + sufijo)).write_text("x")
+        self.assertEqual(self.cli("historial", "--borrar", "--todo").returncode, 0)
+        self.assertEqual(sorted(x.name for x in m.ESTADO.glob("historial*")), ["historial.lock"])
+
+    def test_un_tool_result_indexado_en_otra_pasada_recibe_la_herramienta_de_su_llamada(self):
+        f = self.transcript("corta", [en(user("hola"), self.iso(0)), en(tool("t1", "Read"), self.iso(1))])
+        self.indexar()
+        self.transcript("corta", [en(resultado_con("t1", "x", error=True), self.iso(2)), en(texto("listo"), self.iso(3))], modo="a")
+        self.indexar()
+        self.assertEqual(self.filas("SELECT tool, category, status FROM events WHERE event_type = 'tool_result'"), [("Read", "read", "error")])
+        self.assertEqual(self.filas("SELECT count(*) FROM events WHERE tool IS NULL AND event_type = 'tool_result'"), [(0,)])
+        self.assertTrue(f.exists())
+
+    def test_leer_con_historial_y_doctor_no_escriben_ni_migran_la_base(self):
+        self.base_de_otra_version(1)
+        antes = hashlib.sha256(self.base.read_bytes()).hexdigest()
+        self.assertEqual([r["sesion"] for r in self.consulta()], ["nueva"])
+        self.assertEqual(self.historial("--comparar", "modelo", "--json")[0], 0)
+        self.assertIn("v1", self.doctor())
+        self.assertEqual(hashlib.sha256(self.base.read_bytes()).hexdigest(), antes)
+        self.assertEqual(self.filas("PRAGMA user_version"), [(1,)])  # sin candado no se migra
+        self.assertEqual(sorted(x.name for x in m.ESTADO.glob("historial*")), [self.BASE])  # ni -wal, ni -shm, ni candado
+
+    def test_podar_borra_las_relaciones_viejas_cuyo_hijo_ya_no_esta_y_deja_las_demas(self):
+        ahora = time.time()
+        h = self.abrir()
+        h.guardar([self.evento("a", ts=ahora, session_id="vive")], sesiones=[self.sesion_fila("vive", started_ts=ahora)])
+        h.con.executemany("INSERT INTO relations(provider, child_session_id, parent_provider, parent_session_id, origin, confidence, first_seen, last_seen) "
+                          "VALUES ('anthropic', ?, 'anthropic', 'p', 'native', 'high', ?, ?)",
+                          [("vive", 1.0, 1.0), ("muerto", 1.0, 1.0), ("reciente", ahora, ahora)])
+        h.podar(ahora - 86400)
+        self.assertEqual(h.con.execute("SELECT child_session_id FROM relations ORDER BY 1").fetchall(), [("reciente",), ("vive",)])
+
+    def test_el_panel_ingiere_en_tramos_por_vuelta_y_termina_con_todo(self):
+        self.con_los_cinco_casos()
+        with mock.patch.object(m, "INGESTA_TOPE", 5):
+            p = m.Panel(30)
+            p.ingiere = True
+            p.recolectar()
+            primera = self.filas("SELECT count(*) FROM events")[0][0]
+            self.assertTrue(0 < primera < 20, primera)
+            for _ in range(30):
+                p.recolectar()
+        completo = self.filas("SELECT count(*) FROM events")[0][0]
+        otra = self.tmp / "completo"
+        m.ESTADO = otra
+        q = m.Panel(30)
+        q.ingiere = True
+        q.recolectar()
+        self.assertEqual(completo, self.filas("SELECT count(*) FROM events")[0][0])
+
+    def test_doctor_con_una_base_corrupta_no_se_cae_y_sugiere_reconstruir(self):
+        m.ESTADO.mkdir(parents=True, mode=0o700)
+        self.base.write_bytes(os.urandom(5000))
+        linea = next(ln for ln in self.doctor().splitlines() if ln.startswith("  " + m.t("doc.historial")))
+        self.assertIn("✗", linea)
+        self.assertIn("--reconstruir", linea)
+
+    def test_doctor_muestra_los_permisos_y_avisa_si_no_son_0600_y_0700_sin_repararlos(self):
+        self.con_los_cinco_casos()
+        self.indexar()
+        linea = lambda: next(ln for ln in self.doctor().splitlines() if ln.startswith("  " + m.t("doc.historial")))
+        self.assertIn("600", linea())
+        self.assertNotIn("⚠", linea())
+        self.base.chmod(0o644)
+        m.ESTADO.chmod(0o755)
+        self.assertRegex(linea(), r"⚠.*644")
+        self.assertEqual((stat.S_IMODE(self.base.stat().st_mode), stat.S_IMODE(m.ESTADO.stat().st_mode)), (0o644, 0o755))  # avisa, no repara
+
+    def test_el_prefiltro_de_lineas_da_la_misma_base_que_sin_el_y_de_verdad_no_las_parsea(self):
+        ruido = [{"type": "api-request-blob", "blob": "SENTINELA" * 50}, {"type": "file-history-snapshot", "snapshot": {}},
+                 {"type": "last-prompt", "lastPrompt": "SENTINELA"}, {"type": "queue-operation", "content": "<task-id>zz</task-id>"},
+                 {"parentUuid": "0" * 36, "isSidechain": False, "attachment": {"type": "hook", "content": "SENTINELA"}, "type": "attachment",
+                  "uuid": "n1", "timestamp": self.iso(1)}]
+        self.con_los_cinco_casos()
+        for f in sorted(self.proj.rglob("*.jsonl")):
+            lineas = f.read_text().splitlines(keepends=True)
+            f.write_text("".join(ln + "".join(json.dumps(r) + "\n" for r in ruido) for ln in lineas))
+        volcados, cargas = {}, {}
+        for prefiltro in (False, True):
+            shutil.rmtree(m.ESTADO, ignore_errors=True)
+            cargadas = []
+            real = m.json.loads
+            with mock.patch.object(m, "PREFILTRAR", prefiltro), mock.patch.object(m.json, "loads", lambda b, *a, **k: cargadas.append(1) or real(b, *a, **k)):
+                self.assertEqual(self.indexar()["perdidos"], 0)
+            volcados[prefiltro], cargas[prefiltro] = self.volcado(), len(cargadas)
+        self.assertGreater(len(volcados[True]["events"]), 20)
+        self.assertEqual(volcados[True], volcados[False])
+        self.assertLess(cargas[True], cargas[False] * 0.7)
+
+    # ── segunda revisión: base reemplazada, cuenta al retomar, retención desde indexar, compactación, tramo denso ──
+
+    def vuelta_del_panel(self, p):
+        p.recolectar()
+
+    def test_el_panel_abierto_reabre_la_base_que_borrar_todo_quito_y_sigue_ingiriendo(self):
+        f = self.transcript("viva", [en(user("hola"), self.iso(0))])
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        self.addCleanup(lambda: p.historial and p.historial.cerrar())
+        self.assertGreater(self.filas("SELECT count(*) FROM events")[0][0], 0)
+        self.assertEqual(self.cli("historial", "--borrar", "--todo").returncode, 0)
+        self.assertFalse(self.base.exists())
+        with f.open("a") as fh:
+            fh.write(json.dumps(en(texto("listo"), self.iso(9))) + "\n")
+        p.recolectar()
+        p.recolectar()
+        self.assertEqual(self.filas("SELECT event_type FROM events WHERE event_type = 'turn_end'"), [("turn_end",)])
+        self.assertEqual([r["sesion"] for r in self.consulta("--desde", "2000-01-01")], ["viva"])
+
+    def test_borrar_todo_conserva_el_candado_mientras_borra_los_archivos(self):
+        self.abrir().guardar([self.evento("e1")])
+        otro, durante = m.Historial(), []
+        real = Path.unlink
+        def unlink(ruta, *a, **k):
+            durante.append(otro.tomar_candado())  # un panel que justo reabre no puede escribir mientras se borra
+            return real(ruta, *a, **k)
+        with mock.patch.object(Path, "unlink", unlink):
+            self.assertEqual(self.historial("--borrar", "--todo")[0], 0)
+        self.assertTrue(durante)
+        self.assertEqual(durante, [False] * len(durante))
+
+    def test_el_panel_abierto_escribe_en_la_base_nueva_y_no_en_el_old_tras_reconstruir(self):
+        f = self.transcript("viva", [en(user("hola"), self.iso(0))])
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        self.addCleanup(lambda: p.historial and p.historial.cerrar())
+        self.assertEqual(self.cli("historial", "--reconstruir").returncode, 0)
+        viejo = m.ESTADO / (self.BASE + ".old")
+        antes = sqlite3.connect(f"file:{viejo}?mode=ro", uri=True).execute("SELECT count(*) FROM events").fetchone()
+        with f.open("a") as fh:
+            fh.write(json.dumps(en(texto("listo"), self.iso(9))) + "\n")
+        p.recolectar()
+        p.recolectar()
+        despues = sqlite3.connect(f"file:{viejo}?mode=ro", uri=True).execute("SELECT count(*) FROM events").fetchone()
+        self.assertEqual(despues, antes)
+        self.assertEqual(self.filas("SELECT event_type FROM events WHERE event_type = 'turn_end'"), [("turn_end",)])
+
+    def test_al_retomar_un_archivo_la_cuenta_ya_guardada_no_se_cambia_por_la_de_la_carpeta(self):
+        (self.s_dir / "projects").unlink()  # delegate con su projects propio: la carpeta lo adivinaría como delegate
+        proj = self.s_dir / "projects" / "-r-repo"
+        proj.mkdir(parents=True)
+        f = proj / "logueada.jsonl"
+        f.write_text(json.dumps(dueno(UUID_P)) + "\n" + json.dumps(en(user("hola"), self.iso(0))) + "\n")
+        self.indexar()
+        self.assertEqual(self.filas("SELECT account FROM sessions WHERE session_id = 'logueada'"), [("principal",)])
+        with f.open("a") as fh:
+            fh.write(json.dumps(en(texto("listo"), self.iso(5))) + "\n")
+        self.indexar()
+        self.assertEqual(self.filas("SELECT account FROM sessions WHERE session_id = 'logueada'"), [("principal",)])
+        self.assertEqual(self.filas("SELECT DISTINCT account FROM events WHERE session_id = 'logueada'"), [("principal",)])
+
+    def test_indexar_aplica_la_retencion_al_abrir_y_puede_compactar(self):
+        ahora = time.time()
+        self.activar(dias=30)
+        h = self.abrir(dias=30)
+        h.guardar([self.evento(f"v{i}", ts=ahora - 90 * 86400, session_id="vieja") for i in range(300)] +
+                  [self.evento("n", ts=ahora - 86400, session_id="nueva")],
+                  sesiones=[self.sesion_fila("vieja"), self.sesion_fila("nueva", started_ts=ahora - 86400)])
+        h.con.execute("DELETE FROM cursors WHERE source_key = 'purga'")
+        h.cerrar()
+        self.indexar()
+        self.assertEqual(self.filas("SELECT DISTINCT session_id FROM events"), [("nueva",)])
+        self.assertEqual(self.filas("PRAGMA freelist_count"), [(0,)])  # borró más de un cuarto: compactó
+
+    def test_borrar_antes_avisa_si_no_pudo_compactar_porque_alguien_lee(self):
+        dia = lambda n: time.mktime((2026, 1, n, 12, 0, 0, 0, 0, -1))
+        h = self.abrir()
+        h.guardar([self.evento(f"b{i}", ts=dia(5), session_id="vieja") for i in range(50)] + [self.evento("o", ts=dia(20), session_id="otra")],
+                  sesiones=[self.sesion_fila("vieja"), self.sesion_fila("otra")])
+        lector = sqlite3.connect(self.base, isolation_level=None)
+        self.addCleanup(lector.close)
+        lector.execute("BEGIN")
+        lector.execute("SELECT count(*) FROM events").fetchall()  # una lectura abierta impide truncar el -wal
+        codigo, salida = self.historial("--borrar", "--antes", "2026-01-10")
+        self.assertIn(m.t("hist.no_compacto"), salida)
+        lector.execute("ROLLBACK")
+        codigo, salida = self.historial("--borrar", "--antes", "2026-01-11")
+        self.assertEqual(codigo, 0)
+        self.assertNotIn(m.t("hist.no_compacto"), salida)
+
+    def test_el_total_de_eventos_de_indexar_cuenta_eventos_unicos_aunque_una_respuesta_se_parta_entre_tramos(self):
+        self.con_los_cinco_casos()
+        with mock.patch.object(m, "TRAMO_B", 300):
+            r = self.indexar()
+        self.assertEqual(r["eventos"], self.filas("SELECT count(*) FROM events")[0][0])
+
+    def test_indexar_no_pierde_eventos_en_un_tramo_denso(self):
+        lineas = [en(user("hola"), self.iso(0))]
+        for i in range(3000):
+            lineas += [en(tool(f"t{i}", "Read"), self.iso(1 + i)), en(resultado(f"t{i}"), self.iso(1 + i))]
+        self.transcript("densa", lineas)
+        r = self.indexar()
+        self.assertEqual(r["perdidos"], 0)
+        self.assertGreaterEqual(self.filas("SELECT count(*) FROM events WHERE session_id = 'densa'")[0][0], 6000)
+
+    def test_quien_ya_tenia_el_candado_lo_conserva_despues_de_guardar(self):
+        h = self.abrir()
+        self.assertTrue(h.tomar_candado())
+        h.guardar([self.evento("e1")])
+        self.assertFalse(m.Historial().tomar_candado())
+
+    def test_si_guardar_falla_con_un_error_de_sqlite_los_eventos_vuelven_a_la_cola_y_se_guardan_despues(self):
+        f = self.transcript("viva", [en(user("hola"), self.iso(0))])
+        p = m.Panel(30)
+        p.ingiere = True
+        p.recolectar()
+        self.addCleanup(lambda: p.historial and p.historial.cerrar())
+        base = self.filas("SELECT count(*) FROM events")[0][0]
+        con = sqlite3.connect(self.base, isolation_level=None)
+        con.execute("CREATE TRIGGER falla BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'forzado'); END")
+        with f.open("a") as fh:
+            fh.write(json.dumps(en(texto("listo"), self.iso(9))) + "\n")
+        p.recolectar()
+        self.assertIn("forzado", p.aviso)
+        self.assertEqual(self.filas("SELECT count(*) FROM events"), [(base,)])
+        con.execute("DROP TRIGGER falla")
+        con.close()
+        p.recolectar()
+        self.assertEqual(self.filas("SELECT event_type FROM events WHERE event_type = 'turn_end'"), [("turn_end",)])
+
+    # ── fallas que la suite no detectaba ──
+
+    def test_un_indexar_con_la_ultima_linea_a_medio_escribir_no_pierde_ese_evento_en_la_siguiente_pasada(self):
+        lineas = [json.dumps(e) + "\n" for e in (en(user("hola"), self.iso(0)), en(texto("listo"), self.iso(5)))]
+        f = self.proj / "viva.jsonl"
+        f.write_text(lineas[0] + lineas[1][:25])
+        self.indexar()
+        self.assertEqual(self.filas("SELECT event_type FROM events WHERE event_type = 'turn_end'"), [])
+        with f.open("a") as fh:
+            fh.write(lineas[1][25:])
+        self.indexar()
+        self.assertEqual(self.filas("SELECT event_type FROM events WHERE event_type = 'turn_end'"), [("turn_end",)])
+
+    def test_una_migracion_de_varias_sentencias_que_falla_a_la_mitad_no_deja_nada_a_medias(self):
+        self.abrir().cerrar()
+        migraciones = [*m.MIGRACIONES, "CREATE TABLE parcial(x INTEGER);\nALTER TABLE no_existe ADD COLUMN y TEXT;"]
+        with mock.patch.object(m, "MIGRACIONES", migraciones):
+            h = self.abrir()
+            self.assertEqual(h.modo, "ro")
+        self.assertEqual(self.filas("SELECT name FROM sqlite_master WHERE name = 'parcial'"), [])
+        self.assertEqual(self.filas("PRAGMA user_version"), [(len(m.MIGRACIONES),)])
+
+    def test_el_arbol_sube_por_la_relacion_de_mayor_confianza_de_cada_hijo(self):
+        h = self.abrir()
+        h.con.executemany("INSERT INTO relations(provider, child_session_id, parent_provider, parent_session_id, origin, confidence, last_seen) "
+                          "VALUES ('anthropic', 'hijo', 'anthropic', ?, ?, ?, ?)",
+                          [("padre-malo", "process", "low", 100.0), ("padre-bueno", "registry", "high", 1.0)])
+        self.assertEqual(self.consulta("--arbol", "hijo")["sesion"], "padre-bueno")
+
+    def test_un_archivo_truncado_que_conserva_sus_primeros_4_kb_se_relee_entero(self):
+        f = self.proj / "larga.jsonl"
+        lineas = [json.dumps(en(user(f"pedido {i} " + "x" * 300, uuid=f"u{i}"), self.iso(i))) + "\n" for i in range(30)]
+        f.write_text("".join(lineas))
+        self.assertGreater(f.stat().st_size, 3 * m.HEAD_B)
+        self.indexar()
+        antes = self.filas("SELECT count(*) FROM events WHERE event_type = 'prompt'")[0][0]
+        cuerpo = "".join(lineas[:20])  # misma cabeza, más corto
+        with f.open("r+") as fh:
+            fh.truncate(len(cuerpo))
+        with f.open("a") as fh:
+            fh.write(json.dumps(en(user("nuevo " + "y" * 300, uuid="unuevo"), self.iso(40))) + "\n")
+        self.assertLess(f.stat().st_size, sum(map(len, lineas)))
+        self.indexar()
+        self.assertEqual(self.filas("SELECT count(*) FROM events WHERE event_type = 'prompt'"), [(antes + 1,)])
+
+    def test_los_permisos_denegados_cuentan_como_fallos_en_la_lista(self):
+        self.transcript("den", [en(user("hola"), self.iso(0)), en(tool("t1", "Bash"), self.iso(1)),
+                                en(resultado_con("t1", "The user doesn't want to proceed with this tool use.", error=True), self.iso(2)),
+                                en(tool("t2", "Read"), self.iso(3)), en(resultado_con("t2", "boom", error=True), self.iso(4)),
+                                en(tool("t3", "Read"), self.iso(5)), en(resultado_con("t3", "ok"), self.iso(6))])
+        self.indexar()
+        self.assertEqual(self.filas("SELECT status FROM events WHERE event_type = 'tool_result' ORDER BY ts"), [("denied",), ("error",), ("ok",)])
+        (fila,) = self.consulta("--desde", "2026-01-01")
+        self.assertEqual((fila["herramientas"], fila["fallos"]), (3, 2))
+
+    def test_el_proyecto_de_una_sesion_es_su_cwd_inicial_aunque_baje_a_una_subcarpeta(self):
+        self.transcript("baja", [en(user("hola", cwd="/inicio"), self.iso(0)), en(user("otra", cwd="/inicio/sub"), self.iso(2))])
+        self.indexar()
+        self.transcript("baja", [en(user("mas", cwd="/inicio/sub/mas"), self.iso(4))], modo="a")
+        self.indexar()  # el seguidor de la segunda pasada solo ve las subcarpetas: la base conserva la primera
+        self.assertEqual(self.filas("SELECT project FROM sessions WHERE session_id = 'baja'"), [("/inicio",)])
+
+    def test_el_estado_final_de_una_sesion_es_el_ultimo_que_dijo(self):
+        self.transcript("worker", [en(user("haz", entry="sdk-cli"), self.iso(0)),
+                                   en(tool("f1", "StructuredOutput", {"estado": "pregunta"}, entry="sdk-cli"), self.iso(2)),
+                                   en(tool("f2", "StructuredOutput", {"estado": "terminado"}, entry="sdk-cli"), self.iso(5))])
+        self.indexar()
+        self.assertEqual(self.filas("SELECT final_state FROM sessions WHERE session_id = 'worker'"), [("terminado",)])
 
 
 class Distribucion(unittest.TestCase):
@@ -10694,6 +11797,34 @@ class Distribucion(unittest.TestCase):
         self.assertIn("jaiv --solo-lectura", readme)
         self.assertIn("[acciones]", man)
         self.assertIn("--solo-lectura", self.definiciones("OPTIONS"))
+
+    HISTORIAL_BANDERAS = ("--desde --proyecto --proveedor --cuenta --comparar --dias --arbol --uso --indexar --reconstruir "
+                          "--borrar --antes --todo --json").split()
+
+    def test_las_completions_ofrecen_el_subcomando_historial_y_sus_banderas(self):
+        for archivo in ("jaiv.zsh", "jaiv.bash"):
+            texto_ = (self.COMPLETIONS / archivo).read_text()
+            for palabra in ["historial", *self.HISTORIAL_BANDERAS]:
+                with self.subTest(archivo=archivo, palabra=palabra):
+                    self.assertRegex(texto_, rf"(?<![\w-]){re.escape(palabra)}(?![\w-])")
+        self.assertEqual(self.completar("hi"), ["historial"])
+        self.assertEqual(sorted(self.completar("historial", "-")), sorted(self.HISTORIAL_BANDERAS))
+        self.assertEqual(sorted(self.completar("historial", "--comparar", "")), ["modelo", "proveedor", "rol"])
+        self.assertEqual(self.completar("historial", "--c"), ["--comparar", "--cuenta"])
+        self.assertEqual(self.completar("historial", "--arbol", ""), [])  # espera un id
+
+    def test_la_ayuda_el_readme_y_la_man_page_explican_que_guarda_el_historial_y_que_no(self):
+        readme, man = (REPO / "README.md").read_text(), self.MAN.read_text().replace("\\-", "-")
+        self.assertIn("jaiv historial", m.__doc__)
+        self.assertRegex(man, r"(?m)^\.B(R)? historial")
+        self.assertIn("[historial]", man)
+        self.assertRegex(readme, r"\[historial\]\nactivo = false")
+        seccion = re.search(r"\n## History\n(.*?)\n## ", readme, re.S).group(1)
+        for pieza in ("historial.sqlite3", "activo = false", "dias = 90", "jaiv historial --indexar", "--comparar", "--borrar", "0600",
+                      "network", "token counts", "tool names", "never", "prompt", "argument", "environment", "per 1,000 events"):
+            self.assertIn(pieza, seccion, pieza)
+        privacidad = re.search(r"\n## Privacy\n(.*?)\n## ", readme, re.S).group(1)
+        self.assertIn("historial.sqlite3", privacidad)  # la promesa de "no guarda nada" ya no es incondicional
 
     def test_las_completions_mencionan_cada_subcomando_y_cada_bandera(self):
         for archivo in ("jaiv.zsh", "jaiv.bash"):

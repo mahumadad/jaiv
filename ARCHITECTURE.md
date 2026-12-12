@@ -56,6 +56,7 @@ tests patch it there.
 | `src/jaiv/agentes.py` | `Agentes`: `claude agents --json` |
 | `src/jaiv/maquinas.py` | `Maquinas`: other machines over ssh (`ssh_args()`, `leer_snapshot()`) |
 | `src/jaiv/hooks.py` | `eventos_hook()`, `necesita_de()`, `hay_guard()`: what Claude Code hooks reported |
+| `src/jaiv/historial.py` | `Historial` (the SQLite store: schema, migrations, retention, lock, UPSERTs), the queries and `historial_cmd()` behind `jaiv historial` |
 | `src/jaiv/panel.py` | `Panel`: collects the sessions each cycle (`recolectar()`) and draws every view (`pantalla()`) |
 | `src/jaiv/acciones.py` | `lanzar_respuesta()`, `responder_cmd()`, `detener_cmd()`, `detener_ya()`, `snapshot()`: the only code that acts on processes |
 | `src/jaiv/entrada.py` | `accion()` and `entrada()`: keyboard and mouse |
@@ -71,7 +72,7 @@ Every cycle (`REFRESCO_S`) the live panel runs `Panel.recolectar()`:
    (`*.jsonl` and `subagents/agent-*.jsonl` under each account's `projects/`), plus any older one whose headless worker
    process is still running. A source whose folder does not exist is skipped, not an error.
 3. For each one, a `Seguidor` reads the new bytes and updates its state (phase, context, tokens, model, last action,
-   subagents, failures). It also queues `Evento`s (`drenar_eventos()` hands them over); nothing reads them yet.
+   subagents, failures). It also queues `Evento`s (`drenar_eventos()` hands them over); at the end of the cycle the panel saves them in the history if it is on.
 4. `Identidad` decides the account; `proceso_vivo()` and `vigente()` decide whether a live `claude` process really belongs
    to the session; `eventos_hook()` and `necesita_de()` add what the hooks reported.
 5. `clasificar()` turns that into a visible state and a group (needs you, working, waiting for input, finished, idle).
@@ -90,7 +91,8 @@ whether they declare hooks); `ps` for the live `claude` processes; `claude -p /u
 Writes, and only these:
 
 - the state folder `~/.local/state/jaiv` (mode 0700, files 0600), always through `abrir_estado()` or `escribir_estado()`:
-  usage readings and history, account history, learned context windows, summaries, panel preferences, hook events, ssh logs;
+  usage readings and history, account history, learned context windows, summaries, panel preferences, hook events, ssh logs, and
+  with `[historial] activo = true` `historial.sqlite3` (created 0600 before SQLite opens it) and `historial.lock`;
 - `config.toml`, only if you answer yes in `doctor()` or on first run;
 - a small request file under `~/.local/state` when a notification is clicked (so the panel can focus that session), and
   `jaiv-teclas.log` there only with `JAIV_DEBUG=1`.
@@ -112,12 +114,48 @@ It acts on processes only from `acciones.py`: `lanzar_respuesta()` runs the conf
   leaves that piece blank.
 - **One namespace.** The generated file shares its module state by name; see "How to edit".
 
-## Notes for the history store (not done yet)
+## The history store
 
-- `Seguidor.drenar_eventos()` may hand over the same `event_id` again with larger counters (a response that keeps growing):
-  the store must UPSERT taking the maximum of each counter. Events beyond `EVENTOS_MAX` per follower are dropped oldest
-  first and counted in `eventos_perdidos`, so the store has to drain every cycle.
+`src/jaiv/historial.py` is off unless `[historial] activo = true`. `Historial` owns `~/.local/state/jaiv/historial.sqlite3`
+(schema in `MIGRACIONES`, a list applied in order under `BEGIN IMMEDIATE` by whoever holds the lock and tracked by `PRAGMA user_version`: v1 the tables, v2 the covering index `events_cubriente` that the session list and `--comparar` read); a base
+from a newer jAIv, or a migration that fails, opens read-only and `jaiv doctor` says so. It never stores text (see the README's
+History section); a test looks for prompts, tool arguments and the environment in the bytes of the three files.
+
+- **Who writes.** Only the holder of a non-blocking `flock` on `historial.lock`, which `guardar()` and `podar()` take for the length
+  of one write (`Historial._con_candado()`) unless the caller already holds it. The interactive panel (`Panel.ingiere`; `--una`,
+  `--json` and `doctor` never ingest or create anything) takes it for one refresh, drains the `Seguidor`s (at most `INGESTA_TOPE`
+  events per refresh; the rest stays queued) and saves events, sessions, relations and new `/usage` readings in one transaction;
+  `--indexar`, `--reconstruir` and `--borrar` hold it for their whole run, so the panel skips those turns. If the lock is held
+  elsewhere or the base is busy for longer than `BUSY_MS`, that cycle is skipped and `Seguidor.devolver_eventos()` puts the events
+  back in the queue. Readers (`jaiv historial` queries, `doctor`) open with `mode=ro`: they neither migrate nor take the lock.
+- **Idempotence.** Events are an UPSERT by `event_id` that keeps the maximum of every counter and never replaces a known value
+  with an empty one (never `INSERT OR IGNORE`: a response that keeps growing would stay at its first, smallest version).
+  `Seguidor.drenar_eventos()` may hand over the same `event_id` again with larger counters, and events beyond `EVENTOS_MAX`
+  per follower are dropped oldest first (counted in `eventos_perdidos`), so the store drains every cycle.
+- **Backfill.** `jaiv historial --indexar` reads each transcript in `TRAMO_B` byte chunks (`Seguidor.actualizar(mapa, tope)`),
+  drains the events of every chunk and saves them in batches of `LOTE_EVENTOS` (one transaction per batch, rows sorted by
+  `event_id`) with the cursor (`dev`, `ino`, `size`, `offset` of the first unread line, hash of the first 4 KB) of the last chunk
+  in the same transaction. Its `Seguidor`s run with `prefiltrar`: lines that cannot yield an event are not parsed (those whose
+  first key is a type of their own, such as `api-request-blob` or `file-history-snapshot`, and `attachment` lines; see
+  `SIN_EVENTOS`), which is about half of the bytes of a real transcript. A replaced or truncated file is read again from zero;
+  a file that only grew resumes at its offset with a fresh `Seguidor` (`retomar()`), which no longer knows the tool names of
+  calls made before the offset: `Historial.completar_herramientas()` fills in the `tool` and `category` of those `tool_result`
+  events from their `tool_call` afterwards. `--reconstruir` renames the base (and its `-wal`/`-shm`) to `.old`.
+- **Session names.** A subagent is stored without the `agent-` prefix of its file, as the panel and `--json` call it.
+- **Account.** The panel's own answer (`Identidad`, without the `?` of the inferred ones). When the panel does not know, the
+  session is stored without an account (`NULL`): the folder where the file physically is says nothing when several accounts share
+  a `projects` folder by symlink.
+- **Retention.** At open and, with the panel open, every `PURGA_CADA_S` (`Historial.purgar_si_toca()`), at most once a day between
+  all jAIv (the `purga` row of `cursors`): events and plan readings older than `dias`, sessions left without events and the
+  relations of sessions that are gone; `VACUUM` if more than a quarter of the events went, except from the panel (its base is
+  opened with `compactar=False`, since a `VACUUM` would freeze the refresh). `--indexar` applies it on open (and may compact); `--borrar --antes` always compacts (and warns on stderr if a reader keeps it from truncating the `-wal`), with
+  `secure_delete` and a truncating checkpoint, so nothing deleted stays in the file or in the `-wal`; `--borrar --todo` also removes
+  the `.old` files. The last connection to close switches the base back from WAL to DELETE so the folder keeps no `-wal`/`-shm`.
+
+Known gaps:
+
 - When another response is interleaved between lines of the same `message.id`, `Seguidor.tok` counts the split response
   twice (already so in 0.2.0) while the `response` events do not. The events are the truth; fix `tok` then.
 - A resumed session in a new file (a fork) repeats the copied history under another session id, so nothing is shared:
   deduplicate `response` by `message.id` without the session, or document it.
+- The panel does not backfill by itself in slices; only `--indexar` does. A first refresh over many sessions is saved `INGESTA_TOPE` events at a time.

@@ -17,6 +17,10 @@ from jaiv.comun import (
 CATEGORIAS = {"Read": "read", "Glob": "read", "Grep": "read", "Bash": "shell", "WebFetch": "web", "WebSearch": "web",
               "Agent": "agent", "Task": "agent"}
 EVENTOS_MAX = 2000  # eventos sin drenar por seguidor: al pasarlo se suelta el más viejo y se cuenta en eventos_perdidos
+# Líneas que no pueden aportar un evento (el almacén las salta sin parsear su cuerpo): las de tipo propio de Claude Code que no son
+# user, assistant, system ni session-owner (empiezan por {"type": "x"), y las attachment, que llevan "attachment" como tercera clave.
+SIN_EVENTOS = re.compile(rb'\{\s*"type"\s*:\s*"(?!(?:user|assistant|system|session-owner)")|'
+                         rb'\{"parentUuid":(?:null|"[^"]*"),"isSidechain":(?:true|false),"attachment":')
 ESTADOS_WORKER = ("terminado", "pregunta", "bloqueado")  # lo único que de un StructuredOutput llega a un evento
 
 
@@ -27,6 +31,8 @@ def categoria_de(herramienta):
 class Seguidor:
     """Lee un transcript de forma incremental (solo lo nuevo en cada vuelta) y deduce su fase."""
     proveedor = "anthropic"
+    prefiltrar = False        # el almacén lo activa al indexar: no parsea las SIN_EVENTOS (de ellas el panel saca el título, el costo, etc.)
+    eventos_max = EVENTOS_MAX  # el almacén lo sube al indexar, porque drena cada tramo de bytes
 
     def __init__(self, ruta):
         self.ruta, self.offset, self.resto = ruta, 0, b""
@@ -86,7 +92,8 @@ class Seguidor:
     def umbral(self, nombre):
         return umbral(nombre, self.cuenta_u)
 
-    def actualizar(self, mapa):
+    def actualizar(self, mapa, tope=None):
+        """Lee lo nuevo del transcript; con `tope`, a lo más esos bytes (el almacén indexa por tramos para drenar entre uno y otro)."""
         try:
             st = self.ruta.stat()
         except OSError:
@@ -98,17 +105,23 @@ class Seguidor:
             return
         with self.ruta.open("rb") as fh:
             fh.seek(self.offset)
-            datos = self.resto + fh.read()
+            datos = self.resto + fh.read(tope)
             self.offset = fh.tell()
         lineas = datos.split(b"\n")
         self.resto = lineas.pop()
         pos = self.offset - len(datos)  # dónde empieza la primera línea completa
         for ln in lineas:
             self._linea, pos = pos, pos + len(ln) + 1
+            if self.prefiltrar and SIN_EVENTOS.match(ln):
+                continue
             try:
                 self._entrada(json.loads(ln), mapa)
             except (ValueError, AttributeError, TypeError):
                 continue
+
+    def retomar(self, offset):
+        """Sigue leyendo desde `offset` (el comienzo de una línea) sin haber leído lo anterior: la sesión ya se anunció, no se repite session_start."""
+        self.offset, self._iniciada = offset, True
 
     def _nodo(self, ts, tipo, texto, tid=None, espera=False):
         n = {"ts": ts or self.mtime, "tipo": tipo, "texto": texto, "id": tid, "fin": None, "error": False, "espera": espera}
@@ -127,7 +140,7 @@ class Seguidor:
 
     def _guarda(self, eid, evento):
         self._por_entregar[eid] = evento
-        if len(self._por_entregar) > EVENTOS_MAX:
+        if len(self._por_entregar) > self.eventos_max:
             del self._por_entregar[next(iter(self._por_entregar))]
             self.eventos_perdidos += 1
 
@@ -150,6 +163,10 @@ class Seguidor:
         eventos = [replace(e, account=cuenta) for e in self._por_entregar.values()]
         self._por_entregar.clear()
         return eventos
+
+    def devolver_eventos(self, eventos):
+        """Lo que el almacén no pudo guardar vuelve a la cola, delante de lo que haya llegado entre tanto (que, de un mismo evento, manda)."""
+        self._por_entregar = {e.event_id: e for e in eventos} | self._por_entregar
 
     @property
     def eventos(self):

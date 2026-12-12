@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- `jaiv historial`: an opt-in local history of your sessions in SQLite (`[historial] activo = true`, `dias = 90`). The panel saves
+  what each session did (times, models, tool names, token counts, states, delegation); never prompts, answers, tool arguments
+  or output. Query it (`--comparar`, `--arbol`, `--uso`, `--desde`/`--proyecto`/`--proveedor`/`--cuenta`, `--json`), backfill it
+  from the transcripts (`--indexar`), rebuild it (`--reconstruir`) or delete it (`--borrar --antes`/`--todo`). `jaiv doctor` has a
+  history line. See "History" in the README.
 - The README shows six real recordings of the panel (names anonymized), in English and Spanish, in `docs/screenshots/live-*.svg`.
 - `--json` sessions carry `proveedor` (`"anthropic"`) and `padre_origen` (where the parent link came from).
 - The families view marks a parent link that is only a guess (environment or process tree) with `≈`: on the branch

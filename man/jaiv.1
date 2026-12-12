@@ -28,6 +28,9 @@ jaiv \- watch all your Claude Code agents live, across all your accounts
 .RB [ \-w ]
 .RI [ hours ]
 .br
+.B jaiv historial
+.RI [ options ]
+.br
 .B jaiv doctor
 .br
 .B jaiv hook
@@ -53,6 +56,13 @@ processes, and the
 .B settings*.json
 files (only to see whether they declare hooks).
 It writes only its own state and, if you say yes, its configuration.
+With
+.B [historial]
+.B activo = true
+that state includes a SQLite history of what happened in each session
+(see
+.BR historial ),
+never the text of a conversation.
 .PP
 Without arguments, or with
 .BR \-m ,
@@ -141,6 +151,44 @@ hours (default 24).
 With
 .BR \-w ,
 refresh it every few seconds and notify about new events.
+.TP
+.B historial
+The local history of your sessions, kept in
+.I historial.sqlite3
+only if you turn it on with
+.BR [historial] .
+Without options it lists the sessions of the last 30 days
+(duration, model, tokens, tools, failures, final state);
+.BR \-\-desde " " YYYY\-MM\-DD ,
+.BR \-\-proyecto " " dir ,
+.BR \-\-proveedor " " name
+and
+.BR \-\-cuenta " " name
+filter them.
+.BR \-\-comparar " " modelo | rol | proveedor
+compares groups of sessions over the last
+.BR \-\-dias " " N
+days (default 30).
+.BR \-\-arbol " " id
+prints the delegation tree of a session
+(an id prefix is enough),
+with the origin and confidence of each edge.
+.B \-\-uso
+shows the plan usage over time.
+.B \-\-indexar
+reads every transcript, only in read mode, into the history;
+.B \-\-reconstruir
+renames the database to
+.I historial.sqlite3.old
+and indexes everything again;
+.B \-\-borrar \-\-antes
+.I YYYY\-MM\-DD
+or
+.B \-\-borrar \-\-todo
+deletes part or all of it.
+.B \-\-json
+prints JSON.
+The panel ingests while it is open; only one jaiv writes at a time.
 .TP
 .B doctor
 Show what jaiv detects on this machine:
@@ -300,6 +348,17 @@ Only
 (a boolean) in a file that parses but has an error elsewhere keeps them on.
 Without a config file they are on.
 .TP
+.B [historial]
+.B activo
+= true keeps the history (default false) and
+.B dias
+is how many days of events it keeps (default 90).
+It stores ids, times, project folder, model, CLI version, role,
+tool names, category, state, token counts, plan percentages
+and delegation relations;
+never prompts, answers, reasoning, tool arguments or output,
+commands, edited file paths, URLs or the environment.
+.TP
 .B [costo]
 .B mostrar
 = false hides every amount in dollars (header, cards, detail, accounts view,
@@ -380,6 +439,17 @@ where
 records events; at 1 MB it moves to
 .IR eventos.jsonl.1 .
 .TP
+.I ~/.local/state/jaiv/historial.sqlite3
+The history, with its
+.I \-wal
+and
+.I \-shm
+files and
+.IR historial.lock ,
+only if
+.B [historial]
+is on (mode 0600).
+.TP
 .I <config_dir>/projects/
 The transcripts of each account.
 .SH ENVIRONMENT
@@ -402,6 +472,10 @@ and
 exit with 1 when the worker is not found, is busy, is not running,
 or jaiv could not send the reply or stop it.
 They exit with 2 when called without their arguments.
+.B historial
+exits with 1 when the history is off, busy,
+newer than this jaiv or has no such session for a tree,
+and with 2 when its arguments are wrong.
 .SH SEE ALSO
 .BR claude (1)
 .SH LICENSE
