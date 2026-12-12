@@ -1331,7 +1331,7 @@ class Panel:
                 out.append(c("90", f"│  {hora} ") + c("37", "« " + ajustar(n["texto"], W - 20)))
             else:
                 colm = "1;32" if n["tipo"] == "⇪" else "31" if n["tipo"] == "!" else "33"
-                out.append(c("90", f"│  {hora} ") + c(colm, f"{n['tipo']} {n['texto']}"))
+                out.append(c("90", f"│  {hora} ") + c(colm, ajustar(f"{n['tipo']} {n['texto']}", W - 12)))
         return out[-max(1, H):] or [c("90", t("pasos.sin"))]
 
     def _texto_tab(self, it, W, ahora):
@@ -1767,8 +1767,9 @@ class Panel:
                 actual["fin"] = n["fin"] or ahora
         for turno in turnos[-max(1, H - len(out)):]:
             hora = time.strftime("%H:%M", time.localtime(turno["ts"]))
-            out.append(f"  {hora} " + c("1;35", "»") + t("ciclo.vueltas", n=turno["tools"], d=dur(turno["fin"] - turno["ts"]))
-                       + (c("31", t("ciclo.fallos", n=turno["errores"])) if turno["errores"] else "") + "  " + c("90", ajustar(turno["texto"], W - 40)))
+            linea = (f"  {hora} " + c("1;35", "»") + t("ciclo.vueltas", n=turno["tools"], d=dur(turno["fin"] - turno["ts"]))
+                     + (c("31", t("ciclo.fallos", n=turno["errores"])) if turno["errores"] else "") + "  ")
+            out.append(linea + c("90", ajustar(turno["texto"], max(10, W - ancho(ANSI.sub("", linea))))))
         return out[:max(1, H)]
 
     def dib_conversacion(self, it, W, H, ahora):

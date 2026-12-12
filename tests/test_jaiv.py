@@ -2962,6 +2962,23 @@ class DetalleCorto(Base):
                 self.assertTrue(all(l.endswith(("╮", "│", "╯")) for l in lineas if "╭" in l or "╰" in l), (W, nombre))
                 self.assertTrue(all(m.ancho(l) == W for l in lineas if l.rstrip().endswith(("╮", "╯"))), (W, nombre))
 
+    def test_ninguna_linea_del_detalle_pasa_su_ancho_ni_con_razonamiento_largo_ni_con_turnos_fallidos(self):
+        # con la columna lateral, lo que pasa del ancho del detalle empuja las tarjetas de la derecha
+        largo = "razonamiento sin cortar " * 20
+        ent = []
+        for k in range(3):
+            ent += [user(f"pedido {k} " * 10), texto("ok", thinking=largo), tool(f"b{k}", "Bash", {"command": "false"}),
+                    resultado(f"b{k}", error=True)]
+        p = self.panel(ent)
+        ahora = time.time()
+        for W in (m.LATERAL_MIN_W - m.LATERAL_W - 1, 200 - m.LATERAL_W - 1):  # el ancho que le deja la columna lateral
+            for k, nombre in enumerate(p.tabs()):
+                with self.subTest(W=W, pestaña=nombre):
+                    p.tab = k
+                    lineas = [sin_color(l) for l in p.dib_detalle(W, 60, ahora)]
+                    self.assertTrue(any(l.strip() for l in lineas))
+                    self.assertEqual([l for l in lineas if m.ancho(l) > W], [])
+
     def test_cabecera_de_tres_lineas_y_pestanas(self):
         lineas = self.ver(self.completa())
         self.assertEqual(lineas[2], "Arreglar login")
