@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Changed
+- Replying to an agent (`r`) now sends with `Enter`; you no longer type «si» to confirm. `Esc` cancels. `x` (stop) and `b`
+  (relaunch the brief) still ask for the whole word.
 - Removed the static screenshots nobody linked from `docs/screenshots` (the Spanish ones and the English cards, families, map, lanes,
   accounts, activity and doctor). `tools/demo.py --screenshots` now writes there only the four English captures the README shows
   (SVG, and PNG with Chrome) and the animated `demo*.svg`.

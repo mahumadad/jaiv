@@ -72,10 +72,10 @@ def accion(p, tecla, fd=None):
                 p.aviso = t("a.cancelada")
                 return
 
-            def enviar(ok):
+            def enviar(ok):  # Enter solo envía; lo que sea que escribas que no sea «si» cancela
                 if solo_lectura(p):
                     return
-                if ok.lower() not in SI:
+                if ok and ok.lower() not in SI:
                     p.aviso = t("a.nada_enviado")
                 elif corre():
                     p.aviso = ocupado

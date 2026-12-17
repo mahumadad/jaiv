@@ -3923,15 +3923,30 @@ class AccionesSobreWorkers(Base):
         self.assertEqual(kw["env"]["CLAUDE_CODE_SESSION_ID"], RAIZ)  # el árbol lo cuelga de su orquestador
 
     def test_r_pide_confirmacion_diciendo_a_quien(self):
-        for respuesta in ("", "no"):
+        for respuesta in ("no", "s"):
             self.preguntas = []
             self.tecla("r", respuestas=["usa B", respuesta])
             primera, segunda = self.preguntas
             for parte in ("Maker uno", "implementar", HIJO[:8], "¿A o B, Maker uno?", "no está corriendo"):
                 self.assertIn(parte, primera)
-            for parte in ("usa B", "Maker uno", "'si'"):
+            for parte in ("usa B", "Maker uno", "Enter", "Esc"):
                 self.assertIn(parte, segunda)
+            self.assertNotIn("'si'", segunda)
         self.assertEqual(self.lanzados, [])
+
+    def test_r_enter_solo_confirma_y_envia(self):
+        self.tecla("r", respuestas=["usa B", ""])
+        (args, _), = self.lanzados
+        self.assertEqual(args, ["delegate", "reply", HIJO, "-C", "/r/b", "usa B"])
+
+    def test_r_esc_cancela_en_el_mensaje_y_en_la_confirmacion(self):
+        for pasos in (["\x1b"], ["usa B", "\r", "\x1b"]):
+            self.elegir(HIJO)
+            m.entrada(self.p, "r")
+            for k in pasos:
+                self.assertTrue(self.p.prompt)
+                m.entrada(self.p, k)
+            self.assertEqual((self.p.prompt, self.lanzados, self.p.aviso), (None, [], "Cancelado."))
 
     def test_r_no_responde_a_un_worker_que_corre(self):
         self.ps = claude_de(HIJO)
@@ -4253,7 +4268,8 @@ class AccionesSobreWorkers(Base):
         self.assertEqual(self.lanzados[-1][0][-1], "primer encargo")
 
     def test_b_sin_confirmar_no_relanza_nada(self):
-        self.tecla("b", HIJO, ["no"])
+        for respuesta in ("no", ""):  # Enter solo no basta: b pide la palabra entera
+            self.tecla("b", HIJO, [respuesta])
         self.assertEqual(self.lanzados, [])
 
     def test_b_no_aparece_si_la_sesion_no_es_de_un_delegador_o_no_tiene_brief_en_su_log(self):
@@ -4376,7 +4392,7 @@ class AccionesSobreWorkers(Base):
             m.entrada(self.p, "\x1b")
             ofrecido[activas] = [tok in rapida for tok in ("1-3 responder", "r escribir", "x x detener", "b relanzar brief")] \
                 + ["r responder · x detener" in detalle, bool(re.search(r"r responder +x detener", detalle)),  # el pie y los botones
-                   "r responder" in bandeja, "responder o detener un worker" in ayuda, "→ r responder" in detalle]
+                   "r responder" in bandeja, "responder (Enter envía) o detener" in ayuda, "→ r responder" in detalle]
         self.assertEqual(ofrecido, {True: [True] * 9, False: [False] * 9})
 
 
@@ -7020,7 +7036,7 @@ class DoctorYDegradaciones(Maquina):
             self.assertEqual({"r", "x"} & teclas, {"r", "x"} if con else set())
             p.detalle, p.ayuda = None, True
             ayuda = sin_color("\n".join(p.pantalla(120, 50)))
-            self.assertEqual("responder o detener un worker" in ayuda, con)
+            self.assertEqual("responder (Enter envía) o detener" in ayuda, con)
             self.assertIn("copiar el id", ayuda)
 
     def test_el_comando_de_responder_sale_de_la_config(self):

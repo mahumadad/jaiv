@@ -547,7 +547,7 @@ TEXTOS = {
         "ay.k13": '* e',
         "ay.d13": 'fijar arriba o soltar · renombrar la tarjeta elegida (solo en jAIv)',
         "ay.k14": 'r x c',
-        "ay.d14": 'responder o detener un worker · copiar el id',
+        "ay.d14": 'responder (Enter envía) o detener (pide «si») un worker · copiar el id',
         "ay.k15": 'y w b',
         "ay.d15": 'copiar el comando para retomar · abrir el último PR · relanzar el brief',
         "ay.k16": 'en el detalle',
@@ -615,7 +615,7 @@ TEXTOS = {
         "a.relanzar": "¿Relanzar el último brief a {quien}? «{brief}» Escribe 'si' para confirmar:",
         "a.solo_responder": 'Responder solo funciona con workers de delegate (los otros se contestan en su propia ventana).',
         "a.cancelada": 'Respuesta cancelada.',
-        "a.enviar": "¿Enviar «{msg}» a {quien}? Escribe 'si' para confirmar:",
+        "a.enviar": "¿Enviar «{msg}» a {quien}? Enter para enviar, Esc para cancelar:",
         "a.no_corre": '{quien} no está corriendo: responder arranca un turno nuevo.\n{pide}Mensaje (Enter envía, Esc cancela):',
         "a.no_detuvo": 'No se detuvo nada.',
         "a.detener_remoto": "¿Detener a {quien} en {maquina}? Escribe 'si' para confirmar:",
@@ -1154,7 +1154,7 @@ TEXTOS = {
         "ay.k13": '* e',
         "ay.d13": 'pin on top or release · rename the chosen card (only in jAIv)',
         "ay.k14": 'r x c',
-        "ay.d14": 'reply to or stop a worker · copy the id',
+        "ay.d14": 'reply to (Enter sends) or stop (asks «yes») a worker · copy the id',
         "ay.k15": 'y w b',
         "ay.d15": 'copy the resume command · open the last PR · relaunch the brief',
         "ay.k16": 'in the detail',
@@ -1222,7 +1222,7 @@ TEXTOS = {
         "a.relanzar": "Relaunch the last brief to {quien}? «{brief}» Type 'yes' to confirm:",
         "a.solo_responder": 'Reply only works with delegate workers (the others are answered in their own window).',
         "a.cancelada": 'Reply cancelled.',
-        "a.enviar": "Send «{msg}» to {quien}? Type 'yes' to confirm:",
+        "a.enviar": "Send «{msg}» to {quien}? Enter to send, Esc to cancel:",
         "a.no_corre": '{quien} is not running: replying starts a new turn.\n{pide}Message (Enter sends, Esc cancels):',
         "a.no_detuvo": 'Nothing was stopped.',
         "a.detener_remoto": "Stop {quien} on {maquina}? Type 'yes' to confirm:",
@@ -7872,10 +7872,10 @@ def accion(p, tecla, fd=None):
                 p.aviso = t("a.cancelada")
                 return
 
-            def enviar(ok):
+            def enviar(ok):  # Enter solo envía; lo que sea que escribas que no sea «si» cancela
                 if solo_lectura(p):
                     return
-                if ok.lower() not in SI:
+                if ok and ok.lower() not in SI:
                     p.aviso = t("a.nada_enviado")
                 elif corre():
                     p.aviso = ocupado

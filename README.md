@@ -93,7 +93,7 @@ contrast) changes the palette; the default is the usual one.
 
 **Quick view and actions.** `Space` (or `i`) opens a panel under the cards with the selected session's pending question
 (numbered options: only «1) …» lines of the last block; bullets are plain text), or its result, its PRs and what you can do; `↑ ↓` change session with it open. On a worker, `1`–`9`
-send that option as the reply, `r` types a free reply and `x` pressed twice within 2 s stops it. `y` copies the command
+send that option as the reply, `r` types a free reply (`Enter` sends it, `Esc` cancels) and `x` pressed twice within 2 s stops it. `y` copies the command
 to resume the session (in its folder, with its account), `w` opens its last PR and, on a worker of a registered
 launcher, `b` re-sends its original brief, the worker's first request, never a later reply (read from its transcript; the action is not offered when there is none).
 
@@ -351,7 +351,7 @@ With Python older than 3.11 there is no `tomllib`: use `~/.config/jaiv/config.js
 | `y` `w` `b` | copy the resume command · open the last PR · re-send a worker's last brief |
 | `*` `e` | pin a card on top · rename it locally |
 | `u` | open the agent of the latest alert |
-| `r` `x` `c` | reply to a worker · stop a worker · copy the session id |
+| `r` `x` `c` | reply to a worker (`Enter` sends, `Esc` cancels) · stop a worker (asks you to type `yes`) · copy the session id |
 | in the detail | `Tab` `v` `l` next tab, `h` previous, `1`–`6` pick one, `↑ ↓` scroll |
 | `?` `q` | help · quit |
 
@@ -509,10 +509,10 @@ jAIv only reads local files and opens no network connection of its own. The exce
   `~/.local/state/jaiv/eventos.jsonl` (about 100 bytes per event); at 1 MB it moves to `eventos.jsonl.1`, replacing the previous
   one, so the pair never passes about 2 MB (delete them whenever you like; the panel reads only the last 64 KB).
 - Keys that act outside jAIv (all of them off in read-only mode): `r` runs your reply command (by default `delegate reply`, with its output in
-  `runs/reply-<id>.log`) after asking, and `x` sends `SIGTERM` to a running worker after asking, once it checks that the pid still has the same arguments and the same start time
+  `runs/reply-<id>.log`) once you press `Enter` on the message, and `x` sends `SIGTERM` to a running worker after asking, once it checks that the pid still has the same arguments and the same start time
   (`ps -o lstart=`), in case the pid was reused while the question was open (in the quick view the
   confirmation is pressing `x` twice within 2 s). `1`–`9` in the quick view send that option as a reply without asking:
-  you chose it with a key. `b` re-sends a worker's last brief after asking. `w` opens a PR URL with `open` or
+  you chose it with a key. `b` re-sends a worker's last brief after you type `yes`; `x` also asks for the whole word. `w` opens a PR URL with `open` or
   `xdg-open`, and `y` copies to the clipboard.
 - With `[resumen]` configured, for each session that changed (at most every 30 s per session) jAIv runs your account's
   `claude -p --model haiku --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands` (in jAIv's state folder) with a short extract of the session (its first request, last action
