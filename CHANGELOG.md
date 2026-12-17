@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+- Removed the static screenshots nobody linked from `docs/screenshots` (the Spanish ones and the English cards, families, map, lanes,
+  accounts, activity and doctor). `tools/demo.py --screenshots` now writes there only the four English captures the README shows
+  (SVG, and PNG with Chrome) and the animated `demo*.svg`.
+
 ### Added
 - `jaiv historial`: an opt-in local history of your sessions in SQLite (`[historial] activo = true`, `dias = 90`). The panel saves
   what each session did (times, models, tool names, token counts, states, delegation); never prompts, answers, tool arguments

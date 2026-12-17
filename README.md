@@ -121,9 +121,10 @@ hours (`jaiv arbol -w` keeps it live).
 |---|---|
 | ![PRs view: a table of the pull requests the agents opened, with the agent that opened each](docs/screenshots/prs-en.png) | ![Output of jaiv arbol: a text tree of an orchestrator, its subagent and its workers](docs/screenshots/tree-en.png) |
 
-SVG versions of every screenshot and recording, with a title and a description for screen readers, are in [docs/screenshots](docs/screenshots)
-(Spanish ones without the `-en` suffix). The static screenshots and the demo are generated from synthetic data
-(see [Tests and demo](#tests-and-demo)); the `live-*` recordings come from real sessions, anonymized as described at the top.
+The four static screenshots above come with an SVG version (same name, `.svg`) with a title and a description for screen readers, and every
+recording is an SVG too; all are in [docs/screenshots](docs/screenshots) (the Spanish recordings and demo without the `-en` suffix). The static
+screenshots and the demo are generated from synthetic data (see [Tests and demo](#tests-and-demo)); the `live-*` recordings come from real
+sessions, anonymized as described at the top.
 
 ## Install
 
@@ -555,7 +556,7 @@ jAIv only reads local files and opens no network connection of its own. The exce
 ```sh
 python3 -m unittest discover -s tests          # hundreds of tests, about 30 seconds (also run by CI on Ubuntu and macOS)
 python3 tools/demo.py                          # the panel on synthetic data, in a throwaway HOME
-python3 tools/demo.py --screenshots            # regenerate docs/screenshots: English (*-en) and Spanish (SVG, the animated demo*.svg, and PNG if Chrome is installed)
+python3 tools/demo.py --screenshots            # regenerate the static screenshots (English SVG, and PNG if Chrome is installed) and the animated demo*.svg
 ```
 
 The tests build their own transcripts in temporary folders: they do not read your sessions or run `/usage`. The demo

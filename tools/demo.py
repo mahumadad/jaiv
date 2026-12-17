@@ -3,8 +3,8 @@
 """Synthetic data for jAIv: a throwaway HOME with two accounts and made-up sessions.
 
   python3 tools/demo.py                  build it, open the panel on it, delete it on exit
-  python3 tools/demo.py --screenshots    regenerate docs/screenshots/*.svg, with the animated demo*.svg: English (*-en) and Spanish
-                                         (and *.png if Chrome is installed)
+  python3 tools/demo.py --screenshots    regenerate the static captures the README shows (English, docs/screenshots/*-en.svg, and
+                                         *-en.png if Chrome is installed) and the animated demo*.svg, English and Spanish
 
 Nothing is read from your own sessions: HOME points to a temporary folder, and ps, claude and the
 memory commands are replaced by stubs, so no real process shows up.
@@ -313,7 +313,7 @@ def run_in_pty(env, args, keys=(), seconds=2.5, rows=H):
         mark = len(out)
         os.write(fd, key.encode())
         alive = read(1.2)
-    if alive and args[:1] not in (["arbol"], ["doctor"]):
+    if alive and args[:1] != ["arbol"]:
         os.write(fd, b"q")
         read(1.0)
     os.close(fd)
@@ -335,13 +335,11 @@ SCREENSHOTS = (  # name, jaiv arguments, keys, title in English, title in Spanis
     ("map", [], ["m"], "jaiv — map (m)", "jaiv — mapa (m)"),
     ("lanes", [], ["l"], "jaiv — lanes (l)", "jaiv — carriles (l)"),
     ("prs", [], ["p"], "jaiv — PRs (p)", "jaiv — PRs (p)"),
-    ("activity", [], ["t", "t", "t", "t"], "jaiv — activity (t)", "jaiv — actividad (t)"),
-    ("accounts", [], ["a"], "jaiv — accounts (a)", "jaiv — cuentas (a)"),
     ("detail-question", [], ["1"], "jaiv — detail", "jaiv — detalle"),
     ("quick-view", [], [" "], "jaiv — quick view (Space)", "jaiv — vista rápida (Espacio)"),
     ("tree", ["arbol"], [], "jaiv arbol", "jaiv arbol"),
-    ("doctor", ["doctor"], [], "jaiv doctor", "jaiv doctor"),
 )
+PUBLICADAS = ("detail-question", "quick-view", "prs", "tree")  # the static captures the README shows, in docs/screenshots (English only)
 LANGUAGES = (("en", "-en", "en_US.UTF-8"), ("es", "", "es_CL.UTF-8"))  # code, file suffix, locale
 
 # What a screen reader says about each capture, in its own language: (<title>, <desc>)
@@ -387,22 +385,6 @@ DESCRIPCIONES = {
         "es": ("Lista de PRs que abrieron los agentes en jAIv",
                "Una tabla con los dos pull requests que abrieron los agentes visibles: hora, número, repositorio, el agente "
                "que abrió cada uno, el estado actual de ese agente y el enlace al PR.")},
-    "activity": {
-        "en": ("jAIv activity feed of every agent, newest first",
-               "A single list of recent events from all agents, newest at the top: tool calls, prompts, assistant messages, "
-               "a final answer and opened pull requests. Each line has the time, the agent's short id and its kind."),
-        "es": ("Registro de actividad de todos los agentes en jAIv, lo más nuevo primero",
-               "Una sola lista con los eventos recientes de todos los agentes, lo más nuevo arriba: llamadas a herramientas, "
-               "prompts, mensajes del asistente, una respuesta final y PRs abiertos. Cada línea trae la hora, el id corto del agente y su tipo.")},
-    "accounts": {
-        "en": ("jAIv accounts view with plan usage and memory",
-               "A table with one row per account: plan, weekly and 5-hour usage with reset times, agents by state, how many "
-               "workers each account orchestrates and tokens in the last 24 hours. Below, per-account detail and the memory "
-               "used by each running Claude process."),
-        "es": ("Vista de cuentas de jAIv con uso del plan y memoria",
-               "Una tabla con una fila por cuenta: plan, uso semanal y de 5 horas con sus reinicios, agentes por estado, "
-               "cuántos workers orquesta cada cuenta y tokens de las últimas 24 horas. Debajo, el detalle por cuenta y la "
-               "memoria que usa cada proceso de Claude en ejecución.")},
     "detail-question": {
         "en": ("jAIv detail of a worker that asked a question",
                "The detail of one worker whose final answer is a question: the question comes first, in full, with two "
@@ -426,14 +408,6 @@ DESCRIPCIONES = {
         "es": ("Salida de jaiv arbol, un árbol de orquestador, workers y subagentes",
                "Árbol en texto plano. El orquestador va arriba con su primer prompt; debajo, con sangría, su subagente y sus "
                "cuatro workers, cada uno con cuenta, modelo, estado, tiempo desde su última actividad y su última herramienta.")},
-    "doctor": {
-        "en": ("Output of jaiv doctor, a check of what jAIv detects on this machine",
-               "A checklist: Python version, claude on the PATH, the config file, the two signed-in accounts with their "
-               "transcripts and guard hooks, the delegator log, and the settings snippet that enables the alerts hook."),
-        "es": ("Salida de jaiv doctor, un chequeo de lo que jAIv detecta en esta máquina",
-               "Una lista de verificación: versión de Python, claude en el PATH, el archivo de configuración, las dos cuentas "
-               "con sesión iniciada con sus transcripts y hooks de guarda, el registro del delegador y el fragmento de "
-               "settings que activa el hook de alertas.")},
 }
 ANIMACION = ("cards", "families", "map", "lanes", "detail-question")  # frames of the animated demo, in order
 ANIMACION_TEXTOS = {
@@ -449,6 +423,11 @@ def chrome():
     """A Chrome or Chromium to rasterise the SVGs with, if there is one (optional)."""
     candidates = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "google-chrome", "chromium"]
     return next((c for c in candidates if shutil.which(c) or Path(c).exists()), None)
+
+
+def publicar(name, lang):
+    """Whether docs/screenshots keeps this capture. The others are rendered only as frames of the animated demo."""
+    return lang == "en" and name in PUBLICADAS
 
 
 def to_png(browser, svg):
@@ -485,15 +464,13 @@ def screenshots():
             else:
                 text = last_frame(run_in_pty(env, ["--sin-uso"], keys))
                 rows = H
-            # doctor and the tree print full paths: show them as the user would see them
-            text = text.replace(str(home), "~")
-            if name == "doctor":
-                text = text.replace("~/bin/", "/usr/local/bin/")
-            (out_dir / f"{name}{suffix}.svg").write_text(captura(name, lang, text, rows, title))
+            text = text.replace(str(home), "~")  # the tree prints full paths: show them as the user would see them
             frames[lang][name] = (text, title)
-            if browser:
-                to_png(browser, out_dir / f"{name}{suffix}.svg")
-            print(f"docs/screenshots/{name}{suffix}.svg")
+            if publicar(name, lang):
+                (out_dir / f"{name}{suffix}.svg").write_text(captura(name, lang, text, rows, title))
+                if browser:
+                    to_png(browser, out_dir / f"{name}{suffix}.svg")
+                print(f"docs/screenshots/{name}{suffix}.svg")
     for lang, suffix, _ in LANGUAGES:
         (out_dir / f"demo{suffix}.svg").write_text(animacion(lang, frames[lang]))
         print(f"docs/screenshots/demo{suffix}.svg")

@@ -12067,11 +12067,26 @@ class CapturasYDocumentacion(Base):
         self.assertTrue(set(demo.ANIMACION) <= set(nombres))
 
     def test_las_capturas_del_repo_traen_el_title_y_desc_del_generador(self):
-        for nombre, textos in demo.DESCRIPCIONES.items():
-            for idioma, sufijo in self.IDIOMAS:
-                with self.subTest(nombre, idioma=idioma):
-                    raiz = self.raiz(self.SHOTS / f"{nombre}{sufijo}.svg")
-                    self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), textos[idioma])
+        for nombre in demo.PUBLICADAS:
+            with self.subTest(nombre):
+                raiz = self.raiz(self.SHOTS / f"{nombre}-en.svg")
+                self.assertEqual((self.hijo(raiz, "title").text, self.hijo(raiz, "desc").text), demo.DESCRIPCIONES[nombre]["en"])
+
+    def test_el_demo_solo_publica_en_docs_las_capturas_que_usa_el_readme(self):
+        todas = [(s[0], idioma) for s in demo.SCREENSHOTS for idioma, _ in self.IDIOMAS]
+        self.assertEqual(sorted(n for n, i in todas if demo.publicar(n, i)), sorted(demo.PUBLICADAS))
+        self.assertTrue(all(i == "en" for n, i in todas if demo.publicar(n, i)))
+        self.assertTrue(set(demo.PUBLICADAS) < {s[0] for s in demo.SCREENSHOTS})
+        usadas = {Path(ruta).name for _, ruta in self.imagenes_del_readme() if ruta.startswith("docs/screenshots/")}
+        self.assertTrue({f"{n}-en.png" for n in demo.PUBLICADAS} <= usadas)
+
+    def test_docs_screenshots_no_guarda_mas_que_lo_que_el_demo_genera_o_el_readme_usa(self):
+        esperados = {f"{n}-en.{ext}" for n in demo.PUBLICADAS for ext in ("svg", "png")} | {"demo.svg", "demo-en.svg"}
+        enlazados = {Path(ruta).name for _, ruta in self.imagenes_del_readme() if ruta.startswith("docs/screenshots/")}
+        reales = {f.name for f in self.SHOTS.iterdir()}
+        self.assertEqual({n for n in reales if not n.startswith("live-")}, esperados)
+        self.assertTrue(all(n.endswith(".svg") for n in reales if n.startswith("live-")))
+        self.assertTrue(enlazados <= reales)
 
     def test_la_demo_animada_del_repo_es_xml_liviana_y_trae_todos_los_cuadros(self):
         for idioma, sufijo in self.IDIOMAS:
